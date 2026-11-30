@@ -268,13 +268,23 @@ jobs:
       - run: cargo build -p iris-agentic-dev
       - name: Start IRIS container
         run: |
-          # Image tag: intersystemsdc 2026.1 and latest-cd fail post-startup on GHA
-          # runners — the image's own `iris-after-start` hook dies with "Cannot call
-          # an iris.package wrapper ... dbapi.connect" and the entrypoint then shuts
-          # IRIS down (see #44). 2025.3 is the last known-good stable tag; upstream
-          # made the same switch. Community licenses expire ~150 days after image
-          # publish, so if this starts failing with "Community License expired",
-          # move to a newer known-good tag.
+          # Image tag: 2026.3 is IRIS 2026.3.0L build 159U, the same image as `preview`.
+          # The community key in these images runs one year from the build date (measured
+          # on 2026.1, 2026.2 and 2026.3), so this one expires 2027-08-13. When this step
+          # fails with "Community License expired", move to a newer tag: 2025.3, the
+          # previous pin, had expired that way by 2026-11-30.
+          #
+          # `-a 'docker_setup_namespace() { :; }'`: without it every 2026.x intersystemsdc
+          # image shuts IRIS down a few seconds after start on amd64 (#44). The image's
+          # post-start hook checks for the USER namespace with `irispython -m irissqlcli`,
+          # which fails with "Cannot call an iris.package wrapper ... dbapi.connect", then
+          # tries to create USER through the same client, and the entrypoint treats that
+          # failure as fatal. The hook evaluates each `-a` argument before its own steps,
+          # so this one turns that step into a no-op. USER already exists in the image and
+          # is interop-enabled; the hook's other steps (enable CallIn, set IRIS_PASSWORD
+          # for IRIS_USERNAME) are ObjectScript and still run. Measured under linux/amd64
+          # on 2026.1, 2026.2 and 2026.3: without it the container exits; with it Atelier
+          # answers 200 to _SYSTEM:SYS within 10s.
           # --shm-size/--ulimit: the community image also needs these to start
           # reliably on GitHub runners (upstream 0308344, afea706).
           docker run -d --name iris-e2e \
@@ -283,7 +293,8 @@ jobs:
             --ulimit nofile=65536:65536 \
             -e IRIS_PASSWORD=SYS \
             -e IRIS_USERNAME=_SYSTEM \
-            intersystemsdc/iris-community:2025.3
+            intersystemsdc/iris-community:2026.3 \
+            -a 'docker_setup_namespace() { :; }'
           # Wait for container to be running, then show why if it is not
           sleep 15
           docker ps -a | grep iris-e2e
