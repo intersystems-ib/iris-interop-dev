@@ -2138,7 +2138,7 @@ async fn do_write(
     // WHY IT NO LONGER DOES. Measured on two writable throwaway instances, through plain Atelier REST
     // so the transport itself was under test:
     //
-    //   2025.3 (the tag ci.yml pins)   PUT 201 errors:[]   compile 200 errors:[]   block preserved
+    //   2025.3 (ci.yml's tag then)     PUT 201 errors:[]   compile 200 errors:[]   block preserved
     //   2026.1 (Build 235U)            PUT 200 errors:[]   compile 200 errors:[]   block preserved
     //
     // Read back after compile, the slot list (`%%CLASSNAME`, then each property in order) and
