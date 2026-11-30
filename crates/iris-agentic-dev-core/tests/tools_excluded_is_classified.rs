@@ -284,3 +284,125 @@ fn the_rationale_writes_down_no_counts() {
         "the count detector matches nothing at all, so its clean result proves nothing"
     );
 }
+
+/// A profile's verdict on a tool: its `profiles.<name>` override, else the top-level category.
+/// `None` when the file has no entry for the tool, which records no judgement against it.
+fn verdict_for<'a>(
+    excluded: &'a BTreeMap<String, serde_json::Value>,
+    tool: &str,
+    profile: &str,
+) -> Option<&'a str> {
+    let entry = excluded.get(tool)?;
+    entry
+        .get("profiles")
+        .and_then(|p| p.get(profile))
+        .and_then(|v| v.get("category"))
+        .or_else(|| entry.get("category"))
+        .and_then(|c| c.as_str())
+}
+
+/// #579: a combination of profiles serves the union of their keep-lists, so a tool one member
+/// advertises and another rates `unsafe-here` would reach the union with nobody having decided it.
+/// Every such tool must carry a verdict under `combinations`, every verdict there must name such a
+/// tool (or it is a stale decision about nothing), and each verdict must match what the server
+/// actually builds for that combination.
+#[test]
+fn a_combination_decides_every_tool_its_members_disagree_on() {
+    use iris_agentic_dev_core::tools::{IrisTools, Toolset, ToolsetChoice};
+    let excluded = tools();
+    let doc = doc();
+    let combinations = doc["combinations"]
+        .as_object()
+        .expect("tools-excluded.json must record the combinations' verdicts (#579)");
+
+    let mut checked = 0usize;
+    for (value, verdicts) in combinations.iter().filter(|(k, _)| !k.starts_with('$')) {
+        let ToolsetChoice::Named(combined) = Toolset::parse(value) else {
+            panic!("combination `{value}` is not a value the server accepts");
+        };
+        assert_eq!(
+            combined.as_str(),
+            value,
+            "record `{value}` under the name check_config reports"
+        );
+        let members: Vec<Toolset> = value
+            .split(',')
+            .map(|m| match Toolset::parse(m) {
+                ToolsetChoice::Named(t) if t.keep_list().is_some() => t,
+                other => panic!("`{m}` in `{value}` is not a keep-list profile: {other:?}"),
+            })
+            .collect();
+
+        let mut disputed = std::collections::BTreeSet::new();
+        for m in &members {
+            for tool in m.keep_list().unwrap() {
+                for other in &members {
+                    if other.keep_list().unwrap().contains(tool) {
+                        continue;
+                    }
+                    if verdict_for(&excluded, tool, other.as_str()) == Some("unsafe-here") {
+                        disputed.insert(tool.to_string());
+                    }
+                }
+            }
+        }
+        // CONTROL: interop,routines disagrees on the three global tools. Finding none means the
+        // derivation broke, and the equality below would then pass over an empty record.
+        assert!(
+            !disputed.is_empty(),
+            "`{value}`: no disputed tool found, so this check proves nothing"
+        );
+
+        let verdicts = verdicts
+            .as_object()
+            .unwrap_or_else(|| panic!("`{value}` must map tools to verdicts"));
+        let recorded: std::collections::BTreeSet<String> = verdicts
+            .keys()
+            .filter(|k| !k.starts_with('$'))
+            .cloned()
+            .collect();
+        assert_eq!(
+            recorded, disputed,
+            "`{value}`: the tools with a verdict must be exactly the tools its members disagree \
+             on. Decide a new one in mod.rs (WITHHELD_WHEN_COMBINED or withheld_by_toolset) and \
+             record it here; remove a verdict whose dispute is gone"
+        );
+
+        let served = IrisTools::new_with_toolset(None, combined)
+            .expect("IrisTools")
+            .registered_tool_names();
+        for tool in &recorded {
+            let v = &verdicts[tool];
+            match &v["served"] {
+                serde_json::Value::Bool(false) => assert!(
+                    !served.contains(tool),
+                    "tools-excluded.json says `{value}` does not serve {tool}, and it does"
+                ),
+                serde_json::Value::String(s) if s == "read-only" => {
+                    assert!(
+                        served.contains(tool),
+                        "tools-excluded.json says `{value}` serves {tool} read-only, and it does \
+                         not serve it at all"
+                    );
+                    // The only profile-level write refusal is iris_global's. A read-only verdict on
+                    // another tool would be a claim no code enforces.
+                    assert_eq!(
+                        tool, "iris_global",
+                        "no code refuses {tool}'s writes per profile"
+                    );
+                    assert!(combined.withholds_global_writes(), "{value}");
+                }
+                other => panic!(
+                    "{tool} under `{value}`: `served` must be false or \"read-only\", got {other}"
+                ),
+            }
+            let why = v["why"].as_str().unwrap_or_default().trim();
+            assert!(
+                why.len() >= 40 && why.ends_with('.'),
+                "{tool} under `{value}` needs a reason someone could disagree with: {why:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 1, "no combination verdict was checked");
+}

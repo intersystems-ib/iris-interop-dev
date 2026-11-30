@@ -81,7 +81,9 @@ pub struct McpCommand {
     /// Tool set to register. `interop` is this fork's DEFAULT: the production-focused profile.
     /// `routines` (#531) is for legacy ObjectScript — routines and globals, no production surface.
     /// `merged` and `nostub` drop the NOT_IMPLEMENTED stubs, `baseline` is everything the binary
-    /// carries. Also read from the IRIS_TOOLSET env var.
+    /// carries. `interop,routines` (#579) serves both keep-lists on one server, for a namespace
+    /// with legacy code and a production; it reads globals and does not write them. Also read
+    /// from the IRIS_TOOLSET env var.
     ///
     /// No counts here. The four this line used to carry were written once and never updated —
     /// `interop` read "31 interop-focused tools" while INTEROP_TOOLS held 36. `tools/list` on your
@@ -106,8 +108,22 @@ fn unrecognised_toolset(value: &str) -> String {
         "--toolset (IRIS_TOOLSET) is `{value}`, which is not a profile this build has. \
          Valid profiles: {}. Nothing was started. An unrecognised name used to fall back to \
          `baseline`, which serves EVERY tool — so a typo silently gave you more than you asked \
-         for, which is the opposite of choosing a profile.",
-        Toolset::NAMES.join(", ")
+         for, which is the opposite of choosing a profile. A comma-separated list of {} \
+         serves them together, for example `interop,routines`.",
+        Toolset::NAMES.join(", "),
+        Toolset::COMBINABLE.join(", ")
+    )
+}
+
+/// #579: what to tell an operator whose list names a profile that cannot combine.
+fn not_combinable_toolset(value: &str, member: &str) -> String {
+    format!(
+        "--toolset (IRIS_TOOLSET) is `{value}`, and `{member}` cannot be combined: only the \
+         keep-list profiles ({}) combine. `{member}` is not a keep-list: it serves most of what \
+         the binary carries, so a list naming it would read as a narrowing it is not. Nothing was \
+         started. Name `{member}` on its own, or list only {}.",
+        Toolset::COMBINABLE.join(", "),
+        Toolset::COMBINABLE.join(" and ")
     )
 }
 
@@ -119,6 +135,9 @@ impl McpCommand {
             // resolver gives a blank override.
             ToolsetChoice::Blank => Toolset::default(),
             ToolsetChoice::Unrecognised(v) => anyhow::bail!(unrecognised_toolset(&v)),
+            ToolsetChoice::NotCombinable { value, member } => {
+                anyhow::bail!(not_combinable_toolset(&value, &member))
+            }
         };
         tracing::info!(
             "iris-agentic-dev mcp starting — toolset={}",
@@ -418,5 +437,27 @@ mod toolset_cli_tests {
             msg.contains("Nothing was started"),
             "the refusal must say nothing started, or it reads as a warning: {msg}"
         );
+        // #579: and that a list is accepted, or `interop,routines` is a value nobody is told of.
+        assert!(
+            msg.contains("interop,routines"),
+            "the refusal must show the list form: {msg}"
+        );
+    }
+
+    /// #579: a list naming a non-keep-list profile is refused, quoting the value and the member,
+    /// and naming the profiles that do combine.
+    #[test]
+    fn a_list_naming_a_profile_that_cannot_combine_is_refused() {
+        let value = "interop,Merged";
+        let ToolsetChoice::NotCombinable { value: v, member } = Toolset::parse(value) else {
+            panic!("{value} must be refused as not combinable");
+        };
+        let msg = not_combinable_toolset(&v, &member);
+        for part in [value, "merged", "Nothing was started"]
+            .iter()
+            .chain(Toolset::COMBINABLE)
+        {
+            assert!(msg.contains(part), "{part} is missing from: {msg}");
+        }
     }
 }

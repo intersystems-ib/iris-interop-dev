@@ -1243,3 +1243,205 @@ fn an_unwritable_log_path_does_not_stop_the_server() {
         "server must still handshake with an unusable log path: {frame}"
     );
 }
+
+/// #579 at the wire: `IRIS_TOOLSET=interop,routines` serves both keep-lists on one server, minus
+/// the global deletion flow, and refuses a global write BEFORE dispatch — on a server with no
+/// connection, so the refusal cannot be an IRIS answer. Set through the environment rather than
+/// `--toolset`, because that is how iris-legacy-kit passes it.
+#[test]
+fn the_combined_profile_serves_both_lists_and_refuses_a_global_write_at_dispatch() {
+    use iris_agentic_dev_core::tools::{INTEROP_TOOLS, ROUTINES_TOOLS, WITHHELD_WHEN_COMBINED};
+    let bin = iris_dev_bin();
+    if !bin.exists() {
+        eprintln!("Skipping: iris-agentic-dev binary not found");
+        return;
+    }
+
+    let mut child = Command::new(&bin)
+        .arg("mcp")
+        .env("IRIS_TOOLSET", "routines,interop")
+        // #298: IRIS_HOST pins the env-var leg so discovery cannot adopt a real instance.
+        .env("IRIS_HOST", "127.0.0.1")
+        .env("IRIS_WEB_PORT", "9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn iris-agentic-dev mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_jsonrpc(
+        &mut stdin,
+        1,
+        "initialize",
+        r#"{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}"#,
+    );
+    let _init = read_jsonrpc(&mut reader);
+    stdin
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // The surface: the union, each tool once, without the withheld ones. Derived here from the
+    // two public lists, independently of the server's own derivation.
+    send_jsonrpc(&mut stdin, 2, "tools/list", "{}");
+    let listed = read_jsonrpc(&mut reader);
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returned no tools array: {listed}"));
+    let names: std::collections::BTreeSet<&str> =
+        tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    let expected: std::collections::BTreeSet<&str> = INTEROP_TOOLS
+        .iter()
+        .chain(ROUTINES_TOOLS)
+        .copied()
+        .filter(|t| !WITHHELD_WHEN_COMBINED.contains(t))
+        .collect();
+    assert_eq!(
+        names, expected,
+        "IRIS_TOOLSET=routines,interop must advertise INTEROP_TOOLS ∪ ROUTINES_TOOLS minus \
+         WITHHELD_WHEN_COMBINED"
+    );
+    assert_eq!(
+        names.len(),
+        tools.len(),
+        "a tool was advertised twice: {names:?}"
+    );
+    eprintln!("interop,routines advertises {} tools", names.len());
+
+    // The advertised schema no longer offers the write; the routines profile still does
+    // (`the_routines_profile_still_advertises_set` in test_toolset is that control).
+    let global = tools
+        .iter()
+        .find(|t| t["name"] == "iris_global")
+        .expect("iris_global must be advertised: its reads are the data layer of legacy code");
+    assert_eq!(
+        global["inputSchema"]["properties"]["action"]["enum"],
+        serde_json::json!(["get", "list", "walk"]),
+        "iris_global must not advertise `set` under interop,routines: {global}"
+    );
+
+    // The refusal. `SET` in capitals, because iris_global would run that spelling as a write.
+    send_jsonrpc(
+        &mut stdin,
+        3,
+        "tools/call",
+        r#"{"name":"iris_global","arguments":{"action":"SET","global_name":"Demo","subscripts":[1],"value":"x"}}"#,
+    );
+    let refused = read_jsonrpc(&mut reader);
+    assert!(
+        refused.get("result").is_none(),
+        "a global write RAN under interop,routines: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["error_code"], "ACTION_NOT_IN_TOOLSET",
+        "the refusal must name the toolset decision, not a connection failure: {refused}"
+    );
+    assert_eq!(refused["error"]["data"]["toolset"], "interop,routines");
+
+    // The control: a READ reaches the tool. With no connection it fails there, as IRIS_UNREACHABLE
+    // or similar — anything but the toolset refusal, or the check above would pass on a server
+    // that refuses every iris_global call.
+    send_jsonrpc(
+        &mut stdin,
+        4,
+        "tools/call",
+        r#"{"name":"iris_global","arguments":{"action":"get","global_name":"Demo","subscripts":[1]}}"#,
+    );
+    let read = read_jsonrpc(&mut reader);
+    assert_ne!(
+        read["error"]["data"]["error_code"], "ACTION_NOT_IN_TOOLSET",
+        "a global READ was refused as if it were a write: {read}"
+    );
+
+    // The deletion flow is pruned, so it is refused as a tool this toolset does not have.
+    send_jsonrpc(
+        &mut stdin,
+        5,
+        "tools/call",
+        r#"{"name":"global_kill","arguments":{"confirm_token":"t"}}"#,
+    );
+    let kill = read_jsonrpc(&mut reader);
+    assert_eq!(
+        kill["error"]["data"]["error_code"], "TOOL_NOT_IN_TOOLSET",
+        "global_kill must not dispatch under interop,routines: {kill}"
+    );
+
+    // check_config reports the combination in its canonical order, and the premise holds: no
+    // working connection, so nothing above can have been an answer from IRIS.
+    send_jsonrpc(
+        &mut stdin,
+        6,
+        "tools/call",
+        r#"{"name":"check_config","arguments":{}}"#,
+    );
+    let cfg_reply = read_jsonrpc(&mut reader);
+    let cfg: serde_json::Value = serde_json::from_str(
+        cfg_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("check_config returned no text payload: {cfg_reply}")),
+    )
+    .expect("check_config payload is JSON");
+    assert_eq!(cfg["toolset"], "interop,routines", "{cfg}");
+    assert_eq!(cfg["connected"], serde_json::json!(false), "{cfg}");
+
+    child.kill().ok();
+}
+
+/// #579: a list the server cannot serve refuses to start, naming what would have worked — the
+/// #541 rule, applied to the list form. stdin is closed, so every run here exits non-zero, a
+/// served list included (rmcp reports the closed connection); what separates a refusal is its
+/// text, and the control at the end is a served list that does not print it.
+#[test]
+fn a_toolset_list_that_cannot_be_served_refuses_to_start() {
+    let bin = iris_dev_bin();
+    if !bin.exists() {
+        eprintln!("Skipping: iris-agentic-dev binary not found");
+        return;
+    }
+    let run = |value: &str| {
+        Command::new(&bin)
+            .arg("mcp")
+            .env("IRIS_TOOLSET", value)
+            .env("IRIS_HOST", "127.0.0.1")
+            .env("IRIS_WEB_PORT", "9")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("failed to run iris-agentic-dev mcp")
+    };
+    for (value, names) in [
+        ("interop,merged", &["merged", "interop", "routines"][..]),
+        ("interop,nonsense", &["interop,nonsense", "routines"][..]),
+        ("interop,", &["interop,", "routines"][..]),
+    ] {
+        let out = run(value);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "IRIS_TOOLSET={value} started a server; it must refuse. stderr: {stderr}"
+        );
+        for name in names {
+            assert!(
+                stderr.contains(name),
+                "IRIS_TOOLSET={value}: the refusal must name `{name}`. stderr: {stderr}"
+            );
+        }
+        assert!(stderr.contains("Nothing was started"), "{stderr}");
+    }
+    // The control: the same spawn with a list that IS served gets past the toolset check.
+    // Without it, the loop above passes against a parser that refuses every list.
+    let ok = run("interop,routines");
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        !stderr.contains("Nothing was started"),
+        "IRIS_TOOLSET=interop,routines must be served, not refused: {stderr}"
+    );
+}

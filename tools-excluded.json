@@ -5,6 +5,23 @@
     "interop": "INTEROP_TOOLS — the production-focused default.",
     "routines": "ROUTINES_TOOLS — legacy routines and globals (#531)."
   },
+  "combinations": {
+    "$note": "#579: a comma-separated IRIS_TOOLSET serves the union of keep-list profiles. A combination has no keep-list of its own, so it has no entries under `tools`; its verdicts are recorded here, for the tools its members DISAGREE on: one advertises the tool and another rates it `unsafe-here`. `served` is false (the combination does not advertise the tool: WITHHELD_WHEN_COMBINED in mod.rs) or `read-only` (advertised, with its write actions refused before dispatch: `withheld_by_toolset`). tests/tools_excluded_is_classified.rs fails when such a tool has no verdict here, and when a verdict here disagrees with what the combination serves.",
+    "interop,routines": {
+      "global_preview": {
+        "served": false,
+        "why": "Its one purpose is to mint the token global_kill redeems, and the combination does not serve global_kill. Kept out with the capability it belongs to, as `interop` keeps it out."
+      },
+      "global_kill": {
+        "served": false,
+        "why": "The interop verdict wins: this profile serves a namespace that holds a production, whose message headers, bodies and queues live in globals. The reserved-name refusal covers ^Ens* and the other system families, but not the globals of the project's own persistent message classes, so deleting a subtree here can destroy a production's history. Owner's decision on #579."
+      },
+      "iris_global": {
+        "served": "read-only",
+        "why": "get, list and walk are served, because globals are the data layer of the legacy half and reading them is how an agent learns what a routine stores. set is refused with ACTION_NOT_IN_TOOLSET and is not in the advertised action enum, for global_kill's reason: a write that is safe on a routine's own global may land under a production's message classes. Owner's decision on #579."
+      }
+    }
+  },
   "categories": {
     "unsafe-here": "The capability lets an agent damage an instance or reach past what this fork is for, and no interop task needs it. Excluded on purpose; not a candidate.",
     "not-interop": "A legitimate upstream capability outside this fork's interoperability remit — instance administration, the server registry, the skill/KB machinery, agent telemetry. Excluded on scope, not on merit.",
