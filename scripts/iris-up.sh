@@ -9,10 +9,14 @@
 #   The two-step form above propagates the env AND, via `&&`, a failed boot.
 set -euo pipefail
 NAME="${IRIS_CONTAINER:-iris-e2e}"
-IMAGE="${IRIS_IMAGE:-intersystemsdc/iris-community:2026.1}"
+IMAGE="${IRIS_IMAGE:-intersystemsdc/iris-community:2026.3}"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
+# The `-a` argument skips the image's namespace step, whose broken irissqlcli otherwise shuts IRIS
+# down at startup on every 2026.x intersystemsdc image, amd64 and arm64 alike (#44). The e2e job
+# in .github/workflows/ci.yml starts its container the same way and says why it is safe.
 docker run -d --name "$NAME" -p 1972:1972 -p 52773:52773 \
-  -e IRIS_PASSWORD=SYS -e IRIS_USERNAME=_SYSTEM "$IMAGE" >/dev/null
+  -e IRIS_PASSWORD=SYS -e IRIS_USERNAME=_SYSTEM "$IMAGE" \
+  -a 'docker_setup_namespace() { :; }' >/dev/null
 echo "booting $NAME ($IMAGE) — waiting for the Atelier API ..." >&2
 # Bounds are overridable so the FAILURE path is testable in milliseconds — see
 # scripts/test-iris-up.sh. With the 80x3s default it took four minutes to observe,
