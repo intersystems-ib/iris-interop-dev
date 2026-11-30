@@ -665,6 +665,180 @@ fn every_name_parses_and_every_profile_has_a_name() {
             t.as_str()
         );
     }
+    // #579: the combination has no name of its own. Its name is a list of COMBINABLE names, and
+    // it must parse back to itself, or check_config reports a value nobody can set.
+    let combined = Toolset::InteropRoutines.as_str();
+    assert!(
+        combined
+            .split(',')
+            .all(|m| Toolset::COMBINABLE.contains(&m)),
+        "{combined} must be a list of COMBINABLE names"
+    );
+    assert_eq!(
+        Toolset::parse(combined),
+        ToolsetChoice::Named(Toolset::InteropRoutines)
+    );
+}
+
+// ── #579: interop and routines on one server ────────────────────────────────
+
+/// The list names exactly the keep-list profiles, so the refusal offers the right ones and a
+/// third keep-list profile cannot be added without deciding whether it combines.
+#[test]
+fn combinable_is_exactly_the_keep_list_profiles() {
+    let keep_lists: Vec<&str> = Toolset::NAMES
+        .iter()
+        .copied()
+        .filter(|n| match Toolset::parse(n) {
+            ToolsetChoice::Named(t) => t.keep_list().is_some(),
+            other => panic!("{n} is in NAMES but parses as {other:?}"),
+        })
+        .collect();
+    assert_eq!(keep_lists, Toolset::COMBINABLE);
+}
+
+/// Order, case, spaces and repeats do not matter; the value is a set of profiles.
+#[test]
+fn a_list_of_keep_list_profiles_selects_their_union() {
+    for value in [
+        "interop,routines",
+        "routines,interop",
+        " Interop , ROUTINES ",
+        "interop,routines,interop",
+    ] {
+        assert_eq!(
+            Toolset::parse(value),
+            ToolsetChoice::Named(Toolset::InteropRoutines),
+            "{value:?}"
+        );
+    }
+    // A repeated name is that one profile, not a combination of it with itself.
+    assert_eq!(
+        Toolset::parse("interop,interop"),
+        ToolsetChoice::Named(Toolset::Interop)
+    );
+    assert_eq!(
+        Toolset::parse("routines,"),
+        ToolsetChoice::Unrecognised("routines,".to_string()),
+        "a trailing comma leaves an empty member, which is not a profile"
+    );
+}
+
+/// The acceptance's two refusals, and what each carries.
+#[test]
+fn a_list_naming_anything_but_keep_list_profiles_is_refused() {
+    for (value, member) in [
+        ("interop,merged", "merged"),
+        ("baseline,routines", "baseline"),
+        ("interop,NOSTUB", "nostub"),
+    ] {
+        assert_eq!(
+            Toolset::parse(value),
+            ToolsetChoice::NotCombinable {
+                value: value.to_string(),
+                member: member.to_string()
+            },
+            "{value}"
+        );
+    }
+    // A typo anywhere refuses the whole value, quoted as typed: serving the members that did
+    // parse would be #541's silent guess again.
+    for value in [
+        "interop,nonsense",
+        "interop,routnes",
+        ",routines",
+        "interop,,routines",
+    ] {
+        assert_eq!(
+            Toolset::parse(value),
+            ToolsetChoice::Unrecognised(value.to_string()),
+            "{value}"
+        );
+    }
+}
+
+/// #579: the combined profile advertises exactly the union of the two keep-lists, minus the
+/// global deletion flow. The expected set is computed here from the public lists, not taken from
+/// `keep_list()`, so this is not the server's derivation compared with itself.
+#[test]
+fn test_interop_routines_toolset_exact() {
+    use iris_agentic_dev_core::tools::{INTEROP_TOOLS, ROUTINES_TOOLS, WITHHELD_WHEN_COMBINED};
+    let tools =
+        IrisTools::new_with_toolset(None, Toolset::InteropRoutines).expect("combined IrisTools");
+    let names = tools.registered_tool_names();
+    let expected: std::collections::HashSet<String> = INTEROP_TOOLS
+        .iter()
+        .chain(ROUTINES_TOOLS)
+        .filter(|t| !WITHHELD_WHEN_COMBINED.contains(t))
+        .map(|s| s.to_string())
+        .collect();
+    let missing: Vec<_> = expected.difference(&names).collect();
+    let unexpected: Vec<_> = names.difference(&expected).collect();
+    assert!(
+        missing.is_empty() && unexpected.is_empty(),
+        "interop,routines must expose INTEROP_TOOLS ∪ ROUTINES_TOOLS − WITHHELD_WHEN_COMBINED.\n  \
+         missing: {missing:?}\n  unexpected: {unexpected:?}"
+    );
+    // CONTROLS. The withheld list must name tools a member really serves, or subtracting it is
+    // a no-op and the decision it records is about nothing.
+    for t in WITHHELD_WHEN_COMBINED {
+        assert!(
+            ROUTINES_TOOLS.contains(t) || INTEROP_TOOLS.contains(t),
+            "{t} is withheld from the combination but no member serves it"
+        );
+        assert!(!names.contains(*t), "{t} must not be served");
+    }
+    // The reads stay: they are the data layer of the legacy half.
+    assert!(names.contains("iris_global"));
+    // Every interop tool is served, so iris-interop-skills works unchanged on this profile.
+    for t in INTEROP_TOOLS {
+        assert!(
+            names.contains(*t),
+            "{t} is an interop tool and must be served"
+        );
+    }
+    eprintln!("interop,routines registers {} tools", names.len());
+}
+
+/// The advertised schema follows the call-time refusal: `set` is gone under `interop,routines`
+/// and still there under `routines`. The second half is the control — without it, a build whose
+/// iris_global never offered `set` anywhere would pass the first.
+#[test]
+fn the_combined_profile_advertises_iris_global_without_set() {
+    let action_enum = |ts: Toolset| {
+        IrisTools::new_with_toolset(None, ts)
+            .expect("IrisTools")
+            .advertised_tools()
+            .into_iter()
+            .find(|t| t.name == "iris_global")
+            .unwrap_or_else(|| panic!("{ts:?} must advertise iris_global"))
+            .input_schema["properties"]["action"]["enum"]
+            .clone()
+    };
+    assert_eq!(
+        action_enum(Toolset::InteropRoutines),
+        serde_json::json!(["get", "list", "walk"])
+    );
+    assert_eq!(
+        action_enum(Toolset::Routines),
+        serde_json::json!(["get", "list", "walk", "set"])
+    );
+}
+
+/// Only the combination withholds global writes. The profiles that serve `iris_global` on their
+/// own keep `set`, so this change cannot have narrowed `routines`.
+#[test]
+fn only_the_combination_withholds_global_writes() {
+    for t in [
+        Toolset::Baseline,
+        Toolset::Nostub,
+        Toolset::Merged,
+        Toolset::Interop,
+        Toolset::Routines,
+    ] {
+        assert!(!t.withholds_global_writes(), "{t:?}");
+    }
+    assert!(Toolset::InteropRoutines.withholds_global_writes());
 }
 
 /// The defect in one line: the fallback was the LARGEST profile, so a typo widened the surface.

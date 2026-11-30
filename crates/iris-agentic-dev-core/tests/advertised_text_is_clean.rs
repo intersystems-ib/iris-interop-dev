@@ -46,6 +46,8 @@ fn no_advertised_description_carries_a_run_of_leaked_indentation() {
         Toolset::Nostub,
         Toolset::Merged,
         Toolset::Baseline,
+        Toolset::Routines,
+        Toolset::InteropRoutines,
     ] {
         let t = IrisTools::new_with_toolset(None, ts).expect("IrisTools::new_with_toolset");
         let tools = t.advertised_tools();

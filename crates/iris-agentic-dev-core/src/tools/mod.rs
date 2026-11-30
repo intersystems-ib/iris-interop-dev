@@ -406,6 +406,15 @@ pub enum Toolset {
     ///
     /// Opt-in: `IRIS_TOOLSET=routines` / `--toolset routines`. The default stays `interop`.
     Routines,
+    /// `Interop` and `Routines` together — #579, for a namespace that holds legacy routines AND a
+    /// production, which otherwise needed two servers on one namespace, each tool twice.
+    ///
+    /// Selected by a LIST, `IRIS_TOOLSET=interop,routines` in either order, not by a name of its
+    /// own: it has no keep-list to maintain. It serves the union of the two lists minus
+    /// `WITHHELD_WHEN_COMBINED`, and `iris_global` refuses `set` here (`withheld_by_toolset`).
+    /// Both are the owner's answer to #579's open question: where the members disagree, which is
+    /// on the three global tools only, the union takes the stricter verdict for writes.
+    InteropRoutines,
 }
 
 /// What a `--toolset` / `IRIS_TOOLSET` value turned out to be.
@@ -429,6 +438,11 @@ pub enum ToolsetChoice {
     /// Set to a name this build does not know. Carries the trimmed value so the refusal can quote
     /// back what was actually typed, which is the whole remedy for a typo.
     Unrecognised(String),
+    /// #579: a list naming a profile that is not a keep-list. `baseline`, `nostub` and `merged`
+    /// prune a few tools from the whole router rather than keeping a list, so a list naming one
+    /// of them would read as a narrowing it is not. Carries the value as typed and the member
+    /// that cannot combine.
+    NotCombinable { value: String, member: String },
 }
 
 impl Default for Toolset {
@@ -440,15 +454,22 @@ impl Default for Toolset {
 }
 
 impl Toolset {
-    /// Every name this build answers to. Kept beside `parse` so a profile cannot be added to one
-    /// and forgotten in the other — `every_name_parses_and_round_trips` walks this list against
-    /// both `parse` and `as_str`.
+    /// Every single name this build answers to. Kept beside `parse` so a profile cannot be added
+    /// to one and forgotten in the other — `every_name_parses_and_round_trips` walks this list
+    /// against both `parse` and `as_str`. A list of `COMBINABLE` names is accepted too (#579).
     pub const NAMES: &'static [&'static str] =
         &["baseline", "nostub", "merged", "interop", "routines"];
+
+    /// The keep-list profiles, the only ones a comma-separated value may name (#579).
+    /// `combinable_is_exactly_the_keep_list_profiles` pins it to `keep_list`.
+    pub const COMBINABLE: &'static [&'static str] = &["interop", "routines"];
 
     /// Classify a `--toolset` / `IRIS_TOOLSET` value. See `ToolsetChoice` for why an unknown name
     /// is not quietly turned into a profile.
     pub fn parse(s: &str) -> ToolsetChoice {
+        if s.contains(',') {
+            return Self::parse_list(s.trim());
+        }
         match s.trim().to_lowercase().as_str() {
             "" => ToolsetChoice::Blank,
             "baseline" => ToolsetChoice::Named(Toolset::Baseline),
@@ -458,6 +479,46 @@ impl Toolset {
             "routines" => ToolsetChoice::Named(Toolset::Routines),
             // `s`, not the lowercased match subject: the refusal quotes back what was typed.
             _ => ToolsetChoice::Unrecognised(s.trim().to_string()),
+        }
+    }
+
+    /// #579: a comma-separated value. Order does not matter and a repeated name counts once, so
+    /// `routines,interop` is `interop,routines` and `interop,interop` is `interop`.
+    ///
+    /// Any member that is not a profile — a typo, or the empty one a trailing comma leaves —
+    /// refuses the WHOLE value, quoting all of it. Serving the members that did parse would be
+    /// #541 again: a surface nobody asked for, chosen by guessing what was meant.
+    fn parse_list(typed: &str) -> ToolsetChoice {
+        let (mut interop, mut routines) = (false, false);
+        for member in typed.split(',') {
+            match Self::parse(member) {
+                ToolsetChoice::Named(Toolset::Interop) => interop = true,
+                ToolsetChoice::Named(Toolset::Routines) => routines = true,
+                ToolsetChoice::Named(
+                    t @ (Toolset::Baseline
+                    | Toolset::Nostub
+                    | Toolset::Merged
+                    | Toolset::InteropRoutines),
+                ) => {
+                    return ToolsetChoice::NotCombinable {
+                        value: typed.to_string(),
+                        member: t.as_str().to_string(),
+                    }
+                }
+                ToolsetChoice::Blank
+                | ToolsetChoice::Unrecognised(_)
+                | ToolsetChoice::NotCombinable { .. } => {
+                    return ToolsetChoice::Unrecognised(typed.to_string())
+                }
+            }
+        }
+        match (interop, routines) {
+            (true, true) => ToolsetChoice::Named(Toolset::InteropRoutines),
+            (true, false) => ToolsetChoice::Named(Toolset::Interop),
+            (false, true) => ToolsetChoice::Named(Toolset::Routines),
+            // Unreachable — every member either set a flag or returned — and still not a panic in
+            // a parser of operator input.
+            (false, false) => ToolsetChoice::Unrecognised(typed.to_string()),
         }
     }
 
@@ -472,10 +533,28 @@ impl Toolset {
         match self {
             Toolset::Interop => Some(INTEROP_TOOLS),
             Toolset::Routines => Some(ROUTINES_TOOLS),
+            Toolset::InteropRoutines => Some(INTEROP_ROUTINES_TOOLS.as_slice()),
             Toolset::Baseline | Toolset::Nostub | Toolset::Merged => None,
         }
     }
 
+    /// Whether `iris_global` refuses its write action in this profile (#579).
+    ///
+    /// An exhaustive match with no `_` arm, so a new profile cannot be added without deciding it.
+    /// `Interop` answers false only because it does not serve `iris_global` at all.
+    pub fn withholds_global_writes(&self) -> bool {
+        match self {
+            Toolset::InteropRoutines => true,
+            Toolset::Baseline
+            | Toolset::Nostub
+            | Toolset::Merged
+            | Toolset::Interop
+            | Toolset::Routines => false,
+        }
+    }
+
+    /// The name `check_config` reports, and what the startup log prints. A combination is
+    /// reported in `COMBINABLE` order whatever order it was typed in, and parses back to itself.
     pub fn as_str(&self) -> &'static str {
         match self {
             Toolset::Baseline => "baseline",
@@ -483,7 +562,153 @@ impl Toolset {
             Toolset::Merged => "merged",
             Toolset::Interop => "interop",
             Toolset::Routines => "routines",
+            Toolset::InteropRoutines => "interop,routines",
         }
+    }
+}
+
+/// #579: what a combined profile does NOT serve although a member profile does.
+///
+/// The owner's answer to #579's open question. `routines` advertises the global deletion flow;
+/// `interop` rates it `unsafe-here`, because a production keeps its message headers, bodies and
+/// queues in globals. The reserved-name refusal covers `^Ens*` and the other system families, but
+/// not the globals of a project's own persistent message classes, and in a namespace that holds a
+/// production those are reachable. So the union leaves the deletion flow out, and `iris_global`
+/// serves its reads only (`withheld_by_toolset`). A project that needs to write globals from an
+/// agent runs `routines`, on a namespace with no production.
+///
+/// `tools-excluded.json` records the same verdicts under `combinations`, and
+/// `a_combination_decides_every_tool_its_members_disagree_on` fails when a tool joins a keep-list
+/// that one member advertises and the other rates `unsafe-here`, until it is decided here too.
+pub const WITHHELD_WHEN_COMBINED: &[&str] = &["global_preview", "global_kill"];
+
+/// The `interop,routines` surface: `INTEROP_TOOLS` then `ROUTINES_TOOLS`, each tool once, minus
+/// `WITHHELD_WHEN_COMBINED`. Derived rather than written out, so a tool added to either member
+/// reaches the union without a third list to keep in step (`test_interop_routines_toolset_exact`).
+static INTEROP_ROUTINES_TOOLS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        let mut tools: Vec<&'static str> = Vec::new();
+        for tool in INTEROP_TOOLS.iter().chain(ROUTINES_TOOLS) {
+            if !tools.contains(tool) && !WITHHELD_WHEN_COMBINED.contains(tool) {
+                tools.push(tool);
+            }
+        }
+        tools
+    });
+
+/// #579: whether the running profile withholds this CALL, and what it would have done.
+///
+/// The profile-level sibling of `mutating_call`. That one asks whether a call writes and the
+/// connection forbids it; this one asks whether the profile serves the action at all, so it
+/// refuses on every connection, connected or not. `call_tool` checks it before dispatch, because
+/// a client may call an action the advertised schema no longer offers.
+///
+/// The action is parsed with `GlobalAction::parse`, the parser `iris_global` itself uses, so a
+/// spelling the tool would run as a write (`SET`, ` set `) cannot slip past this check as a read.
+pub(crate) fn withheld_by_toolset(
+    toolset: Toolset,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Option<&'static str> {
+    if tool != "iris_global" || !toolset.withholds_global_writes() {
+        return None;
+    }
+    args.get("action")
+        .and_then(|v| v.as_str())
+        .and_then(crate::tools::global::GlobalAction::parse)
+        .is_some_and(|a| a.is_write())
+        .then_some("write a global")
+}
+
+/// #579: the advertised `action` enum of `iris_global`, without the write actions, for a profile
+/// that withholds them. The call-time refusal is the boundary; this keeps the schema from offering
+/// what the call will refuse. Returns whether the enum was found and narrowed, so a schema change
+/// that moves it is reported instead of leaving `set` advertised in silence.
+fn narrow_global_action_enum(tool: &mut rmcp::model::Tool) -> bool {
+    use crate::tools::global::GlobalAction;
+    let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+    let Some(action) = schema
+        .get_mut("properties")
+        .and_then(|p| p.get_mut("action"))
+        .and_then(|a| a.as_object_mut())
+    else {
+        return false;
+    };
+    if !action.get("enum").is_some_and(|e| e.is_array()) {
+        return false;
+    }
+    let reads: Vec<serde_json::Value> = GlobalAction::NAMES
+        .iter()
+        .filter(|n| GlobalAction::parse(n).is_some_and(|a| !a.is_write()))
+        .map(|n| serde_json::Value::from(*n))
+        .collect();
+    action.insert("enum".to_string(), serde_json::Value::Array(reads));
+    true
+}
+
+#[cfg(test)]
+mod withheld_by_toolset_tests {
+    use super::*;
+
+    #[test]
+    fn the_combination_withholds_every_spelling_iris_global_would_run_as_a_write() {
+        for action in ["set", "SET", " set "] {
+            assert_eq!(
+                withheld_by_toolset(
+                    Toolset::InteropRoutines,
+                    "iris_global",
+                    &serde_json::json!({ "action": action }),
+                ),
+                Some("write a global"),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_other_tools_and_other_profiles_are_not_withheld() {
+        // The reads: refusing them would leave the legacy half with no view of its data.
+        for action in ["get", "list", "walk"] {
+            assert_eq!(
+                withheld_by_toolset(
+                    Toolset::InteropRoutines,
+                    "iris_global",
+                    &serde_json::json!({ "action": action }),
+                ),
+                None,
+                "{action}"
+            );
+        }
+        // No action, or one iris_global does not know: the tool's own planner refuses those,
+        // naming the alternatives, which is a better answer than this check could give.
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "action": "kill" }),
+        ] {
+            assert_eq!(
+                withheld_by_toolset(Toolset::InteropRoutines, "iris_global", &args),
+                None,
+                "{args}"
+            );
+        }
+        // Another tool with an action called `set`.
+        assert_eq!(
+            withheld_by_toolset(
+                Toolset::InteropRoutines,
+                "iris_lookup_manage",
+                &serde_json::json!({ "action": "set" }),
+            ),
+            None
+        );
+        // `routines` on its own still writes.
+        assert_eq!(
+            withheld_by_toolset(
+                Toolset::Routines,
+                "iris_global",
+                &serde_json::json!({ "action": "set" }),
+            ),
+            None
+        );
     }
 }
 
@@ -5722,6 +5947,18 @@ impl IrisTools {
                     router.remove_route(&name);
                 }
             }
+            // #579: a profile that withholds global writes does not advertise them either.
+            if toolset.withholds_global_writes() {
+                if let Some(route) = router.map.get_mut("iris_global") {
+                    if !narrow_global_action_enum(&mut route.attr) {
+                        tracing::warn!(
+                            toolset = toolset.as_str(),
+                            "iris_global's input schema has no `action` enum to narrow, so `set` \
+                             stays advertised; calls to it are still refused"
+                        );
+                    }
+                }
+            }
         } else {
             let stubs_to_remove: &[&str] = match toolset {
                 Toolset::Baseline => &[],
@@ -5732,7 +5969,7 @@ impl IrisTools {
                     "skill_share",             // FR-005
                     "skill_community_install", // FR-006
                 ],
-                Toolset::Interop | Toolset::Routines => {
+                Toolset::Interop | Toolset::Routines | Toolset::InteropRoutines => {
                     unreachable!("keep-list profiles are handled above")
                 }
             };
@@ -7479,7 +7716,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Read and write IRIS GLOBALS directly \u{2014} the data layer legacy ObjectScript routines actually use. `routines` profile only (#532). FOUR ACTIONS: `get` one node, `list` one level of subscripts, `walk` a bounded subtree, `set` one node's value. REMOVAL IS NOT AN ACTION HERE: use `global_preview` then `global_kill`, which name what is about to be deleted before deleting it, so there is exactly one destructive path and it is the confirmed one. Pass `subscripts` as a JSON ARRAY OF VALUES, never as a pre-built reference: a NUMBER addresses the numeric subscript and a STRING addresses that exact string, and every string is rendered with ObjectScript quoting, so a comma, a quote, a caret, an accent or a control character inside a key is DATA and not syntax \u{2014} `[\"X\", \"ACME, INC.\", 1]` is three subscripts. The same is true of `value`: any bytes are data and are escaped on the way in. Note IRIS canonicalises a canonic numeric string, so `\"1\"` and `1` are the SAME node; a non-canonic one such as `\"01\"`, `\"1.0\"` or `\"-0\"` is a DIFFERENT, string-subscripted node, which is why the distinction is preserved rather than normalised away. Every node reports `$DATA` as a NUMBER (0, 1, 10 or 11) plus `data_meaning`, `has_value` and `has_children`, because `$GET` returns the empty string both for a node whose value IS empty and for a node that has children and NO value of its own: `value: \"\"` with `has_value: true` is an empty value, `value: null` with `has_value: false` is no value, and collapsing those is the bug this replaces. `set` reports `created` plus the `$DATA` before and after, read back OUT of IRIS after the write rather than assumed from the fact that IRIS accepted the statement \u{2014} so a write that did not land is reported as WRITE_DID_NOT_LAND, not as a success. A write to a RESERVED global is refused: the % family (except your own ^%z\u{2026} and ^%Z\u{2026}), the ^odd\u{2026} class dictionary, ^SYS, ^ROUTINE, ^rINDEX/^rMAP/^rOBJ, and the ^Ens/^EnsLib/^IRIS/^IPM/^AQDev/^UnitTest families \u{2014} with SYSTEM_GLOBAL_WRITE_REFUSED and no configuration override. A name that differs from one of those only in LETTER CASE is refused separately as GLOBAL_FAMILY_UNDETERMINED, because IRIS global names are case-sensitive and this call cannot establish which global you meant. `list` and `walk` are PAGED and say why they stopped: `complete` plus `stopped_because` of `done` (that is all of it), `cap` (the node/subscript limit \u{2014} ask for the next page) or `time` (the walk ran out of its 5-second budget, so how much remains is UNKNOWN \u{2014} narrow the subtree rather than paging blindly). A truncated or unreadable reply is an ERROR naming the global, never an empty result, because \"this global is empty\" and \"I could not read this global\" are different answers. Resume with `after_subscript` (list) or by passing a previous page's `resume_after` back as `after_node` (walk) \u{2014} never by rebuilding the reference yourself. Extended references (`^|\"NS\"|G`) are refused: pass the target namespace in `namespace`. namespace: optional, defaults to the connection namespace."
+        description = "Read and write IRIS GLOBALS directly \u{2014} the data layer legacy ObjectScript routines actually use. Served by `routines` (#532). Under `interop,routines` (#579) it is READ-ONLY: `set` is refused with ACTION_NOT_IN_TOOLSET, and global_preview and global_kill are not served. FOUR ACTIONS: `get` one node, `list` one level of subscripts, `walk` a bounded subtree, `set` one node's value. REMOVAL IS NOT AN ACTION HERE: use `global_preview` then `global_kill`, which name what is about to be deleted before deleting it, so there is exactly one destructive path and it is the confirmed one. Pass `subscripts` as a JSON ARRAY OF VALUES, never as a pre-built reference: a NUMBER addresses the numeric subscript and a STRING addresses that exact string, and every string is rendered with ObjectScript quoting, so a comma, a quote, a caret, an accent or a control character inside a key is DATA and not syntax \u{2014} `[\"X\", \"ACME, INC.\", 1]` is three subscripts. The same is true of `value`: any bytes are data and are escaped on the way in. Note IRIS canonicalises a canonic numeric string, so `\"1\"` and `1` are the SAME node; a non-canonic one such as `\"01\"`, `\"1.0\"` or `\"-0\"` is a DIFFERENT, string-subscripted node, which is why the distinction is preserved rather than normalised away. Every node reports `$DATA` as a NUMBER (0, 1, 10 or 11) plus `data_meaning`, `has_value` and `has_children`, because `$GET` returns the empty string both for a node whose value IS empty and for a node that has children and NO value of its own: `value: \"\"` with `has_value: true` is an empty value, `value: null` with `has_value: false` is no value, and collapsing those is the bug this replaces. `set` reports `created` plus the `$DATA` before and after, read back OUT of IRIS after the write rather than assumed from the fact that IRIS accepted the statement \u{2014} so a write that did not land is reported as WRITE_DID_NOT_LAND, not as a success. A write to a RESERVED global is refused: the % family (except your own ^%z\u{2026} and ^%Z\u{2026}), the ^odd\u{2026} class dictionary, ^SYS, ^ROUTINE, ^rINDEX/^rMAP/^rOBJ, and the ^Ens/^EnsLib/^IRIS/^IPM/^AQDev/^UnitTest families \u{2014} with SYSTEM_GLOBAL_WRITE_REFUSED and no configuration override. A name that differs from one of those only in LETTER CASE is refused separately as GLOBAL_FAMILY_UNDETERMINED, because IRIS global names are case-sensitive and this call cannot establish which global you meant. `list` and `walk` are PAGED and say why they stopped: `complete` plus `stopped_because` of `done` (that is all of it), `cap` (the node/subscript limit \u{2014} ask for the next page) or `time` (the walk ran out of its 5-second budget, so how much remains is UNKNOWN \u{2014} narrow the subtree rather than paging blindly). A truncated or unreadable reply is an ERROR naming the global, never an empty result, because \"this global is empty\" and \"I could not read this global\" are different answers. Resume with `after_subscript` (list) or by passing a previous page's `resume_after` back as `after_node` (walk) \u{2014} never by rebuilding the reference yourself. Extended references (`^|\"NS\"|G`) are refused: pass the target namespace in `namespace`. namespace: optional, defaults to the connection namespace."
     )]
     async fn iris_global(
         &self,
@@ -11410,6 +11647,10 @@ impl ServerHandler for IrisTools {
         // — `check_reload` re-probes a changed .iris-agentic-dev.toml and can land on a Live
         // instance, and #110's lazy re-probe adopts a connection into a router that was built
         // while disconnected.
+        // #579: before the write gate, because it refuses on every connection — including none.
+        if let Some(action) = withheld_by_toolset(self.toolset, &request.name, &args_of(&request)) {
+            return Err(self.action_not_in_toolset_error(&request.name, action));
+        }
         if let Some(action) = mutating_call(&request.name, &args_of(&request)) {
             if self.connected_but_read_only() {
                 return Err(self.write_gated_error(&request.name, action));
@@ -11612,6 +11853,27 @@ impl IrisTools {
                 "error_code": "TOOL_NOT_IN_TOOLSET",
                 "tool": name,
                 "toolset": self.toolset.as_str(),
+            })),
+        )
+    }
+
+    /// #579: the tool is in this toolset and the action is not. Unlike `TOOL_NOT_IN_TOOLSET`, it
+    /// names no profile that would serve the action: this one was withheld on purpose, and the
+    /// reader of the envelope is the model the decision constrains (the reasoning of #169).
+    fn action_not_in_toolset_error(&self, name: &str, action: &str) -> McpError {
+        let ts = self.toolset.as_str();
+        McpError::invalid_params(
+            format!(
+                "Tool '{name}' cannot {action} in the '{ts}' toolset, so nothing was called and \
+                 nothing was written. This profile serves the namespace of a production, whose \
+                 message bodies live in globals, so it reads globals and does not write them. \
+                 Read the node with action=get, list or walk, or change the data through the \
+                 code that owns it."
+            ),
+            Some(serde_json::json!({
+                "error_code": "ACTION_NOT_IN_TOOLSET",
+                "tool": name,
+                "toolset": ts,
             })),
         )
     }

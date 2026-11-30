@@ -62,6 +62,7 @@ use rust_source_scan::{find_chars, fn_body, mask_of, match_paren, strip_test_mod
 /// Adding a code without adding a row here fails `every_emitted_code_has_a_remedy`. That is the
 /// whole point: the gate is at authoring time, when the author still knows what the caller should do.
 const REMEDIES: &[(&str, &str)] = &[
+    ("ACTION_NOT_IN_TOOLSET", "the tool is served but this toolset withholds that action on purpose, so nothing ran and nothing was written; use one of the actions the tool's schema lists here (for iris_global under interop,routines: get, list or walk), or change the data through the code that owns it — a different toolset is the operator's decision, not a retry"),
     ("ADMIN_WRITE_DISABLED", "admin write tools are off unless asked for; set IRIS_ADMIN_TOOLS=1 in the server's environment and restart it, or make the change in the Management Portal instead"),
     ("ATELIER_NOT_FOUND", "the Atelier REST API is not served at that path, so NOTHING was read and this is not a report that the document is absent; check the /api/atelier web application is enabled on the instance and that IRIS_WEB_PORT points at the right one"),
     ("BASELINE_UNAVAILABLE", "the committed side of the comparison could not be read, so no verdict exists; check the production class is readable with iris_doc(mode=get) and retry — an unread baseline is not an empty production"),
