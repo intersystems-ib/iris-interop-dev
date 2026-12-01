@@ -684,17 +684,10 @@ async fn handle_get(
     let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
     // Batch get — Bug 19: fetch concurrently instead of sequentially.
     if !p.names.is_empty() {
-        // Build a fresh client for batch gets with a shorter timeout so concurrent
-        // requests fail fast and the handler returns within the MCP response deadline.
-        let batch_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .danger_accept_invalid_certs(
-                std::env::var("IRIS_INSECURE")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
-            )
-            .build()
-            .unwrap_or_else(|_| client.clone());
+        // A shorter timeout for batch gets, so concurrent requests fail fast and the handler
+        // returns within the MCP response deadline. Set per request on the shared client: a
+        // client built for the batch carries no session cookie, so each batch opened CSP
+        // sessions that held licence connections until they timed out (#43).
         let mut set = tokio::task::JoinSet::new();
         for name in &p.names {
             let url =
@@ -702,10 +695,11 @@ async fn handle_get(
             let username = iris.username.clone();
             let password = iris.password.clone();
             let name = name.clone();
-            let c = batch_client.clone();
+            let c = client.clone();
             set.spawn(async move {
                 let result = c
                     .get(&url)
+                    .timeout(std::time::Duration::from_secs(5))
                     .basic_auth(&username, Some(&password))
                     .send()
                     .await;

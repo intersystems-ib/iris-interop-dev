@@ -145,6 +145,26 @@ pub async fn upload_and_compile(
     }
 }
 
+/// The hook's whole conversation with IRIS: [`upload_and_compile`], then end the CSP session the
+/// two requests shared, whatever the verdict.
+///
+/// The hook is a process per edit. Its session used to stay open until the web application's
+/// timeout, and with a licence that counts users each open session is a connection on the user's
+/// unit: from the 26th the user pays a unit per connection, so an hour of edits spent the licence.
+/// See [`IrisConnection::end_session`]. The verdict is the one `upload_and_compile` gave: ending
+/// the session is best effort and never changes it.
+pub async fn upload_compile_and_end_session(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    doc_name: &str,
+    content: &str,
+    flags: &str,
+) -> HookVerdict {
+    let verdict = upload_and_compile(iris, client, doc_name, content, flags).await;
+    iris.end_session(client).await;
+    verdict
+}
+
 /// The ObjectScript document extensions this hook acts on. `.int` is absent on purpose: it is
 /// generated from a `.mac`, so compiling an edited `.int` would be compiling an artefact.
 pub const HOOK_EXTENSIONS: &[&str] = &["cls", "mac", "inc"];

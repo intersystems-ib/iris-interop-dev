@@ -144,14 +144,12 @@ pub async fn handle_iris_search(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(30);
-    let sync_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(sync_timeout_secs))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap_or_else(|_| client.clone());
-
-    let sync_result = sync_client
+    // The budget is set on the REQUEST, not on a client built for it: a fresh client carries no
+    // session cookie, so every search opened a CSP session that held a licence connection until
+    // it timed out (#43 keeps one session per server).
+    let sync_result = client
         .get(&sync_url)
+        .timeout(std::time::Duration::from_secs(sync_timeout_secs))
         .basic_auth(&iris.username, Some(&iris.password))
         .send()
         .await;
