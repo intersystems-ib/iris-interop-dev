@@ -90,7 +90,7 @@ impl CompileCommand {
             }
             IrisDiscovery::Explained => {
                 // Specific actionable message already emitted to stderr — exit cleanly.
-                std::process::exit(1);
+                crate::exit(1);
             }
         };
 
@@ -149,7 +149,7 @@ impl CompileCommand {
                     let msg = errs[0]["error"].as_str().unwrap_or("Upload failed");
                     let result = serde_json::json!({"success": false, "error_code": "UPLOAD_FAILED", "error": msg, "target": target});
                     output_result(&result, &self.format);
-                    std::process::exit(1);
+                    crate::exit(1);
                 }
             }
 
@@ -161,7 +161,7 @@ impl CompileCommand {
             let result = compile_result_to_json(&compile_result, target, &self.namespace);
             output_result(&result, &self.format);
             if !compile_result.success() {
-                std::process::exit(1);
+                crate::exit(1);
             }
             return Ok(());
         }
@@ -191,7 +191,7 @@ impl CompileCommand {
             } else {
                 let result = serde_json::json!({"success": false, "error_code": "IRIS_COMPILE_FAILED", "error": out, "target": "."});
                 output_result(&result, &self.format);
-                std::process::exit(1);
+                crate::exit(1);
             }
         } else if doc_name.contains('*') {
             // #313: the same guards `iris_compile` applies, from the same code. Before this the
@@ -290,7 +290,7 @@ impl CompileCommand {
             result["targets"] = serde_json::json!(targets);
             output_result(&result, &self.format);
             if !compile_result.success() {
-                std::process::exit(1);
+                crate::exit(1);
             }
         } else {
             let compile_result = iris
@@ -300,7 +300,7 @@ impl CompileCommand {
             let result = compile_result_to_json(&compile_result, target, &self.namespace);
             output_result(&result, &self.format);
             if !compile_result.success() {
-                std::process::exit(1);
+                crate::exit(1);
             }
         }
         Ok(())
@@ -319,7 +319,7 @@ fn fail(format: &str, code: &str, message: &str, target: &str, namespace: &str) 
         "namespace": namespace,
     });
     output_result(&result, format);
-    std::process::exit(1);
+    crate::exit(1);
 }
 
 fn compile_result_to_json(r: &CompileResult, target: &str, namespace: &str) -> serde_json::Value {

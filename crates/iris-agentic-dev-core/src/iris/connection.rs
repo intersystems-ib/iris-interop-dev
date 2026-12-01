@@ -1467,39 +1467,47 @@ impl IrisConnection {
     /// should fail fast (5s connect / 10s total) instead of stalling startup for the
     /// 30s general-client timeout (issue #21, upstream #85).
     pub fn probe_client() -> anyhow::Result<reqwest::Client> {
-        let insecure = std::env::var("IRIS_INSECURE")
-            .ok()
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or_else(|| {
-                std::env::var("IRIS_TLS_VERIFY")
-                    .map(|v| v == "false" || v == "0")
-                    .unwrap_or(false)
-            });
         Ok(reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
-            .danger_accept_invalid_certs(insecure)
+            .danger_accept_invalid_certs(tls_checks_off())
             .cookie_store(true) // the probe's requests share one CSP session, which it then ends
             .build()?)
     }
 
-    /// Build a reqwest Client suitable for Atelier REST calls.
-    /// TLS certificate validation is enabled by default; set `IRIS_INSECURE=true` to disable.
-    pub fn http_client() -> anyhow::Result<reqwest::Client> {
-        // IRIS_INSECURE=true or IRIS_TLS_VERIFY=false both disable TLS cert validation.
-        let insecure = std::env::var("IRIS_INSECURE")
-            .ok()
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or_else(|| {
-                std::env::var("IRIS_TLS_VERIFY")
-                    .map(|v| v == "false" || v == "0")
-                    .unwrap_or(false)
-            });
-        Ok(reqwest::Client::builder()
+    /// The settings every Atelier client shares, before its cookie store is chosen.
+    fn atelier_client_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
-            .danger_accept_invalid_certs(insecure)
-            .cookie_store(true) // reuse CSP sessions to avoid license slot exhaustion (#43)
+            .danger_accept_invalid_certs(tls_checks_off())
             .tcp_keepalive(std::time::Duration::from_secs(20)) // prevent NAT/firewall from silently dropping idle connections (#44)
+    }
+
+    /// Build a reqwest Client suitable for Atelier REST calls, for a caller with no connection in
+    /// hand (the server's shared client, `hook post-edit`, `compile`).
+    /// TLS certificate validation is enabled by default; set `IRIS_INSECURE=true` to disable.
+    ///
+    /// Its cookies go to the process's shared store, so its session is recorded and ended when the
+    /// process exits (#438); within the process it reuses one session (#43).
+    pub fn http_client() -> anyhow::Result<reqwest::Client> {
+        Ok(Self::atelier_client_builder()
+            .cookie_provider(crate::iris::csp_session::shared_store())
+            .build()?)
+    }
+
+    /// A client for one call on this connection, which rides on the CSP session of this
+    /// connection's identity (#438).
+    ///
+    /// The interop and admin handlers build a client per call. Each used to start with an empty
+    /// jar, so each call opened a session that held a licence connection until the web
+    /// application's timeout. Every client built here shares the store of (`base_url`,
+    /// `username`): one session per identity for the life of the process, ended when it exits.
+    pub fn session_client(&self) -> anyhow::Result<reqwest::Client> {
+        Ok(Self::atelier_client_builder()
+            .cookie_provider(crate::iris::csp_session::store_for(
+                &self.base_url,
+                &self.username,
+            ))
             .build()?)
     }
 
@@ -1519,7 +1527,11 @@ impl IrisConnection {
     pub async fn end_session(&self, client: &reqwest::Client) {
         let url = self.atelier_url("/?IRISLogout=end");
         match client.get(&url).send().await {
-            Ok(resp) => tracing::debug!("CSP session ended (HTTP {})", resp.status()),
+            Ok(resp) => {
+                tracing::debug!("CSP session ended (HTTP {})", resp.status());
+                // Already ended: the logout at exit (#438) must not send its stale cookie again.
+                crate::iris::csp_session::forget_everywhere(&url);
+            }
             Err(e) => tracing::debug!("could not end the CSP session: {e}"),
         }
     }
@@ -1529,6 +1541,19 @@ impl IrisConnection {
     pub fn build_exec_class_for_test(class_name: &str, code: &str) -> Vec<String> {
         Self::build_exec_class(class_name, code)
     }
+}
+
+/// Whether TLS certificate checks are off: `IRIS_INSECURE=true` (or `1`), or
+/// `IRIS_TLS_VERIFY=false` (or `0`). On by default.
+pub fn tls_checks_off() -> bool {
+    std::env::var("IRIS_INSECURE")
+        .ok()
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| {
+            std::env::var("IRIS_TLS_VERIFY")
+                .map(|v| v == "false" || v == "0")
+                .unwrap_or(false)
+        })
 }
 
 /// Map a raw `^%SYS("SystemMode")` value onto a [`SystemMode`].

@@ -193,6 +193,9 @@ pub async fn probe_atelier(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .danger_accept_invalid_certs(true)
+        // #438: an authenticated probe opens a CSP session. In the process's shared store it is
+        // recorded, reused by the clients that share it, and ended at exit.
+        .cookie_provider(crate::iris::csp_session::shared_store())
         .build()
         .ok()?;
     probe_atelier_with_client(&client, host, port, username, password, namespace).await
@@ -315,6 +318,9 @@ pub async fn discover_iris(explicit: Option<IrisConnection>) -> IrisDiscovery {
     let scan_client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(100))
         .danger_accept_invalid_certs(true)
+        // #438: an authenticated probe opens a CSP session. In the process's shared store it is
+        // recorded, reused by the clients that share it, and ended at exit.
+        .cookie_provider(crate::iris::csp_session::shared_store())
         .build()
     {
         Ok(c) => std::sync::Arc::new(c),
@@ -504,6 +510,9 @@ async fn probe_atelier_for_container(
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(2000))
         .danger_accept_invalid_certs(true)
+        // #438: an authenticated probe opens a CSP session. In the process's shared store it is
+        // recorded, reused by the clients that share it, and ended at exit.
+        .cookie_provider(crate::iris::csp_session::shared_store())
         .build()
     {
         Ok(c) => c,
@@ -647,6 +656,9 @@ async fn discover_via_docker() -> Option<IrisConnection> {
     let probe_client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .danger_accept_invalid_certs(true)
+        // #438: an authenticated probe opens a CSP session. In the process's shared store it is
+        // recorded, reused by the clients that share it, and ended at exit.
+        .cookie_provider(crate::iris::csp_session::shared_store())
         .build()
     {
         Ok(c) => c,

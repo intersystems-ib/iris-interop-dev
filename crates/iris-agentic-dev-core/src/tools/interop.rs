@@ -538,7 +538,7 @@ pub async fn ensure_interop_namespace(
     if cache.lock().map(|c| c.contains(&key)).unwrap_or(false) {
         return None;
     }
-    let client = IrisConnection::http_client().ok()?;
+    let client = iris.session_client().ok()?;
     let probe = iris.query(INTEROP_PROBE_SQL, vec![], ns, &client).await;
     let n = match &probe {
         Ok(resp) => resp["result"]["content"][0]["n"].as_i64()?,
@@ -1180,7 +1180,7 @@ fn docker_required_interop() -> Result<CallToolResult, McpError> {
 /// `iris.execute()`, which returns DOCKER_REQUIRED when IRIS_CONTAINER is unset.) With the A2
 /// fix to the executor class, the `Write "OK"` / `Write "ERROR:..."` output is captured.
 async fn exec_http(iris: &IrisConnection, code: &str, ns: &str) -> anyhow::Result<String> {
-    let client = IrisConnection::http_client()?;
+    let client = iris.session_client()?;
     iris.execute_via_generator(code, ns, &client).await
 }
 
@@ -1489,7 +1489,7 @@ pub async fn interop_logs_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let conditions = match log_type_conditions(&params.log_type) {
         Ok(c) => c,
         Err(why) => return err_json("INVALID_PARAMS", &why),
@@ -1535,7 +1535,7 @@ pub async fn interop_queues_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // A6: query the requested production namespace, not the connection default.
     let ns = namespace.as_deref().unwrap_or(iris.namespace.as_str());
     match iris
@@ -1792,7 +1792,7 @@ pub async fn interop_message_search_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // A6: query the requested production namespace, not the connection default.
     let ns = params
         .namespace
@@ -2085,7 +2085,7 @@ pub async fn interop_trace_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let ns = namespace.as_deref().unwrap_or(iris.namespace.as_str());
     // #101: one shared classifier (auth, then network, then interop) — see
     // `classify_iris_error`.
@@ -2167,7 +2167,7 @@ pub async fn interop_partners_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let ns = namespace.as_deref().unwrap_or(iris.namespace.as_str());
     match iris
         .query(
@@ -3185,7 +3185,8 @@ pub async fn interop_production_item_impl(
     // Keeping outer copies would reintroduce exactly the drift #329 closed — two resolutions of
     // the same thing, one of them unexercised.
     let ns = &params.namespace;
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
 
     match params.action.as_str() {
@@ -3506,7 +3507,8 @@ pub async fn interop_credential_list_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     match iris
         .query(
@@ -3551,7 +3553,8 @@ pub async fn interop_credential_manage_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     let id = os_str_expr(&params.id);
     let ns = &params.namespace;
@@ -3864,7 +3867,8 @@ pub async fn interop_lookup_manage_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     let ns = &params.namespace;
 
@@ -4060,7 +4064,8 @@ pub async fn interop_lookup_transfer_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     let ns = &params.namespace;
     let table = os_str_expr(&params.table);
@@ -4169,7 +4174,8 @@ pub async fn interop_autostart_get_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     // Read ^Ens.AutoStart directly — GetAutoStart() does not exist
     let code = r#"Write $GET(^Ens.AutoStart)"#;
@@ -4199,7 +4205,8 @@ pub async fn interop_autostart_set_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client()
+    let client = iris
+        .session_client()
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     let ns = &params.namespace;
     let enabled = params.enabled.unwrap_or(true);
@@ -4622,7 +4629,7 @@ pub async fn handle_iris_message_body(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
 
     // message_id is an i64 and max_bytes a u32 — both are numeric, so nothing
     // user-controlled reaches the generated source as a string here.
@@ -4817,7 +4824,7 @@ pub async fn handle_iris_business_rule_info(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
 
     let exists_code = r#"Write ##class(%Dictionary.ClassDefinition).%ExistsId("Ens.Rule.RuleSet")"#;
     match iris
@@ -5064,7 +5071,7 @@ pub async fn handle_iris_production_diff(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let ns = &params.namespace;
 
     let prod_name = if let Some(p) = &params.production {

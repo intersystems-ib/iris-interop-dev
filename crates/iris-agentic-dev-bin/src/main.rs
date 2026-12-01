@@ -140,13 +140,65 @@ fn open_log_file(path: &str) -> std::io::Result<FileSink> {
 /// the guard would be correct and inert. Two seconds is one HTTP round trip to a local instance
 /// with room to spare, and it is an upper bound, not a wait: a process with nothing in flight
 /// exits immediately.
+///
+/// #438: after the runtime, every CSP session the process opened is ended, so none holds a licence
+/// connection until the web application's timeout. A SIGTERM or Ctrl-C (an MCP client stopping its
+/// server) takes the same way out instead of killing the process before the logout.
 fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(run());
+    let outcome = rt.block_on(async {
+        tokio::select! {
+            result = run() => Outcome::Finished(result),
+            signal = shutdown_signal() => Outcome::Signalled(signal),
+        }
+    });
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
-    result
+    iris_agentic_dev_core::iris::csp_session::logout_blocking(LOGOUT_TIMEOUT);
+    match outcome {
+        Outcome::Finished(result) => result,
+        Outcome::Signalled(code) => std::process::exit(code),
+    }
+}
+
+/// How long the logout at exit may take in all. A session it cannot end still times out on its own.
+const LOGOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+enum Outcome {
+    Finished(Result<()>),
+    /// The exit code for the signal, 128 + its number.
+    Signalled(i32),
+}
+
+/// The first SIGTERM or Ctrl-C, as the exit code a shell gives it.
+async fn shutdown_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                _ = term.recv() => 143,
+                _ = tokio::signal::ctrl_c() => 130,
+            },
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                130
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
+/// `std::process::exit` for a command that may have opened CSP sessions: ends them first (#438),
+/// which the exit itself would skip.
+pub(crate) fn exit(code: i32) -> ! {
+    iris_agentic_dev_core::iris::csp_session::logout_blocking(LOGOUT_TIMEOUT);
+    std::process::exit(code)
 }
 
 async fn run() -> Result<()> {
