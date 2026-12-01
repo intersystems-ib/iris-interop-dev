@@ -701,6 +701,8 @@ impl IrisConnection {
         // One extra round-trip at startup; result cached for session lifetime.
         let mode = self.detect_system_mode(&client).await;
         self.system_mode = mode;
+        // The probe's client is dropped here; its session would stay open until it timed out.
+        self.end_session(&client).await;
         tracing::info!(
             host = %self.base_url,
             version = ?self.version,
@@ -1477,6 +1479,7 @@ impl IrisConnection {
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
             .danger_accept_invalid_certs(insecure)
+            .cookie_store(true) // the probe's requests share one CSP session, which it then ends
             .build()?)
     }
 
@@ -1498,6 +1501,27 @@ impl IrisConnection {
             .cookie_store(true) // reuse CSP sessions to avoid license slot exhaustion (#43)
             .tcp_keepalive(std::time::Duration::from_secs(20)) // prevent NAT/firewall from silently dropping idle connections (#44)
             .build()?)
+    }
+
+    /// End the CSP session that `client`'s cookie names, for a caller that is done with it: the
+    /// startup probe, and processes that live for one call (`hook post-edit`, `compile`).
+    ///
+    /// #43 keeps ONE session for the life of a client. A process that exits leaves that session
+    /// open until the web application's timeout (3600 s for `/api/atelier` by default), and with
+    /// a licence that counts users every open session is a connection: up to
+    /// `$SYSTEM.License.MaxConnections()` (25) share the user's unit, and past that the user
+    /// takes one unit per connection. A hook run per edit therefore spent the licence in about
+    /// an hour of editing. `IRISLogout=end` ends the session at once.
+    ///
+    /// IRIS answers the logout with a 401 and no body: that is its normal reply, and nothing is
+    /// decided on it. Best effort, by design — a session this fails to end still times out on
+    /// its own, so a failure here is logged, never reported as the caller's outcome.
+    pub async fn end_session(&self, client: &reqwest::Client) {
+        let url = self.atelier_url("/?IRISLogout=end");
+        match client.get(&url).send().await {
+            Ok(resp) => tracing::debug!("CSP session ended (HTTP {})", resp.status()),
+            Err(e) => tracing::debug!("could not end the CSP session: {e}"),
+        }
     }
 
     /// Test accessor for build_exec_class. Exposed for integration tests.

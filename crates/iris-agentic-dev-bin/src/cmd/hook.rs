@@ -8,8 +8,8 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use iris_agentic_dev_core::hook::{
-    decide_hook_path, is_objectscript_source, project_root_for_hook, upload_and_compile,
-    HookPathDecision, HookVerdict,
+    decide_hook_path, is_objectscript_source, project_root_for_hook,
+    upload_compile_and_end_session, HookPathDecision, HookVerdict,
 };
 use iris_agentic_dev_core::iris::{
     connection::IrisConnection,
@@ -218,7 +218,8 @@ impl PostEditCommand {
         iris.namespace = resolved_ns;
 
         let client = IrisConnection::http_client()?;
-        let verdict = upload_and_compile(&iris, &client, &doc, &content, &self.flags).await;
+        let verdict =
+            upload_compile_and_end_session(&iris, &client, &doc, &content, &self.flags).await;
 
         match verdict {
             HookVerdict::Compiled { doc } => {
