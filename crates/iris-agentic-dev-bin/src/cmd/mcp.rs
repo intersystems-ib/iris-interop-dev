@@ -155,12 +155,15 @@ impl McpCommand {
                 format!("{}://{}:{}/{}", scheme, host, port, prefix)
             };
             let username = self.username.as_deref().unwrap_or("_SYSTEM");
-            let password = self.password.as_deref().unwrap_or("SYS");
+            let password = iris_agentic_dev_core::iris::workspace_config::explicit_flag_password(
+                self.password.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
             Some(IrisConnection::new(
                 base_url,
                 &self.namespace,
                 username,
-                password,
+                &password,
                 DiscoverySource::ExplicitFlag,
             ))
         } else {

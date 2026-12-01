@@ -41,6 +41,10 @@ pub enum ConfigProblem {
     Unreadable,
     /// The file was read and is not valid TOML, or does not match `WorkspaceConfig`.
     Unparseable,
+    /// The file names a target (`host` or `container`) and no `password`, and `IRIS_PASSWORD` is
+    /// unset. #584: this used to connect with `SYS`, a credential nobody wrote down — #189 removed
+    /// the same fallback from the VS Code reader.
+    MissingPassword,
 }
 
 /// A config file exists at `path` and cannot be used.
@@ -67,6 +71,16 @@ impl UnusableConfig {
         let what = match self.problem {
             ConfigProblem::Unreadable => "could not be read",
             ConfigProblem::Unparseable => "is not valid TOML",
+            ConfigProblem::MissingPassword => {
+                return format!(
+                    "{} names an IRIS instance but no password — refusing to continue: {}\n\n\
+                     Add `password = \"...\"` to the file, or set IRIS_PASSWORD where the server \
+                     or hook runs. Without either, the connection used the default password SYS \
+                     without saying so.",
+                    self.path.display(),
+                    self.detail
+                )
+            }
         };
         format!(
             "{} {} — refusing to continue: {}\n\n\
@@ -176,7 +190,47 @@ pub fn load_workspace_config_with_path(
         problem: ConfigProblem::Unparseable,
         detail: e.to_string(),
     })?;
+    // #584: checked here, in the one loader every path goes through — startup, hot-reload, the
+    // hook, `compile` and `check_config` — so none of them can connect with a password nobody gave.
+    if let Some(detail) = missing_password(&cfg, std::env::var("IRIS_PASSWORD").ok().as_deref()) {
+        return Err(UnusableConfig {
+            path: config_path,
+            problem: ConfigProblem::MissingPassword,
+            detail,
+        });
+    }
     Ok(Some((cfg, config_path)))
+}
+
+/// Why a file that names a target cannot be used for want of a password, or `None` when it can.
+///
+/// A password comes from the file or from `IRIS_PASSWORD` (`env_password`). A file that names no
+/// target chooses nothing, so the cascade below it answers with its own rules; a `docker_only`
+/// file reaches IRIS through `docker exec` and never sends one.
+pub fn missing_password(cfg: &WorkspaceConfig, env_password: Option<&str>) -> Option<String> {
+    if cfg.password.is_some() || env_password.is_some() || cfg.docker_only {
+        return None;
+    }
+    let target = match (&cfg.host, &cfg.container) {
+        (Some(host), _) => format!("host = \"{host}\""),
+        (None, Some(container)) => format!("container = \"{container}\""),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "{target}, no `password` in the file, and IRIS_PASSWORD is not set"
+    ))
+}
+
+/// The password for a connection named by `--host`: `--password`, which clap also fills from
+/// `IRIS_PASSWORD`. #584: a missing one used to become `SYS`, the same invented credential
+/// [`missing_password`] refuses for the connection file.
+pub fn explicit_flag_password(password: Option<&str>) -> Result<String, String> {
+    password.map(str::to_string).ok_or_else(|| {
+        "--host names an IRIS instance but no password was given — refusing to continue. Pass \
+         --password, or set IRIS_PASSWORD. Without either, the connection used the default \
+         password SYS without saying so."
+            .to_string()
+    })
 }
 
 /// #410: which layer actually produced the live connection, and therefore what
@@ -439,6 +493,8 @@ pub fn workspace_config_to_connection(
             .password
             .clone()
             .or_else(|| std::env::var("IRIS_PASSWORD").ok())
+            // Not reached through the loaders: they refuse this file when both are missing
+            // (#584, `missing_password`). Only a caller that skips the loader gets here.
             .unwrap_or_else(|| "SYS".to_string());
         // If container is also specified alongside host, update IRIS_CONTAINER so docker
         // exec tools (iris_execute fallback, iris_test, etc.) target the right container,
@@ -482,6 +538,8 @@ pub fn workspace_config_to_connection(
             .password
             .clone()
             .or_else(|| std::env::var("IRIS_PASSWORD").ok())
+            // Not reached through the loaders: they refuse this file when both are missing
+            // (#584, `missing_password`). Only a caller that skips the loader gets here.
             .unwrap_or_else(|| "SYS".to_string());
         if let Some(ref ns_val) = cfg.namespace {
             std::env::set_var("IRIS_NAMESPACE", ns_val);
@@ -677,7 +735,7 @@ mod tests {
     #[test]
     fn a_valid_config_still_loads() {
         load_in(
-            Some("container = \"my-iris\"\nnamespace = \"APP\"\n"),
+            Some("container = \"my-iris\"\nnamespace = \"APP\"\npassword = \"test-pw\"\n"),
             |root| {
                 let cfg = load_workspace_config(Some(root))
                     .expect("valid TOML must not error")
@@ -741,7 +799,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".iris-agentic-dev.toml"),
-            "host = \"path-host\"\nweb_port = 52773\n",
+            "host = \"path-host\"\nweb_port = 52773\npassword = \"test-pw\"\n",
         )
         .unwrap();
         let ws = dir.path().to_str().unwrap();
