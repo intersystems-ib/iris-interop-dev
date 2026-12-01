@@ -70,7 +70,7 @@ fn test_load_returns_none_when_no_file() {
 fn test_load_parses_container_field() {
     let _g = env_guard();
     let dir = tempfile::TempDir::new().unwrap();
-    write_toml(&dir, r#"container = "test-iris""#);
+    write_toml(&dir, "container = \"test-iris\"\npassword = \"test-pw\"\n");
     let cfg = load_workspace_config(Some(dir.path().to_str().unwrap()))
         .expect("valid config must not be an error (#312)")
         .expect("valid config must not read as absent");
@@ -337,6 +337,7 @@ fn test_load_parses_web_prefix_field() {
 host = "iris.example.com"
 web_port = 80
 web_prefix = "irisaicore"
+password = "test-pw"
 "#,
     );
     let cfg = load_workspace_config(Some(dir.path().to_str().unwrap()))
@@ -457,6 +458,7 @@ fn test_load_parses_scheme_field() {
 host = "iris.example.com"
 web_port = 443
 scheme = "https"
+password = "test-pw"
 "#,
     );
     let cfg = load_workspace_config(Some(dir.path().to_str().unwrap()))

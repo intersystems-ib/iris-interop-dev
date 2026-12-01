@@ -8899,6 +8899,9 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     "problem": match e.problem {
                         crate::iris::workspace_config::ConfigProblem::Unreadable => "unreadable",
                         crate::iris::workspace_config::ConfigProblem::Unparseable => "unparseable",
+                        crate::iris::workspace_config::ConfigProblem::MissingPassword => {
+                            "missing_password"
+                        }
                     },
                     "detail": e.detail,
                     "hint": e.message(),
@@ -13545,7 +13548,8 @@ mod schema_normalization_tests {
     async fn a_file_edit_does_not_displace_a_connection_named_by_a_flag() {
         use crate::iris::connection::{DiscoverySource, IrisConnection};
         use crate::tools::{ConfigWatcher, ConnectionSource, ConnectionState, IrisTools, Toolset};
-        const FILE: &str = "host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\n";
+        const FILE: &str =
+            "host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\npassword = \"test-pw\"\n";
 
         async fn reload_once(
             src: DiscoverySource,

@@ -40,26 +40,33 @@ pub struct CompileCommand {
 
 impl CompileCommand {
     pub async fn run(self) -> Result<()> {
-        let explicit = self.host.as_ref().map(|host| {
-            // Honor prefix + scheme — behind a webgateway (IRIS_WEB_PREFIX) the bare
-            // http://host:port form can't reach Atelier at all (issue #21, upstream #85).
-            let scheme = self.scheme.trim_matches('/');
-            let prefix = self.web_prefix.trim_matches('/');
-            let base_url = if prefix.is_empty() {
-                format!("{}://{}:{}", scheme, host, self.web_port)
-            } else {
-                format!("{}://{}:{}/{}", scheme, host, self.web_port, prefix)
-            };
-            let username = self.username.as_deref().unwrap_or("_SYSTEM");
-            let password = self.password.as_deref().unwrap_or("SYS");
-            IrisConnection::new(
-                base_url,
-                &self.namespace,
-                username,
-                password,
-                DiscoverySource::ExplicitFlag,
-            )
-        });
+        let explicit = match self.host.as_ref() {
+            None => None,
+            Some(host) => {
+                // Honor prefix + scheme — behind a webgateway (IRIS_WEB_PREFIX) the bare
+                // http://host:port form can't reach Atelier at all (issue #21, upstream #85).
+                let scheme = self.scheme.trim_matches('/');
+                let prefix = self.web_prefix.trim_matches('/');
+                let base_url = if prefix.is_empty() {
+                    format!("{}://{}:{}", scheme, host, self.web_port)
+                } else {
+                    format!("{}://{}:{}/{}", scheme, host, self.web_port, prefix)
+                };
+                let username = self.username.as_deref().unwrap_or("_SYSTEM");
+                let password =
+                    iris_agentic_dev_core::iris::workspace_config::explicit_flag_password(
+                        self.password.as_deref(),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                Some(IrisConnection::new(
+                    base_url,
+                    &self.namespace,
+                    username,
+                    &password,
+                    DiscoverySource::ExplicitFlag,
+                ))
+            }
+        };
 
         // Load .iris-agentic-dev.toml — takes precedence over env vars but not CLI flags (FR-006, FR-007).
         let ws_path = std::env::var("OBJECTSCRIPT_WORKSPACE").ok();

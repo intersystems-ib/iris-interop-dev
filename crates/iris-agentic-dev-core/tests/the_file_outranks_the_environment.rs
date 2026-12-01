@@ -137,7 +137,9 @@ fn a_file_naming_a_host_is_followed_and_reported() {
     // The positive control for the test above: the SAME call, one key different, must come back
     // with both a connection and a path — otherwise the assertion above would also pass against
     // a function that never reports a provenance at all.
-    let dir = workspace_with("host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\n");
+    let dir = workspace_with(
+        "host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\npassword = \"test-pw\"\n",
+    );
     let ws = dir.path().to_str().unwrap();
 
     let (conn, origin) = resolve_connection(None, Some(ws), "USER").expect("a parseable file");
@@ -256,7 +258,9 @@ fn check_config_of(args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
 /// The reported repro, step 3 — now inverted.
 #[test]
 fn a_workspace_file_outranks_iris_host() {
-    let dir = workspace_with("host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\n");
+    let dir = workspace_with(
+        "host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\npassword = \"test-pw\"\n",
+    );
     let cfg = check_config_of(
         &["--workspace", dir.path().to_str().unwrap()],
         &[
@@ -313,7 +317,9 @@ fn iris_host_alone_still_connects_and_says_so() {
 /// true because `check_reload` honours the flag too.
 #[test]
 fn a_real_host_flag_outranks_the_file_and_the_warning_says_so() {
-    let dir = workspace_with("host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\n");
+    let dir = workspace_with(
+        "host = \"127.0.0.1\"\nweb_port = 45080\nnamespace = \"FILEWINS\"\npassword = \"test-pw\"\n",
+    );
     let cfg = check_config_of(
         &[
             "--workspace",
@@ -324,6 +330,9 @@ fn a_real_host_flag_outranks_the_file_and_the_warning_says_so() {
             "59999",
             "--namespace",
             "FLAGWINS",
+            // #584: --host needs a password of its own.
+            "--password",
+            "test-pw",
         ],
         &[],
     );

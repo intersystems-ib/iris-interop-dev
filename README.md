@@ -220,6 +220,11 @@ username = "_SYSTEM"
 password = "SYS"
 ```
 
+A file that names `host` or `container` needs a password: `password` in the file, or `IRIS_PASSWORD`
+in the environment (which keeps it out of a committed file). Without either, the server refuses to
+start, `hook post-edit` blocks the edit and `check_config` reports `problem: missing_password`; it no
+longer connects with `SYS` in silence (#584). A `docker_only` file needs none.
+
 **Port reference**
 
 | IRIS version | Web server | Default port |
@@ -280,7 +285,7 @@ server — run the ISC Web Gateway container alongside IRIS and point `web_port`
 | `IRIS_SCHEME` | `http` | `http` or `https` |
 | `IRIS_WEB_PREFIX` | _(empty)_ | URL path prefix for non-root gateway installs (e.g. `irishealth`) |
 | `IRIS_USERNAME` | `_SYSTEM` | IRIS username |
-| `IRIS_PASSWORD` | `SYS` | IRIS password |
+| `IRIS_PASSWORD` | `SYS` | IRIS password. The default applies only when the environment chooses the instance (`IRIS_HOST`, or the localhost and Docker scans). A `.iris-agentic-dev.toml` that names `host` or `container`, or a `--host` flag, needs a password from the file, `--password` or this variable, and is refused without one (#584) |
 | `IRIS_NAMESPACE` | `USER` | Default namespace |
 | `IRIS_CONTAINER` | _(empty)_ | Docker container name — required for Docker-dependent tools |
 | `IRIS_TOOLSET` | `interop` | Tool surface: `interop` (the locked profile), `routines` (legacy routines and globals, #531), `interop,routines` (both on one server, globals read-only, #579), `baseline` (full upstream surface), `nostub` or `merged`. An unrecognised name, or a list naming anything but `interop` and `routines`, refuses to start (#541). Same as `--toolset` |
