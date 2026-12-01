@@ -68,7 +68,7 @@ impl HookCommand {
 /// managed to print "Compile errors in X" to nobody.
 fn block(msg: String) -> ! {
     eprintln!("{msg}");
-    std::process::exit(2);
+    crate::exit(2);
 }
 
 impl PostEditCommand {

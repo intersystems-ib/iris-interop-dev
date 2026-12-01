@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod csp_session;
 pub mod discovery;
 pub mod vscode_config;
 pub mod workspace_config;

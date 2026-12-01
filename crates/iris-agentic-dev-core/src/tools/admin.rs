@@ -53,7 +53,7 @@ pub async fn admin_list_namespaces_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     match iris
         .query(
             "SELECT Name, Globals, Routines FROM Config.Namespaces ORDER BY Name",
@@ -94,7 +94,7 @@ pub async fn admin_list_databases_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // Use SYS.Database:List query (documented in IRIS class reference)
     let code = r#"Set tRS=##class(%ResultSet).%New("SYS.Database:List")
 Set tSC=tRS.Execute()
@@ -133,7 +133,7 @@ pub async fn admin_list_users_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // Fetch all to get total_count; password never exposed
     match iris
         .query(
@@ -185,7 +185,7 @@ pub async fn admin_list_roles_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     match iris
         .query(
             "SELECT Name, Description FROM Security.Roles ORDER BY Name",
@@ -230,7 +230,7 @@ pub async fn admin_list_webapps_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // Try with Type column first; fall back to without if needed
     let resp = iris
         .query(
@@ -306,7 +306,7 @@ pub async fn admin_list_user_roles_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let un = os_str_expr(username);
     let code = format!(
         r#"Set tSC=##class(Security.Users).Get({un},.props)
@@ -345,7 +345,7 @@ pub async fn admin_get_webapp_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let p = os_str_expr(path);
     let code = format!(
         r#"Set tSC=##class(Security.Applications).Get({p},.props)
@@ -390,7 +390,7 @@ pub async fn admin_check_permission_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     // Map common permission names to IRIS operation codes
     let perm_upper = permission.to_uppercase();
     let op = match perm_upper.as_str() {
@@ -441,7 +441,7 @@ pub async fn admin_create_user_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let un = os_str_expr(username);
     let pw = os_str_expr(password);
     let fn_ = os_str_expr(full_name.unwrap_or(""));
@@ -486,7 +486,7 @@ pub async fn admin_update_user_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let un = os_str_expr(username);
     let mut set_lines = String::new();
     if let Some(pw) = password {
@@ -537,7 +537,7 @@ pub async fn admin_delete_user_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let un = os_str_expr(username);
     let code = format!(
         r#"If '##class(Security.Users).Exists({un}) {{ Write "ERROR:USER_NOT_FOUND:User not found: "_{un} Quit }}
@@ -576,7 +576,7 @@ pub async fn admin_create_namespace_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let nm = os_str_expr(name);
     let cd = os_str_expr(code_database);
     let dd = os_str_expr(data_database);
@@ -689,7 +689,7 @@ pub async fn admin_delete_namespace_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let nm = os_str_expr(name);
     // Deletes namespace definition only — databases are NOT deleted (by design)
     let code = format!(
@@ -731,7 +731,7 @@ pub async fn admin_create_webapp_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let p = os_str_expr(path);
     let ns = os_str_expr(namespace);
     let dc = os_str_expr(dispatch_class.unwrap_or(""));
@@ -772,7 +772,7 @@ pub async fn admin_delete_webapp_impl(
         Some(i) => i,
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
-    let client = IrisConnection::http_client().map_err(|_| iris_unreachable())?;
+    let client = iris.session_client().map_err(|_| iris_unreachable())?;
     let p = os_str_expr(path);
     let code = format!(
         r#"Set tSC=##class(Security.Applications).Get({p},.props)
