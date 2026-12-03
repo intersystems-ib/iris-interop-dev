@@ -209,22 +209,9 @@ fn every_production_item_builder_restores_the_device_before_reporting() {
             "set_enabled",
             interop::build_set_enabled_code("My.Prod", "MyItem", true),
         ),
-        (
-            "add_item",
-            interop::build_add_item_code(
-                "My.Prod",
-                "MyItem",
-                "My.BS.Thing",
-                true,
-                None,
-                None,
-                &std::collections::HashMap::new(),
-            ),
-        ),
-        (
-            "remove_item",
-            interop::build_remove_item_code("My.Prod", "MyItem"),
-        ),
+        // #578: `add`/`remove` no longer call UpdateProduction themselves; the live update that
+        // follows their class edit is its own builder, and it is the one that must be bracketed.
+        ("apply_update", interop::build_apply_update_code("My.Prod")),
         (
             "set_settings",
             interop::build_set_settings_code(
@@ -269,7 +256,7 @@ fn every_production_item_builder_restores_the_device_before_reporting() {
     println!("builders checked: {checked}");
 }
 
-/// The population guard. The four builders above are the ones with a pure entry point; the
+/// The population guard. The builders above are the ones with a pure entry point; the
 /// `Ens.Director` lifecycle calls are built inside `async fn`s, so their text is only reachable
 /// by reading the source. Derived rather than listed, so a NEW mutating call cannot be added
 /// without either bracketing it or amending this test.

@@ -2884,6 +2884,85 @@ pub fn read_class_save_marker(out: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// #578: what `add` and `remove` end with. They no longer call `SaveToClass()` (which regenerates
+/// the whole XData, dropping its comments), and they no longer call `UpdateProduction` either: the
+/// class is edited from Rust between the two, so the order #408 kept — class first, then the live
+/// update — needs the update to be a separate step. This one reports the name and, on a second
+/// line, whether the production is the RUNNING one, so the caller knows whether that step is due.
+pub const REPORT_OK_AND_RUNNING: &str = "Set tRun=\"\" Do ##class(Ens.Director).GetProductionStatus(.tRun,.s2)\nWrite \"OK:\"_tProdName\nIf tRun=tProdName { Write !,\"PRODUCTION_RUNNING:1\" }";
+
+/// #578: splits the running marker off an `add`/`remove` answer. `true` means the target is the
+/// running production and `build_apply_update_code` is due. Absence means it is not running: the
+/// marker is written only when it is, so its absence is a statement, not a missing field.
+pub fn read_running_marker(out: &str) -> (&str, bool) {
+    const MARKER: &str = "PRODUCTION_RUNNING:1";
+    match out.find(MARKER) {
+        None => (out.trim(), false),
+        Some(i) => (out[..i].trim(), true),
+    }
+}
+
+/// #578: the live update that follows the class edit, when the target production is running.
+///
+/// Guarded again here: the production can have stopped since `add`/`remove` looked, and
+/// `UpdateProduction` on a stopped production is an error to report, not to run.
+pub fn build_apply_update_code(production: &str) -> String {
+    format!(
+        r#"{prologue}
+Set tRun="" Do ##class(Ens.Director).GetProductionStatus(.tRun,.s2)
+If tRun=tProdName {{ {update} If $$$ISERR(tSC5) {{ Write "ERROR:UPDATE_FAILED:"_$System.Status.GetErrorText(tSC5) Quit }} }}
+Write "OK:"_tProdName"#,
+        prologue = resolve_production_prologue(production),
+        update = UPDATE_PRODUCTION_KEEPING_DEVICE,
+    )
+}
+
+/// #578: the class edit one `add`/`remove` asks for.
+pub enum ClassEditRequest<'a> {
+    Add(&'a crate::tools::production_xdata::NewItem),
+    Remove(&'a str),
+}
+
+/// Read the production class and plan the one-element edit. `Err` carries why the class cannot be
+/// edited as text (unreadable, or not a production definition this edit understands).
+pub async fn plan_class_edit(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    namespace: &str,
+    production: &str,
+    request: &ClassEditRequest<'_>,
+) -> Result<crate::tools::production_xdata::XDataEdit, crate::tools::production_xdata::ClassEditError>
+{
+    use crate::tools::production_xdata as px;
+    let text = px::read_class_text(iris, client, production, namespace).await?;
+    match request {
+        ClassEditRequest::Add(item) => px::plan_add(&text, item),
+        ClassEditRequest::Remove(name) => px::plan_remove(&text, name),
+    }
+    .map_err(px::ClassEditError::Unusable)
+}
+
+/// #578: the envelope's account of the class step, beside `class_saved`.
+pub fn attach_class_outcome(
+    env: &mut serde_json::Value,
+    outcome: &crate::tools::production_xdata::ClassOutcome,
+) {
+    use crate::tools::production_xdata::ClassOutcome;
+    attach_class_save(env, outcome.error());
+    match outcome {
+        ClassOutcome::Saved => {
+            env["class_edit"] = serde_json::json!("element_only");
+        }
+        ClassOutcome::AlreadyInStep(why) => {
+            env["class_edit"] = serde_json::json!("none_needed");
+            env["class_note"] = serde_json::json!(why);
+        }
+        ClassOutcome::NotSaved(_) => {
+            env["class_edit"] = serde_json::json!("not_written");
+        }
+    }
+}
+
 /// #408: the success envelope's account of whether the production CLASS now matches the
 /// live configuration. One place, so the five actions cannot drift apart.
 pub fn attach_class_save(env: &mut serde_json::Value, class_error: Option<&str>) {
@@ -2976,15 +3055,11 @@ Set tItem.Enabled={enabled}
 {extra}Do tProd.Items.Insert(tItem)
 Set tSC4=tProd.%Save()
 If $$$ISERR(tSC4) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC4) Quit }}
-{class_save}Set tRun="" Do ##class(Ens.Director).GetProductionStatus(.tRun,.s2)
-If tRun=tProdName {{ {update} If $$$ISERR(tSC5) {{ Write "ERROR:UPDATE_FAILED:"_$System.Status.GetErrorText(tSC5) Quit }} }}
-Write "OK:"_tProdName{class_save_report}"#,
+{report_running}"#,
         prologue = resolve_production_prologue(production),
         item = item_e,
         class = class_e,
-        class_save = PRODUCTION_CLASS_SAVE,
-        update = UPDATE_PRODUCTION_KEEPING_DEVICE,
-        class_save_report = PRODUCTION_CLASS_SAVE_REPORT,
+        report_running = REPORT_OK_AND_RUNNING,
         enabled = if enabled { 1 } else { 0 },
         extra = extra
     )
@@ -3002,15 +3077,11 @@ If tIdx=0 {{
 Do tProd.Items.RemoveAt(tIdx)
 Set tSC4=tProd.%Save()
 If $$$ISERR(tSC4) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC4) Quit }}
-{class_save}Set tRun="" Do ##class(Ens.Director).GetProductionStatus(.tRun,.s2)
-If tRun=tProdName {{ {update} If $$$ISERR(tSC5) {{ Write "ERROR:UPDATE_FAILED:"_$System.Status.GetErrorText(tSC5) Quit }} }}
-Write "OK:"_tProdName{class_save_report}"#,
+{report_running}"#,
         prologue = resolve_production_prologue(production),
         item = item_e,
         not_found = item_not_found_block(&item_e),
-        class_save = PRODUCTION_CLASS_SAVE,
-        update = UPDATE_PRODUCTION_KEEPING_DEVICE,
-        class_save_report = PRODUCTION_CLASS_SAVE_REPORT,
+        report_running = REPORT_OK_AND_RUNNING,
     )
 }
 
@@ -3207,6 +3278,129 @@ pub fn unknown_prefix_warnings(
         .collect();
     out.sort();
     out
+}
+
+/// #578: before the configuration is touched, check the production class can be edited as text.
+///
+/// Only possible when the caller named the production; with `production=""` the target is whichever
+/// production is running, which is not known until the generator has run (see
+/// `finish_item_mutation`). `Ok(None)` means "not known yet", not "fine".
+///
+/// A class this edit cannot read as a production definition is refused HERE, with nothing changed,
+/// rather than after the live configuration has moved and the class has not.
+async fn preflight_class_edit(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    params: &ProductionItemParams,
+    request: &ClassEditRequest<'_>,
+) -> Result<
+    Option<crate::tools::production_xdata::XDataEdit>,
+    Result<rmcp::model::CallToolResult, McpError>,
+> {
+    let Some(production) = params.production.as_deref().filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    match plan_class_edit(iris, client, ns, production, request).await {
+        Ok(plan) => Ok(Some(plan)),
+        // A 404 cannot tell "no such production" from "a production with no class". The generator
+        // answers the first with its own error, and the class step reports the second afterwards.
+        Err(crate::tools::production_xdata::ClassEditError::ClassMissing(_)) => Ok(None),
+        Err(why) => Err(crate::tools::envelope::fail_with(
+            "PRODUCTION_CLASS_NOT_EDITABLE",
+            &format!(
+                "Nothing was changed: the class {production} cannot be edited as text ({}). \
+                 The class is never regenerated instead, because that rewrites its whole XData \
+                 and drops its XML comments.",
+                why.reason()
+            ),
+            serde_json::json!({
+                "production": production,
+                "namespace": ns,
+                "action": &params.action,
+                "item": &params.item,
+                "changed": false,
+            }),
+        )),
+    }
+}
+
+/// #578: the class step of `add`/`remove`, run after the configuration was saved and before the
+/// live update. Uses the plan the preflight made when there was one.
+async fn finish_item_mutation(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    production: &str,
+    pre: Option<crate::tools::production_xdata::XDataEdit>,
+    request: &ClassEditRequest<'_>,
+) -> crate::tools::production_xdata::ClassOutcome {
+    use crate::tools::production_xdata::{apply_plan, ClassOutcome};
+    let plan = match pre {
+        Some(p) => Ok(p),
+        None => plan_class_edit(iris, client, ns, production, request).await,
+    };
+    match plan {
+        Ok(p) => apply_plan(iris, client, production, ns, p).await,
+        Err(why) => ClassOutcome::NotSaved(why.reason().to_string()),
+    }
+}
+
+/// #578: everything an `add`/`remove` does AFTER the configuration was saved: the class edit, then
+/// the live update when the production is running. The order is #408's, which is the Portal's: the
+/// class goes first, so the update is applied to a configuration the class already agrees with.
+///
+/// `Err` is the update's failure, to be returned as the tool's answer. A class that could not be
+/// saved is NOT an `Err`: the live change has landed, so it rides in the `ClassOutcome`.
+pub async fn complete_item_mutation(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    production: &str,
+    running: bool,
+    pre: Option<crate::tools::production_xdata::XDataEdit>,
+    request: &ClassEditRequest<'_>,
+) -> Result<
+    crate::tools::production_xdata::ClassOutcome,
+    Result<rmcp::model::CallToolResult, McpError>,
+> {
+    let outcome = finish_item_mutation(iris, client, ns, production, pre, request).await;
+    if running {
+        if let Some(e) = apply_live_update(iris, client, ns, production).await {
+            return Err(e);
+        }
+    }
+    Ok(outcome)
+}
+
+/// #578: `Ens.Director.UpdateProduction` for the running production, as its own step. `Some` is the
+/// failure to return.
+async fn apply_live_update(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    production: &str,
+) -> Option<Result<rmcp::model::CallToolResult, McpError>> {
+    let code = build_apply_update_code(production);
+    match iris.execute_via_generator(&code, ns, client).await {
+        Ok(out) => {
+            let out = out.trim();
+            if out.starts_with("OK:") {
+                None
+            } else if let Some(msg) = out.strip_prefix("ERROR:UPDATE_FAILED:") {
+                Some(err_json("UPDATE_FAILED", msg))
+            } else {
+                Some(err_json(
+                    "INTEROP_ERROR",
+                    out.strip_prefix("ERROR:INTEROP_ERROR:").unwrap_or(out),
+                ))
+            }
+        }
+        Err(e) => Some(err_json(
+            classify_iris_error(&e.to_string()),
+            &e.to_string(),
+        )),
+    }
 }
 
 pub async fn interop_production_item_impl(
@@ -3422,6 +3616,20 @@ pub async fn interop_production_item_impl(
                 }
             };
             let enabled = params.enabled.unwrap_or(true);
+            let new_item = crate::tools::production_xdata::NewItem {
+                name: params.item.clone(),
+                class_name: class_name.to_string(),
+                enabled,
+                pool_size: params.pool_size,
+                category: params.category.clone(),
+                settings: crate::tools::production_xdata::settings_in_order(
+                    &params.settings,
+                    |k| {
+                        let (t, n) = resolve_setting_target(k);
+                        (t, n.to_string())
+                    },
+                ),
+            };
             let code = build_add_item_code(
                 params.production.as_deref().unwrap_or(""),
                 &params.item,
@@ -3431,11 +3639,23 @@ pub async fn interop_production_item_impl(
                 params.category.as_deref(),
                 &params.settings,
             );
+            let request = ClassEditRequest::Add(&new_item);
+            let pre = match preflight_class_edit(iris, &client, ns, &params, &request).await {
+                Ok(p) => p,
+                Err(refusal) => return refusal,
+            };
             match iris.execute_via_generator(&code, ns, &client).await {
                 Ok(out) => {
-                    // #408: the class-save verdict rides on its own line after the OK line.
-                    let (out, class_error) = read_class_save_marker(&out);
+                    let (out, running) = read_running_marker(&out);
                     if let Some(prod) = out.strip_prefix("OK:") {
+                        let outcome = match complete_item_mutation(
+                            iris, &client, ns, prod, running, pre, &request,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => return e,
+                        };
                         let mut env = serde_json::json!({
                             "success": true,
                             "item": params.item,
@@ -3443,7 +3663,7 @@ pub async fn interop_production_item_impl(
                             "enabled": enabled,
                             "production": prod,
                         });
-                        attach_class_save(&mut env, class_error);
+                        attach_class_outcome(&mut env, &outcome);
                         ok_json(env)
                     } else if let Some(msg) = out.strip_prefix("ERROR:ITEM_EXISTS:") {
                         err_json("ITEM_EXISTS", msg)
@@ -3464,17 +3684,30 @@ pub async fn interop_production_item_impl(
         "remove" => {
             let code =
                 build_remove_item_code(params.production.as_deref().unwrap_or(""), &params.item);
+            let request = ClassEditRequest::Remove(&params.item);
+            let pre = match preflight_class_edit(iris, &client, ns, &params, &request).await {
+                Ok(p) => p,
+                Err(refusal) => return refusal,
+            };
             match iris.execute_via_generator(&code, ns, &client).await {
                 Ok(out) => {
-                    let (out, class_error) = read_class_save_marker(&out);
+                    let (out, running) = read_running_marker(&out);
                     if let Some(prod) = out.strip_prefix("OK:") {
+                        let outcome = match complete_item_mutation(
+                            iris, &client, ns, prod, running, pre, &request,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => return e,
+                        };
                         let mut env = serde_json::json!({
                             "success": true,
                             "item": params.item,
                             "removed": true,
                             "production": prod,
                         });
-                        attach_class_save(&mut env, class_error);
+                        attach_class_outcome(&mut env, &outcome);
                         ok_json(env)
                     } else if let Some(msg) = out.strip_prefix("ERROR:ITEM_NOT_FOUND:") {
                         item_not_found(msg)
