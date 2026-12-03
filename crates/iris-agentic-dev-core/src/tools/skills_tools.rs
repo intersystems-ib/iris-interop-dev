@@ -228,6 +228,18 @@ pub(crate) fn skills_read_fail(
     ns: &str,
     e: SkillsReadError,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    read_fail_for(tool, ns, "^SKILLS", e)
+}
+
+/// `skills_read_fail` for any of the two globals this module owns. #491: `kb(action=recall)`
+/// reads `^KBCHUNKS`, and naming `^SKILLS` (or "registry") in ITS failure would send the
+/// caller to the wrong global.
+fn read_fail_for(
+    tool: &str,
+    ns: &str,
+    source: &str,
+    e: SkillsReadError,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     match e {
         // #101: `Unreachable` is a string from whatever failed, and this arm rendered EVERY
         // such string as DOCKER_REQUIRED + "Set IRIS_CONTAINER=<container_name>" — advice
@@ -248,34 +260,167 @@ pub(crate) fn skills_read_fail(
             crate::tools::envelope::fail_with(
                 code,
                 &format!(
-                    "{tool} could not read ^SKILLS in namespace '{ns}': {err}. IRIS answered \
+                    "{tool} could not read {source} in namespace '{ns}': {err}. IRIS answered \
                      and rejected the request, so it is reachable — this is a credentials \
                      failure, not a missing container."
                 ),
-                serde_json::json!({"namespace": ns, "source": "^SKILLS"}),
+                serde_json::json!({"namespace": ns, "source": source}),
             )
         }
         SkillsReadError::Unreachable(err) => crate::tools::envelope::fail_with(
             "DOCKER_REQUIRED",
             &format!(
-                "{tool} could not reach IRIS to read ^SKILLS in namespace '{ns}': {err}. \
+                "{tool} could not reach IRIS to read {source} in namespace '{ns}': {err}. \
                  Set IRIS_CONTAINER=<container_name>.{}",
                 super::DOCKER_REQUIRED_HINT
             ),
-            serde_json::json!({"namespace": ns, "source": "^SKILLS"}),
+            serde_json::json!({"namespace": ns, "source": source}),
         ),
-        SkillsReadError::Unparseable { raw, parse_error } => crate::tools::envelope::fail_with(
-            "SKILLS_PARSE_FAILED",
-            &format!(
-                "{tool} read ^SKILLS in namespace '{ns}' but could not parse the response as \
-                 JSON: {parse_error}. IRIS WAS reachable — this is NOT an empty registry."
-            ),
-            serde_json::json!({
+        SkillsReadError::Unparseable { raw, parse_error } => {
+            let what = if source == "^SKILLS" {
+                "registry"
+            } else {
+                "result"
+            };
+            let msg = format!(
+                "{tool} read {source} in namespace '{ns}' but could not parse the response as \
+                 JSON: {parse_error}. IRIS WAS reachable — this is NOT an empty {what}."
+            );
+            let extra = serde_json::json!({
                 "namespace": ns,
-                "source": "^SKILLS",
+                "source": source,
                 "parse_error": parse_error,
                 "raw_excerpt": raw,
-            }),
+            });
+            // Literal codes in each arm: the remedies gate reads `fail_with("…")` literals.
+            if source == "^KBCHUNKS" {
+                crate::tools::envelope::fail_with("KB_PARSE_FAILED", &msg, extra)
+            } else {
+                crate::tools::envelope::fail_with("SKILLS_PARSE_FAILED", &msg, extra)
+            }
+        }
+    }
+}
+
+/// #491: what a write to `^SKILLS` / `^KBCHUNKS` established. Three cases, not two: the
+/// transport can fail (`Unavailable`), IRIS can answer without the write having run
+/// (`NotConfirmed`), or the snippet's own marker can come back (`Confirmed`). Every write
+/// arm used to be `xecute(..).await.unwrap_or_default()` followed by `success: true`, so
+/// the first two read as the third.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SkillsWriteOutcome {
+    Confirmed,
+    /// Never got an answer: no IRIS_CONTAINER, docker failed or timed out.
+    Unavailable(String),
+    /// Got an answer, but not the marker. Carries what came back.
+    NotConfirmed {
+        raw: String,
+    },
+}
+
+/// True only when the LAST non-empty line of `out` is exactly `ok` / `OK` — the marker every
+/// write snippet in this file ends with. Measured against IRIS for Health 2026.1 over
+/// `docker exec -i ... iris session`: a good write prints `ok` on its own line, while a
+/// failing one (`<DIVIDE>`, `<PROTECT>`, `<SYNTAX>`) ECHOES the whole failing line back,
+/// upper-cased, so it contains `WRITE "ok"` — a `contains("ok")` test would read every
+/// failure as a success. `IrisConnection::execute` returns `Ok(stdout)` for any non-empty
+/// stdout (the leniency is deliberate and pinned in connection.rs), so `Ok` proves nothing.
+pub(crate) fn write_confirmed(out: &str) -> bool {
+    out.lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .is_some_and(|l| l == "ok" || l == "OK")
+}
+
+pub(crate) fn classify_write(r: anyhow::Result<String>) -> SkillsWriteOutcome {
+    match r {
+        Err(e) => SkillsWriteOutcome::Unavailable(e.to_string()),
+        Ok(out) if write_confirmed(&out) => SkillsWriteOutcome::Confirmed,
+        Ok(raw) => SkillsWriteOutcome::NotConfirmed {
+            raw: raw.chars().take(400).collect(),
+        },
+    }
+}
+
+/// The failure envelope for a write that was not confirmed. `what` is the human phrase
+/// ("remove skill 'x'"), `extra` carries tool-specific fields.
+pub(crate) fn skills_write_fail(
+    tool: &str,
+    ns: &str,
+    source: &str,
+    what: &str,
+    outcome: SkillsWriteOutcome,
+    extra: serde_json::Value,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let mut extra = match extra {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    extra.insert("namespace".into(), ns.into());
+    extra.insert("source".into(), source.into());
+    match outcome {
+        SkillsWriteOutcome::Confirmed => {
+            unreachable!("skills_write_fail is only called for an unconfirmed write")
+        }
+        SkillsWriteOutcome::Unavailable(err) => {
+            let msg = format!(
+                "{tool} could not {what} in namespace '{ns}': {err}. Nothing was written or \
+                 removed that this server can vouch for."
+            );
+            let extra = serde_json::Value::Object(extra);
+            // Literal codes in each arm: the remedies gate reads `fail_with("…")` literals.
+            match crate::tools::envelope::auth_error_code(&err) {
+                Some(code) => crate::tools::envelope::fail_with(code, &msg, extra),
+                None => crate::tools::envelope::fail_with(
+                    "DOCKER_REQUIRED",
+                    &format!(
+                        "{msg} Set IRIS_CONTAINER=<container_name>.{}",
+                        super::DOCKER_REQUIRED_HINT
+                    ),
+                    extra,
+                ),
+            }
+        }
+        SkillsWriteOutcome::NotConfirmed { raw } => {
+            extra.insert("raw_excerpt".into(), raw.into());
+            let msg = format!(
+                "{tool} could not {what} in namespace '{ns}': IRIS answered, but not with the \
+                 snippet's own `ok` line, so it is NOT established that the {source} write ran \
+                 (a refused Set/Kill — <PROTECT>, <SYNTAX>, a namespace the user cannot enter — \
+                 still exits 0). See raw_excerpt."
+            );
+            let extra = serde_json::Value::Object(extra);
+            if source == "^KBCHUNKS" {
+                crate::tools::envelope::fail_with("KB_WRITE_FAILED", &msg, extra)
+            } else {
+                crate::tools::envelope::fail_with("SKILLS_WRITE_FAILED", &msg, extra)
+            }
+        }
+    }
+}
+
+/// Remove one skill from `^SKILLS`. The ONE implementation behind both `skill(action=forget)`
+/// and the standalone `skill_forget` tool (they had two, and only one of them read the
+/// result).
+pub(crate) async fn forget_skill(
+    iris: &IrisConnection,
+    name: &str,
+    tool: &str,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let ns = skills_namespace(Some(iris));
+    let code = format!("kill ^SKILLS({}) write \"ok\"", os_str_expr(name));
+    match classify_write(iris.execute(&code, &ns).await) {
+        SkillsWriteOutcome::Confirmed => ok_json(serde_json::json!({
+            "success": true, "name": name, "action": "forgotten",
+            "namespace": ns, "source": "^SKILLS"
+        })),
+        other => skills_write_fail(
+            tool,
+            &ns,
+            "^SKILLS",
+            &format!("remove skill '{name}'"),
+            other,
+            serde_json::json!({"name": name}),
         ),
     }
 }
@@ -413,9 +558,7 @@ pub async fn handle_skill(
         }
         "forget" => {
             let name = p.name.as_deref().unwrap_or("");
-            let code = format!("kill ^SKILLS({}) write \"ok\"", os_str_expr(name));
-            xecute(iris, client, &code, &ns).await.unwrap_or_default();
-            ok_json(serde_json::json!({"success": true, "name": name, "action": "forgotten"}))
+            forget_skill(iris, name, "skill(action=forget)").await
         }
         "propose" => {
             let calls: Vec<String> = {
@@ -457,11 +600,20 @@ pub async fn handle_skill(
             );
             let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let code = skills_set_code(&skill_name, &description, &body, &now);
-            xecute(iris, client, &code, &ns).await.unwrap_or_default();
-            ok_json(serde_json::json!({
-                "success": true,
-                "skill": {"name": skill_name, "description": description, "body": body}
-            }))
+            match classify_write(xecute(iris, client, &code, &ns).await) {
+                SkillsWriteOutcome::Confirmed => ok_json(serde_json::json!({
+                    "success": true,
+                    "skill": {"name": skill_name, "description": description, "body": body}
+                })),
+                other => skills_write_fail(
+                    "skill(action=propose)",
+                    &ns,
+                    "^SKILLS",
+                    &format!("store the proposed skill '{skill_name}'"),
+                    other,
+                    serde_json::json!({"name": skill_name}),
+                ),
+            }
         }
         other => err_json(
             "INVALID_PARAM",
@@ -519,8 +671,19 @@ pub async fn handle_skill_community(
                     let ns = skills_namespace(Some(iris));
                     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     let code = skills_set_code(&sname, &sdesc, &scontent, &now);
-                    xecute(iris, client, &code, &ns).await.unwrap_or_default();
-                    ok_json(serde_json::json!({"success": true, "installed": sname}))
+                    match classify_write(xecute(iris, client, &code, &ns).await) {
+                        SkillsWriteOutcome::Confirmed => {
+                            ok_json(serde_json::json!({"success": true, "installed": sname}))
+                        }
+                        other => skills_write_fail(
+                            "skill_community(action=install)",
+                            &ns,
+                            "^SKILLS",
+                            &format!("install community skill '{sname}'"),
+                            other,
+                            serde_json::json!({"name": sname}),
+                        ),
+                    }
                 }
                 None => err_json("NOT_FOUND", &format!("Community skill '{}' not found", pkg)),
             }
@@ -575,33 +738,67 @@ pub async fn handle_kb(
             };
 
             let mut indexed = 0usize;
-            if let Ok(entries) = std::fs::read_dir(base) {
-                for entry in entries.flatten() {
-                    let fp = entry.path();
-                    if fp
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e == "md" || e == "txt")
-                        .unwrap_or(false)
-                    {
-                        if let Ok(content) = std::fs::read_to_string(&fp) {
-                            let fname = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            let chunk: String = content.chars().take(2000).collect();
-                            // #67: newlines cannot appear inside an ObjectScript literal at
-                            // all — the old `\\n` stored two literal characters. os_str_expr
-                            // splices them as $CHAR(10), so the chunk is stored verbatim.
-                            let code = format!(
-                                "set ^KBCHUNKS({})={} write \"ok\"",
-                                os_str_expr(fname),
-                                os_str_expr(&chunk)
-                            );
-                            xecute(iris, client, &code, &ns).await.unwrap_or_default();
-                            indexed += 1;
-                        }
+            // #491: an unreadable directory used to fall through as `indexed: 0,
+            // success: true` — a failure to look answered as "there was nothing to index".
+            let entries = match std::fs::read_dir(base) {
+                Ok(e) => e,
+                Err(e) => {
+                    return crate::tools::envelope::fail_with(
+                        "WORKSPACE_NOT_FOUND",
+                        &format!("kb(action=index) cannot read directory '{base}': {e}"),
+                        serde_json::json!({"path": base}),
+                    );
+                }
+            };
+            let mut skipped: Vec<String> = Vec::new();
+            for entry in entries.flatten() {
+                let fp = entry.path();
+                if !fp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e == "md" || e == "txt")
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let fname = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let Ok(content) = std::fs::read_to_string(&fp) else {
+                    skipped.push(fname.to_string());
+                    continue;
+                };
+                let chunk: String = content.chars().take(2000).collect();
+                // #67: newlines cannot appear inside an ObjectScript literal at
+                // all — the old `\\n` stored two literal characters. os_str_expr
+                // splices them as $CHAR(10), so the chunk is stored verbatim.
+                let code = format!(
+                    "set ^KBCHUNKS({})={} write \"ok\"",
+                    os_str_expr(fname),
+                    os_str_expr(&chunk)
+                );
+                // #491: count a chunk only once IRIS confirmed the Set, and STOP at the
+                // first one that is not — a partial index reported as a whole one.
+                match classify_write(xecute(iris, client, &code, &ns).await) {
+                    SkillsWriteOutcome::Confirmed => indexed += 1,
+                    other => {
+                        return skills_write_fail(
+                            "kb(action=index)",
+                            &ns,
+                            "^KBCHUNKS",
+                            &format!("index '{fname}' (failed after {indexed} chunk(s))"),
+                            other,
+                            serde_json::json!({
+                                "indexed_before_failure": indexed,
+                                "failed_file": fname,
+                                "path": base,
+                            }),
+                        );
                     }
                 }
             }
-            ok_json(serde_json::json!({"success": true, "indexed": indexed, "path": base}))
+            ok_json(serde_json::json!({
+                "success": true, "indexed": indexed, "path": base,
+                "skipped_unreadable": skipped, "namespace": ns, "source": "^KBCHUNKS"
+            }))
         }
         "recall" => {
             let query = p.query.as_deref().unwrap_or("").to_lowercase();
@@ -616,10 +813,35 @@ pub async fn handle_kb(
                 query = os_str_expr(&query),
                 top_k = top_k,
             );
-            let raw = xecute(iris, client, &code, &ns).await.unwrap_or_default();
-            let results: serde_json::Value =
-                serde_json::from_str(&raw).unwrap_or(serde_json::json!([]));
-            ok_json(serde_json::json!({"success": true, "query": query, "results": results}))
+            // #491: a failed read and a genuine zero-hit recall were the same
+            // `results: []`. Only a JSON ARRAY is an answer; `[]` is a real "no hits".
+            let raw = match xecute(iris, client, &code, &ns).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return read_fail_for(
+                        "kb(action=recall)",
+                        &ns,
+                        "^KBCHUNKS",
+                        SkillsReadError::Unreachable(e.to_string()),
+                    );
+                }
+            };
+            match classify_skills_payload(&raw) {
+                Ok(v) if v.is_array() => ok_json(serde_json::json!({
+                    "success": true, "query": query, "results": v,
+                    "namespace": ns, "source": "^KBCHUNKS"
+                })),
+                Ok(v) => read_fail_for(
+                    "kb(action=recall)",
+                    &ns,
+                    "^KBCHUNKS",
+                    SkillsReadError::Unparseable {
+                        raw: v.to_string().chars().take(400).collect(),
+                        parse_error: "^KBCHUNKS recall was not a JSON array".into(),
+                    },
+                ),
+                Err(e) => read_fail_for("kb(action=recall)", &ns, "^KBCHUNKS", e),
+            }
         }
         other => err_json(
             "INVALID_PARAM",

@@ -197,6 +197,9 @@ const REMEDIES: &[(&str, &str)] = &[
     ("SEARCH_TABLE_NOT_FOUND", "the search-table class is not registered or not compiled here; compile it, or drop the search_table filter — do not read this as no matches"),
     ("SEARCH_TIMEOUT", "the asynchronous search did not finish in its window, so nothing can be concluded about matches; narrow the document scope or the pattern and run it again"),
     ("SKELETON_WRITE_REFUSED", "the content is a SKELETON — iris_doc(get, shape='skeleton') replaced every method body with a marker comment and dropped the Storage block, so writing it would destroy both; re-read the document with iris_doc(mode=get, shape='full'), apply the edit to that text, and write THAT back"),
+    ("KB_PARSE_FAILED", "the knowledge-base read was answered with something that is not a JSON array, so nothing can be concluded about what is indexed — IRIS was reachable, so this is NOT an empty result; inspect raw_excerpt, and confirm the namespace is the one kb(action=index) wrote to"),
+    ("KB_WRITE_FAILED", "the chunk named in failed_file was not confirmed stored, and indexing stopped there; indexed_before_failure were confirmed — raw_excerpt carries what IRIS said, so fix the cause (permissions on ^KBCHUNKS, the namespace) and run kb(action=index) again, which rewrites chunks idempotently"),
+    ("SKILLS_WRITE_FAILED", "the ^SKILLS write or removal was not confirmed by IRIS, so it is NOT established that it ran; raw_excerpt carries what IRIS said — fix the cause (permissions on ^SKILLS, the namespace), then read the registry with skill(action=list) to see its real state before retrying"),
     ("SKILLS_PARSE_FAILED", "the registry was read but could not be parsed; IRIS was reachable, so this is NOT an empty registry — inspect the stored content before writing over it"),
     ("SQL_ERROR", "IRIS rejected the SQL; the message carries the SQLCODE and its text — resolve real table and column names with iris_table_info or docs_introspect rather than guessing, then correct the statement"),
     ("SQL_NOT_READ_ONLY", "the statement is not read-only and this path runs SELECTs only; rewrite it as a SELECT, or make the change through a tool that is allowed to write"),
@@ -698,6 +701,10 @@ const EMITTER_ROUTES: &[(&str, &str)] = &[
     ),
     (
         "skills_read_fail",
+        "its own match arms, each a literal this scan reads directly",
+    ),
+    (
+        "skills_write_fail",
         "its own match arms, each a literal this scan reads directly",
     ),
     (
