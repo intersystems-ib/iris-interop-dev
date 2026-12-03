@@ -1125,28 +1125,41 @@ async fn handle_line_edit(
     // The write landed, but IRIS does not always STORE what it was sent: it re-lays-out a method body
     // whose braces it parses as unbalanced, which an intermediate state of a line-edit sequence often
     // is, and the next edit then starts from the damaged text. The line count survives that, so the
-    // summary above cannot show it. Re-read and compare; `success` stays true because the write did
-    // land and a caller must not repeat the edit on a `false`.
-    let readback = read_back_after_edit(iris, client, &name, &ns, &after).await;
-    if !readback.is_verified() {
-        out["warning"] = serde_json::Value::String(match &readback {
-            line_edit::Readback::Differs { first_line, .. } => format!(
-                "The text IRIS stored differs from the text this edit wrote, starting at line \
-                 {first_line} (see `readback`). IRIS re-lays-out method bodies whose braces it \
-                 parses as unbalanced, and lines outside the edit can change. Read the document \
-                 before the next edit.{}",
-                if p.compile {
-                    " (compile was requested: a compiled class may also gain a generated Storage block.)"
-                } else {
-                    ""
-                }
-            ),
-            line_edit::Readback::Unavailable { reason } => format!(
+    // summary above cannot show it. Re-read and compare.
+    //
+    // A stored text that is not the written text is a FAILURE, not a success with a footnote: a caller
+    // that reads `success: true` moves on with a corrupted document. It carries `applied: true`
+    // because the write DID land and repeating the edit would apply it twice on top of the damage.
+    // A read-back that could not run is `unavailable` — unknown, never `verified`.
+    let readback = read_back_after_edit(iris, client, &name, &ns, &after, p.compile).await;
+    match &readback {
+        line_edit::Readback::Verified => {}
+        line_edit::Readback::Unavailable { reason } => {
+            out["warning"] = serde_json::Value::String(format!(
                 "The edit was written but the document could not be re-read to check what IRIS \
                  stored: {reason}. Whether it matches is unknown; read it with iris_doc(get)."
-            ),
-            line_edit::Readback::Verified => String::new(),
-        });
+            ));
+        }
+        line_edit::Readback::Differs { first_line, .. } => {
+            let mut extra = out.clone();
+            extra["readback"] = serde_json::to_value(&readback).unwrap_or(serde_json::Value::Null);
+            extra["applied"] = serde_json::Value::Bool(true);
+            extra["hint"] = serde_json::Value::String(
+                "The edit WAS written; do NOT repeat it. Re-read the document with iris_doc(get) and \
+                 repair the lines in `readback` (a full put of the corrected text is safest), or keep \
+                 the braces balanced within each edit so IRIS stores the text as sent."
+                    .into(),
+            );
+            return crate::tools::envelope::fail_with(
+                "STORED_TEXT_DIFFERS",
+                &format!(
+                    "The edit was written, but the text IRIS stored differs from the text it wrote, \
+                     starting at line {first_line} (see `readback`). IRIS re-lays-out method bodies \
+                     whose braces it parses as unbalanced, and lines outside the edit can change."
+                ),
+                extra,
+            );
+        }
     }
     out["readback"] = serde_json::to_value(&readback).unwrap_or(serde_json::Value::Null);
     ok_json(out)
@@ -1163,6 +1176,7 @@ async fn read_back_after_edit(
     name: &str,
     ns: &str,
     intended: &[String],
+    compiled: bool,
 ) -> crate::tools::line_edit::Readback {
     use crate::tools::line_edit::{self, Readback};
     let get_params: IrisDocParams = match serde_json::from_value(serde_json::json!({
@@ -1208,6 +1222,13 @@ async fn read_back_after_edit(
         };
     };
     let (stored, _) = line_edit::split_lines(content);
+    if compiled {
+        // A compile makes IRIS generate the Storage block; those lines are the server's own.
+        return line_edit::compare_readback(
+            &line_edit::without_storage_blocks(intended),
+            &line_edit::without_storage_blocks(&stored),
+        );
+    }
     line_edit::compare_readback(intended, &stored)
 }
 
@@ -3827,24 +3848,51 @@ mod line_edit_mode_tests {
     /// forbids would actually show.
     async fn run_with_doc(src: String, p: IrisDocParams) -> (serde_json::Value, Vec<String>) {
         let server = MockServer::start().await;
+        // #577: the edit now READS THE DOCUMENT BACK, so a GET that keeps answering the original text
+        // after a PUT plays a server that discarded the write — and is reported as such. The document
+        // is stateful: a PUT to it replaces what the next GET returns.
+        let stored = std::sync::Arc::new(std::sync::Mutex::new(
+            src.split('\n').map(str::to_string).collect::<Vec<String>>(),
+        ));
         Mock::given(method("GET"))
             .and(path_regex(r".*/doc/.*"))
             // Atelier returns result.content as a FLAT array of line strings — see
             // doc_content_to_string. Wrapping it as content[0].content (my first attempt) makes
             // filter_map(as_str) drop everything, so the document parses as ZERO lines and every edit
             // is refused as out of range. The tests caught the harness, which is the right order.
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "result": {"content": src.split('\n').collect::<Vec<_>>()}
-            })))
+            .respond_with({
+                let stored = stored.clone();
+                move |_: &wiremock::Request| {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "result": {"content": *stored.lock().unwrap()}
+                    }))
+                }
+            })
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path_regex(r".*/doc/.*"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                // #566: a real Atelier PUT always carries `result.status` — "" when the
-                // document was stored. Omitting it is a shape IRIS never sends.
-                "result": {"status": ""}
-            })))
+            .respond_with({
+                let stored = stored.clone();
+                move |req: &wiremock::Request| {
+                    // Only the DOCUMENT, not write_with_scm's scratch probe class.
+                    if req.url.path().ends_with("/Demo.T.cls") {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                            if let Some(a) = v["content"].as_array() {
+                                *stored.lock().unwrap() = a
+                                    .iter()
+                                    .filter_map(|l| l.as_str().map(str::to_string))
+                                    .collect();
+                            }
+                        }
+                    }
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        // #566: a real Atelier PUT always carries `result.status` — "" when the
+                        // document was stored. Omitting it is a shape IRIS never sends.
+                        "result": {"status": ""}
+                    }))
+                }
+            })
             .mount(&server)
             .await;
         Mock::given(method("POST"))

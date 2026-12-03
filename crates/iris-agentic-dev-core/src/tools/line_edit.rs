@@ -285,6 +285,38 @@ fn without_trailing_blanks(lines: &[String]) -> &[String] {
     &lines[..end]
 }
 
+/// Remove every top-level `Storage <name>` block (column 0, from the `Storage` line to the next
+/// column-0 `}`) from `lines`.
+///
+/// #577: compiling a persistent class makes IRIS generate or rewrite its Storage block, so a compiled
+/// edit reads back with lines nobody wrote. Those are the server's, not the edit's; comparing them
+/// would answer a clean edit with a failure. The caller applies this only when a compile was
+/// requested, and to BOTH sides, so a Storage block the caller really wrote is not compared either.
+/// That is the cost, and it is the right one: Storage is generated state this server never edits.
+pub fn without_storage_blocks(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut inside = false;
+    for l in lines {
+        let bare = l.trim_end_matches('\r');
+        if !inside && bare.starts_with("Storage ") {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if bare == "}" {
+                inside = false;
+            }
+            continue;
+        }
+        out.push(l.clone());
+    }
+    // A block that never closes is not a Storage block we understand: compare everything.
+    if inside {
+        return lines.to_vec();
+    }
+    out
+}
+
 /// Compare what was written with what a re-read returned. Both sides lose trailing blank lines first:
 /// IRIS adds one to every class it stores (measured), and a caller's own trailing blanks are not an
 /// edit. The differing region is found by trimming the common prefix and suffix, which stays correct

@@ -65,6 +65,11 @@ enum Server {
     Mangling,
     /// The read-back (second and later GET) fails.
     ReadBackFails,
+    /// Stores faithfully, and a COMPILE appends a generated Storage block, as IRIS does for a
+    /// persistent class.
+    StorageOnCompile,
+    /// Both: the two measured rewrites AND a generated Storage block on compile.
+    ManglingAndStorageOnCompile,
 }
 
 struct Doc {
@@ -85,7 +90,10 @@ impl Respond for Shared {
                 .iter()
                 .map(|l| l.as_str().unwrap().to_string())
                 .collect();
-            if self.0.mode == Server::Mangling {
+            if matches!(
+                self.0.mode,
+                Server::Mangling | Server::ManglingAndStorageOnCompile
+            ) {
                 lines = lines
                     .into_iter()
                     .map(|l| {
@@ -102,6 +110,29 @@ impl Respond for Shared {
             *self.0.stored.lock().unwrap() = lines;
             return ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"result": {"status": ""}}));
+        }
+        if req.method.as_str() == "POST" {
+            // the compile: IRIS generates a Storage block for the persistent class
+            if matches!(
+                self.0.mode,
+                Server::StorageOnCompile | Server::ManglingAndStorageOnCompile
+            ) {
+                let mut st = self.0.stored.lock().unwrap();
+                let tail = st.pop(); // keep the trailing blank line last
+                for l in [
+                    "Storage Default",
+                    "{",
+                    "<Data name=\"TDefaultData\">",
+                    "</Data>",
+                    "}",
+                ] {
+                    st.push(l.to_string());
+                }
+                st.extend(tail);
+            }
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"status": {"errors": [], "summary": ""}, "console": [], "result": {"log": []}}
+            ));
         }
         let mut n = self.0.gets.lock().unwrap();
         *n += 1;
@@ -132,6 +163,11 @@ async fn edit(mode: Server, params: serde_json::Value) -> serde_json::Value {
         .await;
     Mock::given(method("PUT"))
         .and(path_regex(r".*/doc/.*"))
+        .respond_with(Shared(doc.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r".*/action/compile"))
         .respond_with(Shared(doc.clone()))
         .mount(&server)
         .await;
@@ -190,7 +226,22 @@ async fn a_faithful_server_is_reported_verified_in_both_modes() {
 #[tokio::test]
 async fn a_server_that_rewrites_the_text_is_reported_not_trusted() {
     let v = edit(Server::Mangling, insert_elseif()).await;
-    assert_eq!(v["success"], true, "the write did land: {v}");
+    // #577: a stored text that is not the written text is a FAILURE, not a success with a footnote
+    assert_eq!(v["success"], false, "{v}");
+    assert_eq!(v["error_code"], "STORED_TEXT_DIFFERS", "{v}");
+    assert_eq!(
+        v["applied"], true,
+        "the write did land, so the caller must not repeat it: {v}"
+    );
+    assert!(
+        v["hint"].as_str().unwrap_or("").contains("do NOT repeat"),
+        "the hint must say the edit is not to be retried: {v}"
+    );
+    assert_eq!(
+        v["line_edit"]["inserted"].as_array().map(|a| a.len()),
+        Some(2),
+        "{v}"
+    );
     assert_eq!(v["readback"]["status"], "differs", "{v}");
     // the first line that differs is the existing, never-sent `Set tNotSent` line (line 7)
     assert_eq!(v["readback"]["first_line"], 7, "{v}");
@@ -198,17 +249,15 @@ async fn a_server_that_rewrites_the_text_is_reported_not_trusted() {
     let intended = v["readback"]["intended"].to_string();
     assert!(stored.contains("}ElseIf tNotSent"), "{stored}");
     assert!(intended.contains("} ElseIf tNotSent"), "{intended}");
-    assert!(
-        v["warning"].as_str().unwrap_or("").contains("differs"),
-        "a differing read-back must be a top-level warning: {v}"
-    );
 }
 
 /// The sibling mode takes the same path and must report the same thing.
 #[tokio::test]
 async fn delete_lines_reports_a_rewrite_too() {
     let v = edit(Server::Mangling, delete_a_line()).await;
-    assert_eq!(v["success"], true, "{v}");
+    assert_eq!(v["success"], false, "{v}");
+    assert_eq!(v["error_code"], "STORED_TEXT_DIFFERS", "{v}");
+    assert_eq!(v["applied"], true, "{v}");
     assert_eq!(v["readback"]["status"], "differs", "{v}");
     assert_eq!(v["readback"]["first_line"], 7, "{v}");
 }
@@ -238,6 +287,50 @@ async fn the_reported_region_stops_where_the_text_matches_again() {
     let stored = v["readback"]["stored"].to_string();
     assert!(!stored.contains("Quit tStatus"), "{stored}");
     assert_eq!(v["readback"]["truncated"], false, "{v}");
+}
+
+/// FALSE POSITIVE. A compiled persistent class gains a generated Storage block that no edit wrote.
+/// That must not turn a clean edit into a failure.
+#[tokio::test]
+async fn a_generated_storage_block_is_not_a_difference() {
+    let mut params = insert_elseif();
+    params["compile"] = serde_json::json!(true);
+    let v = edit(Server::StorageOnCompile, params).await;
+    assert_eq!(v["success"], true, "{v}");
+    assert_eq!(v["readback"]["status"], "verified", "{v}");
+}
+
+/// CONTROL for the exemption above: it hides the Storage block, not the rest of the class. A server
+/// that mangles the text AND generates Storage is still reported.
+#[tokio::test]
+async fn the_storage_exemption_does_not_hide_a_real_rewrite() {
+    let mut params = insert_elseif();
+    params["compile"] = serde_json::json!(true);
+    let v = edit(Server::ManglingAndStorageOnCompile, params).await;
+    assert_eq!(v["success"], false, "{v}");
+    assert_eq!(v["error_code"], "STORED_TEXT_DIFFERS", "{v}");
+    assert_eq!(v["readback"]["first_line"].as_u64(), Some(7), "{v}");
+}
+
+/// The stripper drops a closed column-0 Storage block and nothing else.
+#[test]
+fn only_a_closed_storage_block_is_dropped() {
+    let u = iris_agentic_dev_core::tools::line_edit::without_storage_blocks(&[
+        "a".into(),
+        "Storage Default".into(),
+        "{".into(),
+        "}".into(),
+        "b".into(),
+    ]);
+    assert_eq!(u, vec!["a".to_string(), "b".to_string()]);
+    // an unterminated block is not understood, so nothing is dropped
+    let open: Vec<String> = ["a", "Storage Default", "{", "x"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        iris_agentic_dev_core::tools::line_edit::without_storage_blocks(&open),
+        open
+    );
 }
 
 mod compare {
