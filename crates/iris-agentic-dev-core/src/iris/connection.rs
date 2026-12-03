@@ -1765,6 +1765,13 @@ pub fn strip_iris_banner(output: &str) -> String {
             continue;
         }
 
+        // #466: a continuation prompt (`USER 1S1>`) is printed when multi-line code leaves a block
+        // open. It is only recognised AFTER a plain prompt: output that never went through
+        // `iris session` has no prompts, and a line of that shape in it is data.
+        if seen_prompt && is_continuation_prompt_line(trimmed) {
+            continue;
+        }
+
         result_lines.push(line);
     }
 
@@ -1788,22 +1795,60 @@ pub fn strip_iris_banner(output: &str) -> String {
     result_lines.join("\n")
 }
 
-/// Returns true if the line is purely an IRIS session prompt with no following content.
-/// Examples: "USER>", "IRIS>", "%SYS>", "USER> " (trailing space only).
-fn is_bare_prompt_line(s: &str) -> bool {
-    // Strip trailing whitespace for the check
-    let s = s.trim_end();
-    if !s.ends_with('>') {
-        return false;
-    }
-    // The prompt token is everything before '>'
-    let token = &s[..s.len() - 1];
+/// The prompt's namespace token: optional `%`, then 1..=16 of `[A-Za-z0-9_]`.
+fn is_prompt_namespace(token: &str) -> bool {
     // Allow optional leading '%'
     let token = token.strip_prefix('%').unwrap_or(token);
-    // Prompt namespace is uppercase alphanumeric + underscore, non-empty, reasonable length
     !token.is_empty()
         && token.len() <= 16
         && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Drop an optional transaction-level decoration `TL<digits>:` from the front of a prompt.
+/// `TL:USER>` and `TLx:USER>` carry no level, so they are not a decoration and are left alone.
+fn strip_transaction_level(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("TL") {
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && rest[digits..].starts_with(':') {
+            return &rest[digits + 1..];
+        }
+    }
+    s
+}
+
+/// Returns true if the line is purely an IRIS session prompt with no following content.
+/// Examples: "USER>", "IRIS>", "%SYS>", "USER> " (trailing space only), "TL1:USER>".
+fn is_bare_prompt_line(s: &str) -> bool {
+    // Strip trailing whitespace for the check
+    let s = s.trim_end();
+    let Some(body) = s.strip_suffix('>') else {
+        return false;
+    };
+    is_prompt_namespace(strip_transaction_level(body))
+}
+
+/// Returns true for a terminal CONTINUATION prompt: `<NS> <n>S<m>>` or `<NS> <n>d<m>>` (a stack
+/// or debug level counter after one space), optionally behind a `TL<n>:` prefix. Both counters
+/// must be present — `USER 1S>`, `USER S1>` and `USER 1 S1>` are not prompts.
+fn is_continuation_prompt_line(s: &str) -> bool {
+    let s = s.trim_end();
+    let Some(body) = s.strip_suffix('>') else {
+        return false;
+    };
+    let Some((ns, level)) = strip_transaction_level(body).split_once(' ') else {
+        return false;
+    };
+    if !is_prompt_namespace(ns) {
+        return false;
+    }
+    let Some(at) = level.find(['S', 'd']) else {
+        return false;
+    };
+    let (before, after) = (&level[..at], &level[at + 1..]);
+    !before.is_empty()
+        && !after.is_empty()
+        && before.chars().all(|c| c.is_ascii_digit())
+        && after.chars().all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]

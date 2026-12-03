@@ -811,26 +811,43 @@ pub async fn handle_iris_source_control(
 
         "menu" => {
             let code = menu_all_items_code(doc, &iris.username, &iris.password);
-            let raw = xecute(iris, client, &code, ns).await.unwrap_or_default();
-            let mut actions = vec![];
-            for line in raw.lines() {
-                let line = line.trim();
-                if line == "SCM_UNAVAILABLE" || line.is_empty() || line.starts_with("ERROR") {
-                    continue;
+            // #474: an empty menu may only mean the server answered "no actions". A failed
+            // request, an unavailable session, an ERROR line and a MenuItems query that failed
+            // inside IRIS are each a refusal, never `actions: []`.
+            let raw = match xecute(iris, client, &code, ns).await {
+                Ok(o) => o,
+                Err(e) => {
+                    let msg = e.to_string();
+                    return err_json(
+                        crate::tools::interop::classify_iris_error_or(&msg, "IRIS_EXECUTE_ERROR"),
+                        &msg,
+                    );
                 }
-                // format: "name|enabled"
-                let mut parts = line.splitn(2, '|');
-                let name = parts.next().unwrap_or("").trim();
-                let enabled: u8 = parts
-                    .next()
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or(0);
+            };
+            let items = match parse_menu_output(&raw) {
+                MenuRead::Items(items) => items,
+                MenuRead::Unavailable => {
+                    return err_json(
+                        "SCM_UNAVAILABLE",
+                        "No source-control session could be started for this document, so its \
+                         menu is UNKNOWN — this is not an empty menu",
+                    )
+                }
+                MenuRead::Failed(why) => {
+                    return err_json(
+                        crate::tools::interop::classify_iris_error_or(&why, "IRIS_EXECUTE_ERROR"),
+                        &why,
+                    )
+                }
+            };
+            let mut actions = vec![];
+            for MenuItem { name, enabled } in items {
                 // #418 §5: offer exactly what `execute` would accept. This read
                 // IRIS_SCM_ALLOW_CHECKIN itself and compared against ScmAction::CheckIn by name,
                 // so the menu and the execute arm each decided "is this allowed" separately —
                 // and adding the two administrative actions to both would have made four copies
                 // of one policy. Both now ask `opt_in_refusal`.
-                if enabled == 1 && !name.is_empty() && opt_in_refusal(name).is_none() {
+                if enabled && opt_in_refusal(&name).is_none() {
                     actions.push(serde_json::json!({"id": name, "label": name, "enabled": true}));
                 }
             }
@@ -1313,14 +1330,98 @@ pub(crate) fn after_user_action_code(
 
 /// Build a single ObjectScript snippet that queries all enabled SCM menu items via
 /// the MenuItems ResultSet, writing one "name|enabled|displayName" line per item.
+/// One row of the menu: the action's name and whether the provider has it enabled.
+#[derive(Debug)]
+pub struct MenuItem {
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// #474: what a menu read produced. Three outcomes, because `actions: []` is only true of the
+/// first one — the server was asked and answered "no actions".
+#[derive(Debug)]
+pub enum MenuRead {
+    /// The snippet ran to its completion marker. May legitimately be empty.
+    Items(Vec<MenuItem>),
+    /// No source-control session could start (the snippet's bare `SCM_UNAVAILABLE`).
+    Unavailable,
+    /// The read did not complete — an `ERROR…` line, a failed `MenuItems` query inside IRIS, or
+    /// no completion marker at all. Carries the reason.
+    Failed(String),
+}
+
+/// The completion marker `menu_all_items_code` writes last: `SCMMENU|<isErr>|<message>`. Only
+/// output carrying it can be an answer, because `execute_via_generator` returns `Ok("")` for a
+/// snippet that failed at runtime (#362), so "zero rows" and "never ran" are the same string.
+pub const SCM_MENU_END: &str = "SCMMENU|";
+
+/// Classify the captured output of `menu_all_items_code`.
+pub fn parse_menu_output(raw: &str) -> MenuRead {
+    let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    if lines.contains(&"SCM_UNAVAILABLE") {
+        return MenuRead::Unavailable;
+    }
+    // The generator's own failure shapes: `ERROR: …`, `ERROR($ZERROR): …`, `ERROR($DEVICE): …`.
+    // A menu row is `name|enabled`, never one of these.
+    if let Some(line) = lines
+        .iter()
+        .find(|l| l.starts_with("ERROR:") || l.starts_with("ERROR("))
+    {
+        return MenuRead::Failed((*line).to_string());
+    }
+    if let Some(reason) = crate::tools::runtime_abort_line(raw.trim()) {
+        return MenuRead::Failed(reason.to_string());
+    }
+    let Some(marker) = lines.iter().find(|l| l.starts_with(SCM_MENU_END)) else {
+        let seen: String = raw.trim().chars().take(300).collect();
+        return MenuRead::Failed(format!(
+            "the menu read never reached its completion marker, so whether the document has \
+             source-control actions is UNKNOWN (output: {seen:?})"
+        ));
+    };
+    let mut fields = marker[SCM_MENU_END.len()..].splitn(2, '|');
+    if fields.next() != Some("0") {
+        let why = fields.next().unwrap_or("").trim();
+        return MenuRead::Failed(format!(
+            "the MenuItems query failed inside IRIS, so the menu is UNKNOWN: {}",
+            if why.is_empty() {
+                "no reason given"
+            } else {
+                why
+            }
+        ));
+    }
+    let items = lines
+        .iter()
+        .filter(|l| !l.starts_with(SCM_MENU_END) && !l.is_empty())
+        .filter_map(|line| {
+            // format: "name|enabled"; a line without a '|' is provider chatter, not a row.
+            let (name, enabled) = line.split_once('|')?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| MenuItem {
+                name: name.to_string(),
+                enabled: enabled.trim().parse::<u8>().ok() == Some(1),
+            })
+        })
+        .collect();
+    MenuRead::Items(items)
+}
+
 fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
     let prefix = scm_init_prefix(username, password);
     let doc_q = os_quote(doc);
+    // TRY/CATCH plus the discarded `%Status` of `Execute` are what make the completion marker
+    // honest: a MenuItems query that fails inside IRIS used to produce zero rows and nothing else.
     format!(
         "{prefix}\
-         set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-         set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
-         while rset.Next() {{ write rset.GetData(1)_\"|\"_rset.GetData(2),! }}"
+         set isErr=0,errMsg=\"\" \
+         try {{ \
+           set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
+           set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+           if $system.Status.IsError(sc) {{ set isErr=1,errMsg=$system.Status.GetErrorText(sc) }} \
+           while 'isErr&&rset.Next() {{ write rset.GetData(1)_\"|\"_rset.GetData(2),! }} \
+         }} catch ex {{ set isErr=1,errMsg=ex.DisplayString() }} \
+         write \"{SCM_MENU_END}\"_isErr_\"|\"_$translate($translate(errMsg,$char(10),\" \"),$char(13),\" \"),!"
     )
 }
 
