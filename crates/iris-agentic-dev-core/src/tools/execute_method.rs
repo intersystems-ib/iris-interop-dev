@@ -431,11 +431,18 @@ pub async fn handle_iris_execute_method(
     let out = match iris.execute_via_generator(&code, &namespace, client).await {
         Ok(o) => o,
         Err(e) => {
+            // #576: no reply to the call that runs the method — it may still be running, and
+            // nothing was sent a second time.
+            if crate::iris::connection::run_may_still_be_going(&e) {
+                return crate::tools::run_may_still_be_going_timeout(&format!(
+                    "'{class}::{method}' in namespace '{namespace}': {e}"
+                ));
+            }
             return crate::tools::envelope::fail_with(
                 "EXECUTE_FAILED",
                 &format!("Could not run '{class}::{method}' in namespace '{namespace}': {e}"),
                 serde_json::json!({ "class": class, "method": method, "namespace": namespace }),
-            )
+            );
         }
     };
 

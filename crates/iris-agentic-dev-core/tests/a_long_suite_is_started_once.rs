@@ -1,0 +1,786 @@
+//! #576: a suite that runs longer than the client's wait was started again every ~30 s.
+//!
+//! MECHANISM (measured here, not inferred from the report). Two independent re-sends, one after
+//! the other, which is why the report saw four instances over ~120 s:
+//!
+//! 1. `execute_via_generator` retried the WHOLE PUT + compile + run cycle on any "error sending
+//!    request". The request that RUNS the code is the third of those, and the shared client gives
+//!    every request a 30 s total timeout, so a 40 s suite timed out client-side while IRIS kept
+//!    running it, and the retry started it again. Three attempts, 30 s apart. The caller's
+//!    `timeout: 600` never reached the transport.
+//! 2. With IRIS_CONTAINER set, `docker exec` had its own hardcoded 30 s wait and its `Err` fell
+//!    through to the HTTP leg, so the suite ran once more there (attempt 1 of the above).
+//!
+//! The assertion is a COUNT: how many times the run endpoint (`SELECT <proc>()`) is hit. Every
+//! count is paired with a control that must give a different one, so a guard that refuses every
+//! retry fails the pre-run-retry control.
+//!
+//! The delays are scaled down by giving the client a 1 s timeout instead of 30 s; the tool-level
+//! cases at the bottom drive the real binary against the mock with the real 30 s client.
+
+use std::time::Duration;
+
+use iris_agentic_dev_core::iris::connection::{
+    run_may_still_be_going, DiscoverySource, IrisConnection,
+};
+use wiremock::matchers::{body_string_contains, method, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const NS: &str = "USER";
+
+fn conn(server: &MockServer) -> IrisConnection {
+    IrisConnection::new(
+        server.uri(),
+        NS,
+        "_SYSTEM",
+        "SYS",
+        DiscoverySource::ExplicitFlag,
+    )
+}
+
+fn rows(s: &str) -> serde_json::Value {
+    serde_json::json!({
+        "status": {"errors": [], "summary": ""},
+        "console": [],
+        "result": {"content": [{"result": s, "m": "5"}]}
+    })
+}
+
+/// PUT, compile and DELETE answer at once. The run query is mounted by each test.
+async fn scaffold() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/api/atelier/v1/USER/doc/IrisDevTmp\..*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/atelier/v1/USER/doc/IrisDevTmp\..*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": {"errors": [], "summary": ""}, "result": {}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/atelier/v1/USER/action/compile"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": {"log": []}})),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The request that runs the code: `SELECT IrisDevTmp.Run<id>_Execute() AS result`.
+async fn run_answers(server: &MockServer, resp: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/atelier/v1/USER/action/query"))
+        .and(body_string_contains("_Execute()"))
+        .respond_with(resp)
+        .mount(server)
+        .await;
+}
+
+async fn run_hits(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path().ends_with("/action/query")
+                && String::from_utf8_lossy(&r.body).contains("_Execute()")
+        })
+        .count()
+}
+
+async fn puts(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "PUT")
+        .count()
+}
+
+fn short_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("client")
+}
+
+/// THE DEFECT. The run request outlasts the client's wait. It is sent once, and the failure says
+/// the run may still be going — it is not an "error sending request" a caller reads as unreachable.
+#[tokio::test]
+async fn a_run_that_outlasts_the_client_is_sent_once() {
+    let server = scaffold().await;
+    run_answers(
+        &server,
+        ResponseTemplate::new(200)
+            .set_body_json(rows("late"))
+            .set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let err = conn(&server)
+        .execute_via_generator("write 1", NS, &short_client())
+        .await
+        .expect_err("the reply never arrives inside the client's wait");
+    assert_eq!(
+        run_hits(&server).await,
+        1,
+        "the run endpoint must be hit exactly once; each extra hit is the same suite started \
+         again alongside the first. Error was: {err}"
+    );
+    assert_eq!(
+        puts(&server).await,
+        1,
+        "the whole cycle must not be repeated either: {err}"
+    );
+    assert!(
+        run_may_still_be_going(&err),
+        "the failure must be typed as 'may still be going', not left as a transport error: {err}"
+    );
+    let text = err.to_string();
+    assert!(
+        text.contains("may still be running") && !text.contains("error sending request"),
+        "the text must say so and carry no wording a caller would classify as unreachable: {text}"
+    );
+}
+
+/// The caller's timeout reaches the transport: the same slow reply, a caller willing to wait.
+#[tokio::test]
+async fn the_callers_timeout_reaches_the_transport() {
+    let server = scaffold().await;
+    run_answers(
+        &server,
+        ResponseTemplate::new(200)
+            .set_body_json(rows("done"))
+            .set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let out = conn(&server)
+        .execute_via_generator_for(
+            "write 1",
+            NS,
+            &short_client(),
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .expect("a caller that waits 10 s must get a reply that takes 3 s");
+    assert_eq!(out, "done");
+    assert_eq!(run_hits(&server).await, 1, "and it was asked once");
+}
+
+/// CONTROL. A failure BEFORE the code runs is still retried: the retry is safe there because
+/// nothing has started. Without this a fix that simply deleted the retry would pass the tests above.
+#[tokio::test]
+async fn a_failure_before_the_run_is_still_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/api/atelier/v1/USER/doc/IrisDevTmp\..*"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/api/atelier/v1/USER/doc/IrisDevTmp\..*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": {"errors": [], "summary": ""}, "result": {}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/atelier/v1/USER/action/compile"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": {"log": []}})),
+        )
+        .mount(&server)
+        .await;
+    run_answers(
+        &server,
+        ResponseTemplate::new(200).set_body_json(rows("ok")),
+    )
+    .await;
+    let out = conn(&server)
+        .execute_via_generator("write 1", NS, &short_client())
+        .await
+        .expect("a 503 on the PUT is transient and nothing has run yet");
+    assert_eq!(out, "ok");
+    assert_eq!(puts(&server).await, 2, "the PUT was retried once");
+    assert_eq!(run_hits(&server).await, 1, "and the code ran once");
+}
+
+/// The docker leg has the same hole: its wait was a hardcoded 30 s and its `Err` fell through to
+/// HTTP. A `docker` that never answers stands in for a container running a long suite.
+#[tokio::test]
+async fn a_docker_exec_that_gives_no_reply_is_typed_not_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").expect("write fake docker");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
+    std::env::set_var("IRIS_CONTAINER", "wf576-fake");
+    let server = MockServer::start().await;
+    let started = std::time::Instant::now();
+    let err = conn(&server)
+        .execute_for("write 1", NS, Duration::from_secs(1))
+        .await
+        .expect_err("the fake docker never answers inside 1 s");
+    let took = started.elapsed();
+    std::env::remove_var("IRIS_CONTAINER");
+    std::env::set_var("PATH", old_path);
+    assert!(
+        run_may_still_be_going(&err),
+        "a docker exec with no reply must be typed so no caller falls through to HTTP: {err}"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "the caller's 1 s wait must be honoured, not the old hardcoded 30 s: took {took:?}"
+    );
+}
+
+// ── the tools, through the shipped binary and the real 30 s client ───────────────────────────
+
+mod through_the_binary {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    fn bin() -> std::path::PathBuf {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.pop();
+        p.push("target/debug/iris-interop-dev");
+        assert!(
+            p.exists(),
+            "{} is missing - run `cargo build --workspace` first; this test must not pass \
+             without exercising the binary",
+            p.display()
+        );
+        p
+    }
+
+    /// Atelier root (namespace pre-flight), a quick answer for every other query, PUT/compile/
+    /// DELETE, and the run request answering after `delay`.
+    async fn server(delay: Duration) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/atelier/?$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": {"errors": []},
+                "result": {"content": {"version": "IRIS for UNIX 2026.1", "api": 1,
+                                       "namespaces": ["USER"]}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": {"errors": [], "summary": ""}, "result": {}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/action/compile"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": {"log": []}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/action/query"))
+            .and(body_string_contains("_Execute()"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(rows("slow output"))
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        // The dictionary lookup `iris_execute_method` makes before it runs anything.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/action/query"))
+            .and(body_string_contains("%Dictionary.CompiledMethod"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": {"errors": [], "summary": ""},
+                "console": [],
+                "result": {"content": [{"ReturnType": "", "ClassMethod": true}]}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/action/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows("x")))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// One tools/call over MCP stdio; returns the parsed envelope.
+    fn call(port: u16, tool: &str, args: serde_json::Value, wait: Duration) -> serde_json::Value {
+        call_with_env(port, tool, args, wait, &[])
+    }
+
+    fn call_with_env(
+        port: u16,
+        tool: &str,
+        args: serde_json::Value,
+        wait: Duration,
+        env: &[(String, String)],
+    ) -> serde_json::Value {
+        let mut cmd = Command::new(bin());
+        cmd.args(["mcp"])
+            .env("IRIS_HOST", "127.0.0.1")
+            .env("IRIS_WEB_PORT", port.to_string())
+            .env("IRIS_USERNAME", "_SYSTEM")
+            .env("IRIS_PASSWORD", "SYS")
+            .env("IRIS_NAMESPACE", NS)
+            .env_remove("IRIS_CONTAINER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn iris-interop-dev mcp");
+        let msgs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wf576","version":"0.1"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+        ];
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        for m in &msgs {
+            stdin
+                .write_all((m.to_string() + "\n").as_bytes())
+                .expect("write");
+        }
+        stdin.flush().expect("flush");
+        let deadline = std::time::Instant::now() + wait;
+        let payload = loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v.get("id").and_then(|i| i.as_i64()) == Some(2) {
+                        break v;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "{tool} did not answer within {wait:?}"
+            );
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        let text = payload["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text block: {payload}"));
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+    }
+
+    fn port(server: &MockServer) -> u16 {
+        server.address().port()
+    }
+
+    /// The issue's repro: a suite whose run takes longer than the client's 30 s, with the caller
+    /// asking to wait. One run, and not IRIS_UNREACHABLE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_test_waits_for_a_run_longer_than_thirty_seconds_and_starts_it_once() {
+        let server = server(Duration::from_secs(33)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_test",
+                serde_json::json!({"pattern": "Wf576.Tests.Slow", "timeout": 60}),
+                Duration::from_secs(90),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(
+            run_hits(&server).await,
+            1,
+            "the suite must be started once, not once per 30 s: {v}"
+        );
+        assert_ne!(
+            v["error_code"], "IRIS_UNREACHABLE",
+            "a run IRIS was still executing is not an unreachable IRIS: {v}"
+        );
+        assert_ne!(
+            v["error_code"], "TIMEOUT",
+            "timeout=60 was passed and the reply took 33 s, so the call must not give up: {v}"
+        );
+    }
+
+    /// The caller's wait is shorter than the run: TIMEOUT, saying the run may still be going, and
+    /// still one run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_test_gives_a_timeout_that_says_the_run_may_still_be_going() {
+        let server = server(Duration::from_secs(8)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_test",
+                serde_json::json!({"pattern": "Wf576.Tests.Slow", "timeout": 2}),
+                Duration::from_secs(40),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("STILL BE RUNNING"),
+            "the TIMEOUT must say the run may still be going: {v}"
+        );
+        assert_eq!(run_hits(&server).await, 1, "one run: {v}");
+    }
+
+    /// The sibling that shares the generator: iris_execute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_gives_the_same_timeout_and_sends_once() {
+        let server = server(Duration::from_secs(8)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "hang 8", "namespace": "USER", "timeout": 2}),
+                Duration::from_secs(40),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("STILL BE RUNNING"),
+            "{v}"
+        );
+        assert_eq!(run_hits(&server).await, 1, "{v}");
+    }
+
+    /// iris_execute with a 30 s default and a client of 30 s: the case where the two used to race.
+    /// And iris_coverage, whose own `timeout` also never reached the transport.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_coverage_gives_a_timeout_that_names_the_monitor_and_sends_once() {
+        let server = server(Duration::from_secs(8)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_coverage",
+                serde_json::json!({"test_spec": "Wf576.Tests.Slow", "routines": ["Wf576.Code.1"], "timeout": 2}),
+                Duration::from_secs(40),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("STILL BE RUNNING"),
+            "{v}"
+        );
+        assert_eq!(run_hits(&server).await, 1, "{v}");
+    }
+
+    /// A `docker` that records that it was called and never answers, first on the child's PATH.
+    fn fake_docker() -> (Vec<(String, String)>, tempfile::TempDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let marker = dir.path().join("docker-was-called");
+        let fake = dir.path().join("docker");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\ntouch {}\nsleep 8\n", marker.display()),
+        )
+        .expect("write");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        (
+            vec![
+                ("PATH".to_string(), path),
+                ("IRIS_CONTAINER".to_string(), "wf576-fake".to_string()),
+            ],
+            dir,
+            marker,
+        )
+    }
+
+    /// The docker leg: with IRIS_CONTAINER set, the suite is first sent to `docker exec`. When that
+    /// gives no reply inside the caller's wait, falling through to HTTP starts a SECOND copy. So the
+    /// count here is ZERO run requests: the only thing that may have been started is the one run
+    /// inside the container.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_test_does_not_start_the_suite_over_http_after_a_docker_exec_with_no_reply() {
+        let server = server(Duration::from_secs(1)).await;
+        let p = port(&server);
+        let (env, _guard, marker) = fake_docker();
+        let v = tokio::task::spawn_blocking(move || {
+            call_with_env(
+                p,
+                "iris_test",
+                serde_json::json!({"pattern": "Wf576.Tests.Slow", "timeout": 2}),
+                Duration::from_secs(40),
+                &env,
+            )
+        })
+        .await
+        .expect("join");
+        assert!(
+            marker.exists(),
+            "control: the docker leg must really have been tried, or a zero below means nothing: {v}"
+        );
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("STILL BE RUNNING"),
+            "{v}"
+        );
+        assert_eq!(
+            run_hits(&server).await,
+            0,
+            "the HTTP leg must not run the suite a second time: {v}"
+        );
+    }
+
+    /// Same for iris_execute, whose HTTP leg goes first and whose docker leg is the fallback: the
+    /// HTTP leg's no-reply must not reach the docker leg.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_does_not_fall_through_to_docker_after_a_run_with_no_reply() {
+        let server = server(Duration::from_secs(8)).await;
+        let p = port(&server);
+        let (env, _guard, marker) = fake_docker();
+        let v = tokio::task::spawn_blocking(move || {
+            call_with_env(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "hang 8", "namespace": "USER", "timeout": 2}),
+                Duration::from_secs(40),
+                &env,
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert_eq!(run_hits(&server).await, 1, "{v}");
+        assert!(
+            !marker.exists(),
+            "the docker leg must not be tried after the run request may have started: {v}"
+        );
+    }
+
+    /// iris_execute_method has no `timeout` knob, so it rides the client's 30 s: a method that
+    /// takes longer used to be re-sent and then reported as EXECUTE_FAILED naming a transport error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_method_sends_a_slow_method_once_and_says_it_may_still_be_running() {
+        let server = server(Duration::from_secs(33)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_execute_method",
+                serde_json::json!({"class": "Wf576.Slow", "method": "Run", "namespace": "USER"}),
+                Duration::from_secs(90),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(run_hits(&server).await, 1, "{v}");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("STILL BE RUNNING"),
+            "{v}"
+        );
+    }
+
+    /// iris_execute's own `timeout` must reach the transport too: a caller asking for 60 s on a
+    /// 33 s call used to get the client's 30 s, not its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_waits_as_long_as_the_caller_asked() {
+        let server = server(Duration::from_secs(33)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "hang 33", "namespace": "USER", "timeout": 60}),
+                Duration::from_secs(90),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(run_hits(&server).await, 1, "{v}");
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["output"], "slow output", "{v}");
+    }
+
+    // ── a connection that breaks while the code runs (not a timeout) ───────────────────────────
+
+    #[derive(Clone, Copy)]
+    enum Break {
+        /// Close the socket without answering the run request.
+        NoReply,
+        /// Promise a long body, send a few bytes, close.
+        TruncatedBody,
+    }
+
+    /// A hand-rolled Atelier that answers everything normally except the run request, which it
+    /// breaks. wiremock cannot reset a connection. Returns the port and the run-request counter.
+    async fn breaking_server(mode: Break) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let h = h.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let (head_end, len) = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (i + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let first = text.lines().next().unwrap_or("").to_string();
+                    let body = text[head_end..].to_string();
+                    let reply = |json: String| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                            json.len()
+                        )
+                    };
+                    if first.starts_with("POST") && body.contains("_Execute()") {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        if let Break::TruncatedBody = mode {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{\"sta")
+                                .await;
+                        }
+                        return; // dropping the socket closes it
+                    }
+                    let json = if first.starts_with("GET /api/atelier/ ") {
+                        r#"{"status":{"errors":[]},"result":{"content":{"version":"IRIS for UNIX 2026.1","api":1,"namespaces":["USER"]}}}"#.to_string()
+                    } else if first.contains("/action/query") {
+                        rows("x").to_string()
+                    } else if first.contains("/action/compile") {
+                        r#"{"result":{"log":[]}}"#.to_string()
+                    } else {
+                        r#"{"status":{"errors":[],"summary":""},"result":{}}"#.to_string()
+                    };
+                    let _ = sock.write_all(reply(json).as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    async fn broken_call(
+        mode: Break,
+        tool: &'static str,
+        args: serde_json::Value,
+    ) -> (serde_json::Value, usize) {
+        let (p, hits) = breaking_server(mode).await;
+        let v = tokio::task::spawn_blocking(move || call(p, tool, args, Duration::from_secs(60)))
+            .await
+            .expect("join");
+        (v, hits.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn says_may_still_be_running(v: &serde_json::Value) -> bool {
+        v["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("STILL BE RUNNING")
+    }
+
+    /// The reply is lost while IRIS runs the code. The caller's timeout (60 s) has NOT expired, so
+    /// nothing but the typed error can say "may still be running" here. One run, TIMEOUT, no
+    /// IRIS_UNREACHABLE and no second copy via the docker leg.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_reports_a_dropped_connection_as_a_run_that_may_still_be_going() {
+        for mode in [Break::NoReply, Break::TruncatedBody] {
+            let (v, hits) = broken_call(
+                mode,
+                "iris_execute",
+                serde_json::json!({"code": "hang 8", "namespace": "USER", "timeout": 60}),
+            )
+            .await;
+            assert_eq!(hits, 1, "one run, never a second: {v}");
+            assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+            assert!(says_may_still_be_running(&v), "{v}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_coverage_reports_a_dropped_connection_as_a_run_that_may_still_be_going() {
+        let (v, hits) = broken_call(
+            Break::NoReply,
+            "iris_coverage",
+            serde_json::json!({"test_spec": "Wf576.Tests.Slow", "routines": ["Wf576.Code.1"], "timeout": 60}),
+        )
+        .await;
+        assert_eq!(hits, 1, "{v}");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert!(says_may_still_be_running(&v), "{v}");
+    }
+}

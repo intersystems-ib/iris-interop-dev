@@ -1950,6 +1950,20 @@ pub struct TestParams {
     pub timeout: u64,
 }
 
+/// #576: a TIMEOUT for a call whose code may have STARTED. One writer, so every tool that runs
+/// user code says the same thing: the server stopped waiting, nothing was started a second time,
+/// and the work may still be going. The hint rides in `extra`, which wins over the generic one.
+pub(crate) fn run_may_still_be_going_timeout(msg: &str) -> Result<CallToolResult, McpError> {
+    envelope::fail_with(
+        "TIMEOUT",
+        msg,
+        serde_json::json!({
+            "hint": crate::iris::connection::RUN_MAY_STILL_BE_GOING_HINT,
+            "run_may_still_be_going": true,
+        }),
+    )
+}
+
 fn default_test_timeout() -> u64 {
     // %UnitTest.TestProduction suites (the TDD workshop pattern) routinely exceed 60s.
     // OBJECTSCRIPT_TEST_TIMEOUT overrides for slower instances (issue #22, upstream #59).
@@ -7032,35 +7046,54 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
 
         let run_output = if has_container {
             // Docker exec: full filesystem access, captures terminal output from RunTest
-            match tokio::time::timeout(timeout, iris.execute(&run_code, &namespace)).await {
+            match tokio::time::timeout(timeout, iris.execute_for(&run_code, &namespace, timeout))
+                .await
+            {
                 Err(_) => {
                     self.record_call("iris_test", false);
-                    return envelope::fail(
-                        "TIMEOUT",
-                        &format!("Test run timed out after {}s", p.timeout),
-                    );
+                    return run_may_still_be_going_timeout(&format!(
+                        "Test run timed out after {}s",
+                        p.timeout
+                    ));
                 }
-                Ok(Err(_)) => {
+                Ok(Err(e)) => {
+                    // #576: the docker session got no reply inside the caller's wait, so the
+                    // suite may be running in it. "Unavailable" is the only reason to fall
+                    // through; starting it again over HTTP would run two copies against the
+                    // same production.
+                    if crate::iris::connection::run_may_still_be_going(&e) {
+                        self.record_call("iris_test", false);
+                        return run_may_still_be_going_timeout(&e.to_string());
+                    }
                     // Docker exec unavailable — fall through to HTTP
                     match tokio::time::timeout(
                         timeout,
-                        iris.execute_via_generator(&run_code, &namespace, client),
+                        iris.execute_via_generator_for(
+                            &run_code,
+                            &namespace,
+                            client,
+                            Some(timeout),
+                        ),
                     )
                     .await
                     {
                         Ok(Ok(out)) => out,
                         Err(_) => {
                             self.record_call("iris_test", false);
-                            return envelope::fail(
-                                "TIMEOUT",
-                                &format!("Test run timed out after {}s", p.timeout),
-                            );
+                            return run_may_still_be_going_timeout(&format!(
+                                "Test run timed out after {}s",
+                                p.timeout
+                            ));
                         }
                         Ok(Err(e)) => {
                             // #101/#102: the HTTP leg's error was discarded here, so a wrong
                             // password and a mistyped namespace both answered DOCKER_REQUIRED
                             // — naming an env var with no bearing on either problem.
                             self.record_call("iris_test", false);
+                            // #576: no reply to the call that runs the suite is not "unreachable".
+                            if crate::iris::connection::run_may_still_be_going(&e) {
+                                return run_may_still_be_going_timeout(&e.to_string());
+                            }
                             if let Some(missing) = interop::namespace_missing_error_for(
                                 &iris,
                                 client,
@@ -7106,19 +7139,23 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             // HTTP path: works for remote IRIS without docker
             match tokio::time::timeout(
                 timeout,
-                iris.execute_via_generator(&run_code, &namespace, client),
+                iris.execute_via_generator_for(&run_code, &namespace, client, Some(timeout)),
             )
             .await
             {
                 Err(_) => {
                     self.record_call("iris_test", false);
-                    return envelope::fail(
-                        "TIMEOUT",
-                        &format!("Test run timed out after {}s", p.timeout),
-                    );
+                    return run_may_still_be_going_timeout(&format!(
+                        "Test run timed out after {}s",
+                        p.timeout
+                    ));
                 }
                 Ok(Err(e)) => {
                     self.record_call("iris_test", false);
+                    // #576: see the docker arm above.
+                    if crate::iris::connection::run_may_still_be_going(&e) {
+                        return run_may_still_be_going_timeout(&e.to_string());
+                    }
                     // #101: "PUT doc failed: HTTP 401 Unauthorized" is a credentials failure,
                     // not a test-execution failure — three tools used to give one cause three
                     // different codes. #102: and a 404 here is a mistyped namespace.
@@ -7656,7 +7693,12 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         let program = coverage::build_program(&req);
         let out = match tokio::time::timeout(
             std::time::Duration::from_secs(p.timeout),
-            iris.execute_via_generator(&program, &namespace, client),
+            iris.execute_via_generator_for(
+                &program,
+                &namespace,
+                client,
+                Some(std::time::Duration::from_secs(p.timeout)),
+            ),
         )
         .await
         {
@@ -7678,6 +7720,20 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             }
             Ok(Err(e)) => {
                 self.record_call("iris_coverage", false);
+                // #576: no reply is not "unreachable" — the monitor may still be running.
+                if crate::iris::connection::run_may_still_be_going(&e) {
+                    return envelope::fail_with(
+                        "TIMEOUT",
+                        &e.to_string(),
+                        serde_json::json!({
+                            "hint": "The monitor may STILL BE RUNNING — nothing was started a \
+                                     second time. It is instance-wide and exclusive, so stop it \
+                                     before anything else: Do \
+                                     ##class(%Monitor.System.LineByLine).Stop()",
+                            "namespace": namespace,
+                        }),
+                    );
+                }
                 return envelope::transport_fail("iris_coverage", &e.to_string());
             }
             Ok(Ok(v)) => v,
@@ -8069,7 +8125,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         // runs at CALL time in RunUser(), NOT at compile time via CodeMode=objectgenerator).
         let gen_result = tokio::time::timeout(
             timeout,
-            iris.execute_via_generator(code_to_run, &namespace, client),
+            iris.execute_via_generator_for(code_to_run, &namespace, client, Some(timeout)),
         )
         .await;
 
@@ -8089,10 +8145,10 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         let http_leg_error: String = match gen_result {
             Err(_) => {
                 self.record_call("iris_execute", false);
-                return envelope::fail(
-                    "TIMEOUT",
-                    &format!("execution timed out after {}s", p.timeout),
-                );
+                return run_may_still_be_going_timeout(&format!(
+                    "execution timed out after {}s",
+                    p.timeout
+                ));
             }
             Ok(Ok(output)) => {
                 let trimmed = output.trim();
@@ -8175,6 +8231,13 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 return ok_json(resp);
             }
             Ok(Err(e)) => {
+                // #576: the call that runs the code got no reply, so the code may be running.
+                // The docker leg below would run it a second time, and "IRIS_UNREACHABLE" would
+                // be a claim about a server that is busy executing it.
+                if crate::iris::connection::run_may_still_be_going(&e) {
+                    self.record_call("iris_execute", false);
+                    return run_may_still_be_going_timeout(&e.to_string());
+                }
                 // #102: a 404 here is very often a mistyped NAMESPACE. Docker was never the
                 // problem and cannot be the remedy, so answer it now rather than falling
                 // through and reporting the fallback's failure as the cause.
@@ -8235,18 +8298,18 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
 
         // Fallback: docker exec (requires IRIS_CONTAINER env var).
         let docker_result =
-            tokio::time::timeout(timeout, iris.execute(code_to_run, &namespace)).await;
+            tokio::time::timeout(timeout, iris.execute_for(code_to_run, &namespace, timeout)).await;
         match docker_result {
             Err(_) => {
                 self.record_call("iris_execute", false);
-                envelope::fail(
-                    "TIMEOUT",
-                    &format!("execution timed out after {}s", p.timeout),
-                )
+                run_may_still_be_going_timeout(&format!("execution timed out after {}s", p.timeout))
             }
             Ok(Err(e)) => {
                 let msg = e.to_string();
                 self.record_call("iris_execute", false);
+                if crate::iris::connection::run_may_still_be_going(&e) {
+                    return run_may_still_be_going_timeout(&msg);
+                }
                 // #390: both legs are done now. The docker leg could not produce the output
                 // either, so the answer is the verdict IRIS gave — never "set IRIS_CONTAINER" or
                 // "verify /api/atelier" for a leg that answered HTTP 200 with the diagnosis in it.
