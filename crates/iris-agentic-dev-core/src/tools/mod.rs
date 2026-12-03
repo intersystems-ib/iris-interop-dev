@@ -343,6 +343,7 @@ pub mod interop;
 pub mod line_edit;
 pub mod log_store;
 pub mod near_miss;
+pub mod production_xdata;
 pub mod prop_collision;
 pub mod scm;
 pub mod search;

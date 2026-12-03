@@ -29,8 +29,8 @@
 //! last, an arbitrarily long reason cannot corrupt the production name.
 
 use iris_agentic_dev_core::tools::interop::{
-    attach_class_save, build_add_item_code, build_remove_item_code, build_set_enabled_code,
-    build_set_settings_code, class_not_saved_warning, read_class_save_marker,
+    attach_class_save, build_set_enabled_code, build_set_settings_code, class_not_saved_warning,
+    read_class_save_marker,
 };
 use std::collections::HashMap;
 
@@ -40,25 +40,15 @@ fn settings() -> HashMap<String, String> {
     m
 }
 
-/// Every builder that mutates a production, by the name the action carries.
+/// Every builder that mutates a production AND saves its class with `SaveToClass()`, by the name
+/// the action carries.
+///
+/// #578: `add` and `remove` are no longer here. They edit the one `<Item>` element in the XData as
+/// text instead, because `SaveToClass()` regenerates the whole block and drops its XML comments;
+/// `an_item_edit_keeps_the_xdata.rs` pins them. `set_settings`, `enable` and `disable` still
+/// regenerate (their edit is inside an element, which that change did not take on).
 fn all_mutators() -> Vec<(&'static str, String)> {
     vec![
-        (
-            "add",
-            build_add_item_code(
-                "HospitalCare.Production",
-                "Census.BS.HL7",
-                "EnsLib.HL7.Service.TCPService",
-                false,
-                None,
-                Some("Census"),
-                &settings(),
-            ),
-        ),
-        (
-            "remove",
-            build_remove_item_code("HospitalCare.Production", "Census.BS.HL7"),
-        ),
         (
             "set_settings",
             build_set_settings_code(
