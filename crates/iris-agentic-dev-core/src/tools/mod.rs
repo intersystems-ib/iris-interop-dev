@@ -10197,12 +10197,9 @@ Methods:
         Parameters(p): Parameters<SkillNameParams>,
     ) -> Result<CallToolResult, McpError> {
         if let Some(iris) = self.iris_arc().as_deref() {
-            // #85: kill the skill in the SAME namespace skill_list reads.
-            let ns = crate::tools::skills_tools::skills_namespace(Some(iris));
-            let code = format!("Kill ^SKILLS({}) Write \"OK\"", os_str_expr(&p.name));
-            if iris.execute(&code, &ns).await.is_ok() {
-                return ok_json(serde_json::json!({"success": true, "name": p.name}));
-            }
+            // #85: kill the skill in the SAME namespace skill_list reads. #491: the result is
+            // read — `Ok` from `execute` only means docker printed something.
+            return skills_tools::forget_skill(iris, &p.name, "skill_forget").await;
         }
         err_json(
             "DOCKER_REQUIRED",
