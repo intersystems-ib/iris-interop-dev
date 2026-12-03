@@ -221,8 +221,90 @@ async fn a_failed_readback_is_unavailable_not_verified() {
     assert_eq!(v["success"], true, "the write itself landed: {v}");
     assert_eq!(v["readback"]["status"], "unavailable", "{v}");
     assert!(
-        v["readback"]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        v["readback"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
         "{v}"
     );
     assert!(v["warning"].is_string(), "{v}");
+}
+
+/// The region is bounded by what really differs: the unchanged tail is not dragged into it. A server
+/// that splits one line in two shifts every later line, so a line-by-line index compare would call the
+/// whole rest of the class different.
+#[tokio::test]
+async fn the_reported_region_stops_where_the_text_matches_again() {
+    let v = edit(Server::Mangling, insert_elseif()).await;
+    let stored = v["readback"]["stored"].to_string();
+    assert!(!stored.contains("Quit tStatus"), "{stored}");
+    assert_eq!(v["readback"]["truncated"], false, "{v}");
+}
+
+mod compare {
+    use iris_agentic_dev_core::tools::line_edit::{compare_readback, Readback, READBACK_CAP};
+
+    fn l(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A server that splits a line shifts the rest; the region still ends where the text agrees again.
+    #[test]
+    fn a_split_line_is_one_region_not_a_shifted_tail() {
+        let intended = l(&["a", "} ElseIf x {", "b", "c"]);
+        let stored = l(&["a", "}", "ElseIf x {", "b", "c"]);
+        match compare_readback(&intended, &stored) {
+            Readback::Differs {
+                first_line,
+                intended,
+                stored,
+                ..
+            } => {
+                assert_eq!(first_line, 2);
+                assert_eq!(intended, l(&["} ElseIf x {"]));
+                assert_eq!(stored, l(&["}", "ElseIf x {"]));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Trailing blank lines are the server's habit, not a difference; a blank in the MIDDLE is.
+    #[test]
+    fn only_trailing_blank_lines_are_ignored() {
+        assert_eq!(
+            compare_readback(&l(&["a", "b"]), &l(&["a", "b", "", ""])),
+            Readback::Verified
+        );
+        assert!(matches!(
+            compare_readback(&l(&["a", "b"]), &l(&["a", "", "b"])),
+            Readback::Differs { first_line: 2, .. }
+        ));
+    }
+
+    /// A rewrite of a whole method is capped, and says it was.
+    #[test]
+    fn a_large_difference_is_capped_and_says_so() {
+        let n = READBACK_CAP + 10;
+        let intended: Vec<String> = (0..n).map(|i| format!("    x{i}")).collect();
+        let stored: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+        match compare_readback(&intended, &stored) {
+            Readback::Differs {
+                intended,
+                stored,
+                truncated,
+                ..
+            } => {
+                assert_eq!(intended.len(), READBACK_CAP);
+                assert_eq!(stored.len(), READBACK_CAP);
+                assert!(truncated);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Identical text, and an empty document against an empty one, are verified.
+    #[test]
+    fn identical_text_is_verified() {
+        assert_eq!(compare_readback(&l(&["a"]), &l(&["a"])), Readback::Verified);
+        assert_eq!(compare_readback(&[], &[]), Readback::Verified);
+    }
 }

@@ -1120,7 +1120,95 @@ async fn handle_line_edit(
     let mut out = result_payload(&written).unwrap_or_else(|| serde_json::json!({"success": true}));
     out["mode"] = serde_json::Value::String(mode_name.to_string());
     out["line_edit"] = serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null);
+
+    // ── read back (#577) ────────────────────────────────────────────────────────────────────
+    // The write landed, but IRIS does not always STORE what it was sent: it re-lays-out a method body
+    // whose braces it parses as unbalanced, which an intermediate state of a line-edit sequence often
+    // is, and the next edit then starts from the damaged text. The line count survives that, so the
+    // summary above cannot show it. Re-read and compare; `success` stays true because the write did
+    // land and a caller must not repeat the edit on a `false`.
+    let readback = read_back_after_edit(iris, client, &name, &ns, &after).await;
+    if !readback.is_verified() {
+        out["warning"] = serde_json::Value::String(match &readback {
+            line_edit::Readback::Differs { first_line, .. } => format!(
+                "The text IRIS stored differs from the text this edit wrote, starting at line \
+                 {first_line} (see `readback`). IRIS re-lays-out method bodies whose braces it \
+                 parses as unbalanced, and lines outside the edit can change. Read the document \
+                 before the next edit.{}",
+                if p.compile {
+                    " (compile was requested: a compiled class may also gain a generated Storage block.)"
+                } else {
+                    ""
+                }
+            ),
+            line_edit::Readback::Unavailable { reason } => format!(
+                "The edit was written but the document could not be re-read to check what IRIS \
+                 stored: {reason}. Whether it matches is unknown; read it with iris_doc(get)."
+            ),
+            line_edit::Readback::Verified => String::new(),
+        });
+    }
+    out["readback"] = serde_json::to_value(&readback).unwrap_or(serde_json::Value::Null);
     ok_json(out)
+}
+
+/// Re-read `name` and compare it with `intended`, the lines the edit wrote.
+///
+/// Goes through `handle_get` with the same forced full, verbatim parameters as the edit's own read, so
+/// it sees the stored text and not a view of it. A read that fails, truncates or carries no content is
+/// `Unavailable` with the reason — never `Verified`, and never a difference it did not observe.
+async fn read_back_after_edit(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    name: &str,
+    ns: &str,
+    intended: &[String],
+) -> crate::tools::line_edit::Readback {
+    use crate::tools::line_edit::{self, Readback};
+    let get_params: IrisDocParams = match serde_json::from_value(serde_json::json!({
+        "mode": "get", "name": name, "namespace": ns, "max_bytes": 0
+    })) {
+        Ok(p) => p,
+        Err(e) => {
+            return Readback::Unavailable {
+                reason: format!("the read-back request could not be built: {e}"),
+            }
+        }
+    };
+    let got = match handle_get(iris, client, get_params).await {
+        Ok(g) => g,
+        Err(e) => {
+            return Readback::Unavailable {
+                reason: format!("the read-back call failed: {e:?}"),
+            }
+        }
+    };
+    let Some(payload) = result_payload(&got) else {
+        return Readback::Unavailable {
+            reason: "the read-back answered with no JSON payload".into(),
+        };
+    };
+    if payload["success"] != serde_json::Value::Bool(true) {
+        let why = payload["error"]
+            .as_str()
+            .or_else(|| payload["message"].as_str())
+            .unwrap_or("no reason given");
+        return Readback::Unavailable {
+            reason: format!("the read-back failed: {why}"),
+        };
+    }
+    if read_was_truncated(&payload) {
+        return Readback::Unavailable {
+            reason: "the read-back came back truncated".into(),
+        };
+    }
+    let Some(content) = payload["content"].as_str() else {
+        return Readback::Unavailable {
+            reason: "the read-back carried no `content`".into(),
+        };
+    };
+    let (stored, _) = line_edit::split_lines(content);
+    line_edit::compare_readback(intended, &stored)
 }
 
 /// Whether a `handle_get` payload came back paginated.
