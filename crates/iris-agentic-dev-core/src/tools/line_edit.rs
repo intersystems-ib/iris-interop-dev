@@ -241,6 +241,109 @@ pub fn summarise(before: &[String], after: &[String], op: &LineOp) -> EditSummar
     }
 }
 
+/// How many lines of each side a [`Readback::Differs`] carries. A rewrite by the server can touch a
+/// whole method; the caller needs where it starts and what it looks like, not a second copy of the class.
+pub const READBACK_CAP: usize = 20;
+
+/// #577: whether the text IRIS STORED is the text this edit wrote.
+///
+/// A line edit is a read-modify-write of the whole document, and IRIS does not always store what it is
+/// sent: measured on 2026.1 with plain Atelier PUT then GET, a method body whose braces it parses as
+/// unbalanced is re-emitted in the server's own layout (indentation dropped, `} ElseIf` -> `}ElseIf`,
+/// an inserted `} ElseIf x {` line split in two). That is not preventable from here, so the tool reads
+/// the document back and says what it found. Three cases, because "could not re-read" is not "matches":
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Readback {
+    /// The stored text equals the written text, apart from trailing blank lines (IRIS appends one).
+    Verified,
+    /// The stored text differs. `first_line` is the 1-based line where it first does; the two arrays
+    /// are the differing region on each side, capped at [`READBACK_CAP`] lines.
+    Differs {
+        first_line: usize,
+        lines_intended: usize,
+        lines_stored: usize,
+        intended: Vec<String>,
+        stored: Vec<String>,
+        truncated: bool,
+    },
+    /// The read-back could not be done, so nothing is known about what was stored.
+    Unavailable { reason: String },
+}
+
+impl Readback {
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+fn without_trailing_blanks(lines: &[String]) -> &[String] {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].is_empty() {
+        end -= 1;
+    }
+    &lines[..end]
+}
+
+/// Remove every top-level `Storage <name>` block (column 0, from the `Storage` line to the next
+/// column-0 `}`) from `lines`.
+///
+/// #577: compiling a persistent class makes IRIS generate or rewrite its Storage block, so a compiled
+/// edit reads back with lines nobody wrote. Those are the server's, not the edit's; comparing them
+/// would answer a clean edit with a failure. The caller applies this only when a compile was
+/// requested, and to BOTH sides, so a Storage block the caller really wrote is not compared either.
+/// That is the cost, and it is the right one: Storage is generated state this server never edits.
+pub fn without_storage_blocks(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut inside = false;
+    for l in lines {
+        let bare = l.trim_end_matches('\r');
+        if !inside && bare.starts_with("Storage ") {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if bare == "}" {
+                inside = false;
+            }
+            continue;
+        }
+        out.push(l.clone());
+    }
+    // A block that never closes is not a Storage block we understand: compare everything.
+    if inside {
+        return lines.to_vec();
+    }
+    out
+}
+
+/// Compare what was written with what a re-read returned. Both sides lose trailing blank lines first:
+/// IRIS adds one to every class it stores (measured), and a caller's own trailing blanks are not an
+/// edit. The differing region is found by trimming the common prefix and suffix, which stays correct
+/// when the server splits or joins lines and the counts no longer line up.
+pub fn compare_readback(intended: &[String], stored: &[String]) -> Readback {
+    let intended = without_trailing_blanks(intended);
+    let stored = without_trailing_blanks(stored);
+    let limit = intended.len().min(stored.len());
+    let prefix = (0..limit).take_while(|&i| intended[i] == stored[i]).count();
+    let suffix = (0..limit - prefix)
+        .take_while(|&i| intended[intended.len() - 1 - i] == stored[stored.len() - 1 - i])
+        .count();
+    let i_mid = &intended[prefix..intended.len() - suffix];
+    let s_mid = &stored[prefix..stored.len() - suffix];
+    if i_mid.is_empty() && s_mid.is_empty() {
+        return Readback::Verified;
+    }
+    Readback::Differs {
+        first_line: prefix + 1,
+        lines_intended: intended.len(),
+        lines_stored: stored.len(),
+        intended: i_mid.iter().take(READBACK_CAP).cloned().collect(),
+        stored: s_mid.iter().take(READBACK_CAP).cloned().collect(),
+        truncated: i_mid.len() > READBACK_CAP || s_mid.len() > READBACK_CAP,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
