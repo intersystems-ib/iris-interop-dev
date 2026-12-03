@@ -1784,6 +1784,88 @@ async fn list_body_classes(
     }
 }
 
+/// #441: the gate on `body_where`, which is spliced into the body-join SELECT as `({w})` as the
+/// LAST filter before `ORDER BY` (see `build_body_join_sql`).
+///
+/// Refused when it occurs OUTSIDE a `'...'` literal or `"..."` quoted identifier, each naming the
+/// offending token: a statement separator `;`, a comment opener `--` or `/*` (which would swallow
+/// the `ORDER BY` / closing paren), an unbalanced paren (`1=1) OR (1=1` would escape the
+/// `MessageBodyClassName` pin by operator precedence), an unterminated quote, and any word on
+/// `validate_read_only_sql`'s write-keyword list.
+///
+/// Inside a literal nothing is refused, so searching for a body that really contains `--` or the
+/// word DELETE works. The literal contents are blanked before `validate_read_only_sql` sees the
+/// fragment, because that validator strips comments BEFORE it tracks quotes and would otherwise
+/// read `'a -- b'` as a comment and consume the rest of the fragment.
+///
+/// Not covered (same residue as `iris_query`): SQL functions with side effects, which the keyword
+/// list does not name. Returns the refusal message on `Err`.
+pub fn check_body_where(w: &str) -> Result<(), String> {
+    let refuse = |token: &str, why: &str| -> Result<(), String> {
+        Err(format!(
+            "body_where must be a plain WHERE fragment over the body table's columns, e.g. \
+             \"PacienteId = '4003'\" — {why}: '{token}'. Put a value that really contains it \
+             inside a single-quoted string literal."
+        ))
+    };
+    let chars: Vec<char> = w.chars().collect();
+    let mut blanked = String::with_capacity(w.len());
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            // A quoted run; a doubled quote inside it is an escaped quote, not the end.
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < chars.len() {
+                if chars[j] == c {
+                    if chars.get(j + 1) == Some(&c) {
+                        j += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return refuse(&c.to_string(), "an unterminated quote at");
+            }
+            blanked.push(c);
+            blanked.push(c);
+            i = j + 1;
+            continue;
+        }
+        match c {
+            ';' => return refuse(";", "a statement separator is not allowed, found"),
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                return refuse("--", "a comment is not allowed, found")
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                return refuse("/*", "a comment is not allowed, found")
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return refuse(")", "an unbalanced paren, found");
+                }
+            }
+            _ => {}
+        }
+        blanked.push(c);
+        i += 1;
+    }
+    if depth != 0 {
+        return refuse("(", "an unclosed paren, found");
+    }
+    match crate::tools::validate_read_only_sql(&format!("SELECT 1 WHERE {blanked}")) {
+        Ok(()) => Ok(()),
+        Err(kw) => refuse(&kw, "a write keyword is not allowed, found"),
+    }
+}
+
 pub async fn interop_message_search_impl(
     iris: Option<&IrisConnection>,
     params: MessageSearchParams,
@@ -1837,11 +1919,8 @@ pub async fn interop_message_search_impl(
             }
         };
         if let Some(w) = &params.body_where {
-            if w.contains(';') {
-                return err_json(
-                    "INVALID_PARAMS",
-                    "body_where must be a WHERE fragment, not a statement (no ';')",
-                );
+            if let Err(msg) = check_body_where(w) {
+                return err_json("INVALID_PARAMS", &msg);
             }
         }
         if let Some(bad) = params.body_select.iter().find(|c| !is_sql_identifier(c)) {
