@@ -248,6 +248,176 @@ async fn a_docker_exec_that_gives_no_reply_is_typed_not_unavailable() {
     );
 }
 
+// ── a refused connection never reached IRIS (M11) ─────────────────────────────────────────────
+
+/// A hand-rolled Atelier that serves PUT, compile, DELETE and the run query normally, but CLOSES
+/// ITS LISTENING SOCKET at the moment it answers the first compile, before the reply is written.
+/// The client cannot send the run request until it has read that reply, so the run request's TCP
+/// connect is REFUSED, deterministically. With `rebind` the socket comes back 50 ms later, inside
+/// the generator's first 100 ms backoff, so a retry can succeed; without it the port stays dead.
+///
+/// wiremock cannot do this: it never stops listening. Returns the port and the counts of PUTs and
+/// run requests that actually reached the server.
+async fn refusing_server(
+    rebind: bool,
+) -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let put_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let run_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let (p, r) = (put_hits.clone(), run_hits.clone());
+    tokio::spawn(async move {
+        let mut listener = Some(listener);
+        let mut refused = false;
+        loop {
+            let Some(l) = listener.as_ref() else { return };
+            let Ok((mut sock, _)) = l.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let (head_end, len) = loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break (0, usize::MAX);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (i + 4, len);
+                }
+            };
+            if len == usize::MAX {
+                continue;
+            }
+            while buf.len() < head_end + len {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            let body = text[head_end.min(text.len())..].to_string();
+            let json = if first.starts_with("PUT") {
+                p.fetch_add(1, Ordering::SeqCst);
+                "{}".to_string()
+            } else if first.contains("/action/compile") {
+                r#"{"result":{"log":[]}}"#.to_string()
+            } else if first.starts_with("POST") && body.contains("_Execute()") {
+                r.fetch_add(1, Ordering::SeqCst);
+                rows("ok").to_string()
+            } else if first.contains("/action/query") {
+                rows("x").to_string()
+            } else {
+                r#"{"status":{"errors":[],"summary":""},"result":{}}"#.to_string()
+            };
+            let closing = first.contains("/action/compile") && !refused;
+            if closing {
+                refused = true;
+                drop(listener.take());
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            if closing {
+                if !rebind {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                for _ in 0..50 {
+                    if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                        listener = Some(l);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    });
+    (port, put_hits, run_hits)
+}
+
+fn refusing_conn(port: u16) -> IrisConnection {
+    IrisConnection::new(
+        format!("http://127.0.0.1:{port}"),
+        NS,
+        "_SYSTEM",
+        "SYS",
+        DiscoverySource::ExplicitFlag,
+    )
+}
+
+/// M11, first half. A connection the run request could not even open is a request that never
+/// reached IRIS, so nothing was started and repeating it is safe. It is the one transport failure
+/// on that request that must STAY retryable; typing it as "may still be running" would turn a
+/// momentary refusal into an abandoned call.
+#[tokio::test]
+async fn a_refused_connection_on_the_run_request_is_still_retried() {
+    use std::sync::atomic::Ordering;
+    let (port, put_hits, run_hits) = refusing_server(true).await;
+    let out = refusing_conn(port)
+        .execute_via_generator("write 1", NS, &short_client())
+        .await
+        .expect("the first run request was refused, nothing had started, so the retry must run");
+    assert_eq!(out, "ok");
+    assert_eq!(
+        put_hits.load(Ordering::SeqCst),
+        2,
+        "control: the whole PUT + compile + run cycle was repeated once, after the refusal"
+    );
+    assert_eq!(
+        run_hits.load(Ordering::SeqCst),
+        1,
+        "the refused request never reached the server, so the code ran exactly once"
+    );
+}
+
+/// M11, second half. When the refusal persists the failure is an unreachable IRIS, and must not be
+/// reported as a run that may still be going: nothing was ever started, and saying otherwise
+/// sends the caller off to look for work that does not exist.
+#[tokio::test]
+async fn a_persistently_refused_run_request_is_not_reported_as_possibly_running() {
+    use std::sync::atomic::Ordering;
+    let (port, _puts, run_hits) = refusing_server(false).await;
+    let err = refusing_conn(port)
+        .execute_via_generator("write 1", NS, &short_client())
+        .await
+        .expect_err("the port is dead after the first compile");
+    assert_eq!(
+        run_hits.load(Ordering::SeqCst),
+        0,
+        "control: the run request never reached the server, so this is the refused case: {err}"
+    );
+    assert!(
+        !run_may_still_be_going(&err),
+        "a refused connection never reached IRIS and must not be typed as a run that may still \
+         be going: {err}"
+    );
+    let text = format!("{err:#}");
+    assert!(
+        !text.contains("may still be running"),
+        "and must not say so in words either: {text}"
+    );
+}
+
 // ── the tools, through the shipped binary and the real 30 s client ───────────────────────────
 
 mod through_the_binary {
@@ -272,6 +442,13 @@ mod through_the_binary {
     /// Atelier root (namespace pre-flight), a quick answer for every other query, PUT/compile/
     /// DELETE, and the run request answering after `delay`.
     async fn server(delay: Duration) -> MockServer {
+        server_with(delay, 200).await
+    }
+
+    /// [`server`], with the PUT of the scratch class answering `put_status`. A 401 there makes the
+    /// HTTP leg fail with an error that is NOT a "may still be running", which is the only way a
+    /// tool with a docker fallback reaches its docker leg.
+    async fn server_with(delay: Duration, put_status: u16) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path_regex(r"^/api/atelier/?$"))
@@ -283,7 +460,7 @@ mod through_the_binary {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .respond_with(ResponseTemplate::new(put_status).set_body_json(serde_json::json!({})))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -596,6 +773,79 @@ mod through_the_binary {
         assert!(
             !marker.exists(),
             "the docker leg must not be tried after the run request may have started: {v}"
+        );
+    }
+
+    /// THE DOCKER LEG OF iris_execute (M6). It is reached only when the HTTP leg fails with
+    /// something that is not "may still be running" (here: the PUT is refused with a 401), and it
+    /// is the LAST leg, so what it does with a docker session that gave no reply is the whole
+    /// answer. The outer `timeout` and `execute_for`'s own wait are the same length, so before the
+    /// outer wrapper was dropped the two raced and the typed arm below was reachable only when the
+    /// inner one happened to win: disabling that arm changed nothing a test could see. Now the
+    /// docker wait has ONE owner, and a typed `RunMayStillBeGoing` is the only way out of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_docker_leg_with_no_reply_is_a_timeout_that_says_it_may_still_be_running()
+    {
+        let server = server_with(Duration::from_secs(1), 401).await;
+        let p = port(&server);
+        let (env, _guard, marker) = fake_docker();
+        let v = tokio::task::spawn_blocking(move || {
+            call_with_env(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "hang 8", "namespace": "USER", "timeout": 2}),
+                Duration::from_secs(40),
+                &env,
+            )
+        })
+        .await
+        .expect("join");
+        assert!(
+            marker.exists(),
+            "control: the docker leg must really have been reached (the HTTP leg was refused), \
+             or the answer below says nothing about it: {v}"
+        );
+        assert_eq!(
+            v["error_code"], "TIMEOUT",
+            "a docker session with no reply is a run that may still be going, not a failure: {v}"
+        );
+        assert!(says_may_still_be_running(&v), "{v}");
+        assert_eq!(
+            run_hits(&server).await,
+            0,
+            "the HTTP leg was refused at the PUT, so no run request may exist: {v}"
+        );
+    }
+
+    /// #216 is a contract the TIMEOUT envelope already had: the hint names the `timeout` knob, says
+    /// side effects are not rolled back, and warns that a blind resend is not idempotent. The new
+    /// "may still be running" hint is passed in `extra`, which REPLACES the built-in one, so a
+    /// hint that only said the new thing would silently drop all of that for iris_execute and
+    /// iris_test, the two tools whose TIMEOUT the issue is about.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_may_still_be_running_timeout_keeps_the_hint_it_already_had() {
+        let server = server(Duration::from_secs(8)).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "hang 8", "namespace": "USER", "timeout": 2}),
+                Duration::from_secs(40),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        let h = v["hint"].as_str().unwrap_or_default();
+        assert!(h.contains("STILL BE RUNNING"), "the new half: {h}");
+        assert!(
+            h.contains("timeout=<seconds>"),
+            "the #216 half: the knob must still be named: {h}"
+        );
+        assert!(
+            h.contains("retry is not idempotent") && h.contains("not rolled back"),
+            "the #216 half: the warnings must survive: {h}"
         );
     }
 

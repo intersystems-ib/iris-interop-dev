@@ -1952,13 +1952,19 @@ pub struct TestParams {
 
 /// #576: a TIMEOUT for a call whose code may have STARTED. One writer, so every tool that runs
 /// user code says the same thing: the server stopped waiting, nothing was started a second time,
-/// and the work may still be going. The hint rides in `extra`, which wins over the generic one.
+/// and the work may still be going. The hint rides in `extra`, which REPLACES the built-in
+/// TIMEOUT hint (#216: the `timeout` knob, "not rolled back", "a retry is not idempotent"), so it
+/// carries that text too rather than dropping it.
 pub(crate) fn run_may_still_be_going_timeout(msg: &str) -> Result<CallToolResult, McpError> {
     envelope::fail_with(
         "TIMEOUT",
         msg,
         serde_json::json!({
-            "hint": crate::iris::connection::RUN_MAY_STILL_BE_GOING_HINT,
+            "hint": format!(
+                "{} {}",
+                crate::iris::connection::RUN_MAY_STILL_BE_GOING_HINT,
+                envelope::TIMEOUT_HINT
+            ),
             "run_may_still_be_going": true,
         }),
     )
@@ -7046,17 +7052,13 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
 
         let run_output = if has_container {
             // Docker exec: full filesystem access, captures terminal output from RunTest
-            match tokio::time::timeout(timeout, iris.execute_for(&run_code, &namespace, timeout))
-                .await
-            {
-                Err(_) => {
-                    self.record_call("iris_test", false);
-                    return run_may_still_be_going_timeout(&format!(
-                        "Test run timed out after {}s",
-                        p.timeout
-                    ));
-                }
-                Ok(Err(e)) => {
+            //
+            // #576: `execute_for` owns this wait. It used to be wrapped in a second
+            // `tokio::time::timeout` of the SAME length, and the two raced: whichever fired first
+            // decided whether the typed arm below or the wrapper's own arm answered, so
+            // disabling the typed arm was invisible to every test. One owner, one path.
+            match iris.execute_for(&run_code, &namespace, timeout).await {
+                Err(e) => {
                     // #576: the docker session got no reply inside the caller's wait, so the
                     // suite may be running in it. "Unavailable" is the only reason to fall
                     // through; starting it again over HTTP would run two copies against the
@@ -7130,7 +7132,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                         }
                     }
                 }
-                Ok(Ok(out)) => {
+                Ok(out) => {
                     path_label = "docker";
                     out
                 }
@@ -8297,14 +8299,13 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         };
 
         // Fallback: docker exec (requires IRIS_CONTAINER env var).
-        let docker_result =
-            tokio::time::timeout(timeout, iris.execute_for(code_to_run, &namespace, timeout)).await;
+        //
+        // #576: `execute_for` owns the wait. It used to be wrapped in a second `timeout` of the
+        // same length and the two raced, so the typed arm below was reachable only when the inner
+        // one happened to fire first and nothing could pin it.
+        let docker_result = iris.execute_for(code_to_run, &namespace, timeout).await;
         match docker_result {
-            Err(_) => {
-                self.record_call("iris_execute", false);
-                run_may_still_be_going_timeout(&format!("execution timed out after {}s", p.timeout))
-            }
-            Ok(Err(e)) => {
+            Err(e) => {
                 let msg = e.to_string();
                 self.record_call("iris_execute", false);
                 if crate::iris::connection::run_may_still_be_going(&e) {
@@ -8339,7 +8340,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     envelope::fail("EXECUTION_FAILED", &msg)
                 }
             }
-            Ok(Ok(output)) => {
+            Ok(output) => {
                 let trimmed = output.trim();
                 // #390/#362: this leg ran only because the HTTP leg FAILED. An EMPTY answer from it
                 // adds nothing, so when IRIS already said why the HTTP leg failed, that verdict is
