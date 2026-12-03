@@ -79,6 +79,13 @@ const ALLOWED: &[&str] = &[
     "Nombre = 'O''Brien' AND X IN (1, 2)",
     "\"Update\" = 1",
     "(A = 1 OR B = 2) AND C = 3",
+    // The two quote forms the scanner must skip as a unit. A doubled quote is an escaped quote,
+    // not the end of the run (so the `--` below is still inside the literal), and a `"..."`
+    // identifier hides its contents from the scanner just as a literal does.
+    "T = 'it''s -- fine'",
+    "T = 'a''/*b'",
+    "\"a--b\" = 1",
+    "\"a;b\" = 'x'",
 ];
 
 #[test]
