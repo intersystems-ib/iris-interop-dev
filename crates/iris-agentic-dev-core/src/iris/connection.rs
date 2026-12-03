@@ -147,6 +147,12 @@ pub(crate) fn docker_exec_failure(exit_code: Option<i32>, stdout: &str) -> Optio
 /// failure the query step was already in when #362 was filed. The unit tests pin it by
 /// constructing the case a reword produces, which is the only way to tell the two apart.
 pub(crate) fn retryable_attempt(err: &anyhow::Error) -> bool {
+    // #576: a request that may have STARTED the user's code is never repeated. The transport
+    // text below ("error sending request") is exactly what a client timeout on the request that
+    // runs a 40 s suite looks like, so reading the text alone re-sent the suite every 30 s.
+    if run_may_still_be_going(err) {
+        return false;
+    }
     if let Some(atelier) = atelier_status(err) {
         return atelier.status >= 500;
     }
@@ -155,6 +161,65 @@ pub(crate) fn retryable_attempt(err: &anyhow::Error) -> bool {
         || msg.contains("connection refused")
         || msg.contains("timed out")
 }
+
+/// #576: the request that RUNS the caller's code (the SELECT of the generated SqlProc, or the
+/// `docker exec` session) got no reply. The code may have started and may still be running inside
+/// IRIS, so this is neither "IRIS unreachable" nor a failure that is safe to repeat: a retry or a
+/// second transport would start the same work again alongside the first.
+///
+/// Its text deliberately carries no transport wording ("error sending request", "timed out"), so
+/// a caller that classifies by message cannot turn it back into IRIS_UNREACHABLE.
+#[derive(Debug)]
+pub struct RunMayStillBeGoing {
+    pub text: String,
+}
+
+impl std::fmt::Display for RunMayStillBeGoing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for RunMayStillBeGoing {}
+
+/// Whether `err` is a [`RunMayStillBeGoing`].
+pub fn run_may_still_be_going(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<RunMayStillBeGoing>().is_some()
+}
+
+/// Type a transport failure on the request that runs the code. A refused connection means the
+/// request never reached IRIS, so that one stays an ordinary (retryable) error.
+fn run_may_still_be_going_error(
+    e: reqwest::Error,
+    run_timeout: Option<std::time::Duration>,
+) -> anyhow::Error {
+    if e.is_connect() {
+        return anyhow::Error::new(e);
+    }
+    let text = if e.is_timeout() {
+        match run_timeout {
+            Some(t) => format!(
+                "no reply from IRIS within {}s to the call that runs the code, so it may still be \
+                 running",
+                t.as_secs()
+            ),
+            None => "no reply from IRIS within the client's default wait to the call that runs \
+                     the code, so it may still be running"
+                .to_string(),
+        }
+    } else {
+        "the connection broke while IRIS was running the code, so it may still be running"
+            .to_string()
+    };
+    anyhow::Error::new(RunMayStillBeGoing { text })
+}
+
+/// What a TIMEOUT envelope says about a run that may still be going.
+pub const RUN_MAY_STILL_BE_GOING_HINT: &str =
+    "The call stopped waiting; the code may STILL BE RUNNING inside IRIS, and nothing was \
+     started a second time. Side effects already applied are not rolled back. Check what it \
+     did (for a test suite: SELECT MAX(ID) FROM %UnitTest_Result.TestInstance) before sending \
+     it again.";
 
 /// Trim and cut a response body to `max` CHARACTERS (not bytes — a cut inside a UTF-8
 /// sequence would panic).
@@ -826,6 +891,27 @@ impl IrisConnection {
         namespace: &str,
         client: &reqwest::Client,
     ) -> anyhow::Result<String> {
+        self.execute_via_generator_for(code, namespace, client, None)
+            .await
+    }
+
+    /// [`Self::execute_via_generator`] for a caller that has a `timeout` of its own (#576).
+    ///
+    /// `run_timeout` is the time the request that RUNS the code may wait for its reply. `None`
+    /// keeps the client's 30 s default, which is shorter than any suite or long script a caller
+    /// is entitled to ask for: the caller's `timeout: 600` used to stop at the client, never
+    /// reaching the transport.
+    ///
+    /// Only the steps BEFORE the code runs (PUT, compile) are retried. Once the SqlProc call has
+    /// been sent the code may have started, so a failure there is a [`RunMayStillBeGoing`] and is
+    /// returned as it is.
+    pub async fn execute_via_generator_for(
+        &self,
+        code: &str,
+        namespace: &str,
+        client: &reqwest::Client,
+        run_timeout: Option<std::time::Duration>,
+    ) -> anyhow::Result<String> {
         let delays = [
             std::time::Duration::from_millis(100),
             std::time::Duration::from_millis(200),
@@ -835,7 +921,7 @@ impl IrisConnection {
 
         for (attempt, delay) in delays.iter().enumerate() {
             match self
-                .execute_via_generator_once(code, namespace, client)
+                .execute_via_generator_once(code, namespace, client, run_timeout)
                 .await
             {
                 Ok(output) => {
@@ -874,6 +960,7 @@ impl IrisConnection {
         code: &str,
         namespace: &str,
         client: &reqwest::Client,
+        run_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<String> {
         let id: String = uuid::Uuid::new_v4()
             .simple()
@@ -981,12 +1068,20 @@ impl IrisConnection {
         // "output" is a reserved word in IRIS SQL — use "result" as the column alias.
         let sql = format!("SELECT {}() AS result", sql_func);
         let query_url = self.versioned_ns_url(namespace, "/action/query");
-        let query_resp = client
+        // #576: this is the request that RUNS the code, and it is the only one that gets the
+        // caller's timeout. From here a transport failure cannot tell "never started" from
+        // "started, reply lost", so it is typed and never retried or re-sent.
+        let mut query_req = client
             .post(&query_url)
             .basic_auth(&self.username, Some(&self.password))
-            .json(&serde_json::json!({"query": sql}))
-            .send()
-            .await?;
+            .json(&serde_json::json!({"query": sql}));
+        if let Some(t) = run_timeout {
+            query_req = query_req.timeout(t);
+        }
+        let query_resp = match query_req.send().await {
+            Ok(r) => r,
+            Err(e) => return Err(run_may_still_be_going_error(e, run_timeout)),
+        };
         // #362: this was `query_resp.json().await.unwrap_or_default()` indexed into
         // `result.content[0].result` with `unwrap_or("")`. A SqlProc that fails at RUNTIME answers
         // HTTP 200 with the diagnosis in `status.errors` and no `content` key at all, so that chain
@@ -1001,7 +1096,10 @@ impl IrisConnection {
         // request path in this file that never used it (#105's duplication, missing the error half
         // rather than the retry).
         let query_status = query_resp.status();
-        let query_text = query_resp.text().await?;
+        let query_text = match query_resp.text().await {
+            Ok(t) => t,
+            Err(e) => return Err(run_may_still_be_going_error(e, run_timeout)),
+        };
         let output = match interpret_query_response(query_status, &query_text) {
             // A successful SELECT with an empty value IS a script that wrote nothing — but a
             // successful SELECT that returned NO ROW is not, and `as_str().unwrap_or("")` gave
@@ -1272,6 +1370,19 @@ impl IrisConnection {
     /// This method is preserved for environments without Atelier REST access.
     /// Reads IRIS_CONTAINER fresh on each call to pick up late env var changes.
     pub async fn execute(&self, code: &str, namespace: &str) -> anyhow::Result<String> {
+        self.execute_for(code, namespace, std::time::Duration::from_secs(30))
+            .await
+    }
+
+    /// [`Self::execute`] with the caller's wait (#576). A timeout is a [`RunMayStillBeGoing`]:
+    /// the `docker exec` child is not killed, so the session may still be running the code, and
+    /// falling through to the HTTP leg would start it a second time.
+    pub async fn execute_for(
+        &self,
+        code: &str,
+        namespace: &str,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<String> {
         let container =
             std::env::var("IRIS_CONTAINER").map_err(|_| anyhow::anyhow!("DOCKER_REQUIRED"))?;
 
@@ -1292,10 +1403,16 @@ impl IrisConnection {
             let _ = stdin.write_all(b"\nhalt\n").await;
         }
 
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
-                .await
-                .map_err(|_| anyhow::anyhow!("docker exec timed out after 30s"))??;
+        let output = tokio::time::timeout(wait, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                anyhow::Error::new(RunMayStillBeGoing {
+                    text: format!(
+                        "docker exec gave no reply within {}s, so the code may still be running",
+                        wait.as_secs()
+                    ),
+                })
+            })??;
 
         let raw = String::from_utf8_lossy(&output.stdout).to_string();
         let stripped = strip_iris_banner(&raw);
