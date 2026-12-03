@@ -449,7 +449,9 @@ async fn kb_recall_failure_is_not_zero_hits() {
 // functions the tests above drive. Those tests cannot reach the forwarding line, so reverting it
 // to "ignore the result, answer success" left every one of them green (measured by mutation).
 // This one spawns the real binary, in the toolset that carries both tools, with the same fake
-// `docker` first on PATH.
+// `docker` first on PATH. It runs `target/debug/iris-interop-dev`, a binary from ANOTHER package:
+// `cargo test --test ...` does not rebuild it, so `cargo build --workspace` must come first (a
+// stale binary makes this pass whatever src/ says).
 
 /// Call `tool` on a freshly spawned `iris-interop-dev mcp` and return the payload plus isError.
 fn call_over_stdio(tool: &str, args: serde_json::Value) -> (serde_json::Value, bool) {
@@ -540,6 +542,7 @@ async fn the_standalone_tools_forward_the_write_outcome() {
             err && v["success"] == false && v["error_code"] == "SKILLS_WRITE_FAILED",
             "skill_forget / {what}: {v}"
         );
+        drop(_d);
         let _d2 = FakeDocker::new(&[out], 0);
         let (v, err) = call_over_stdio("kb_index", kb_args.clone());
         assert!(
