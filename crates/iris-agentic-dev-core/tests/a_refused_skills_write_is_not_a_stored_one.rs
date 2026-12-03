@@ -442,3 +442,109 @@ async fn kb_recall_failure_is_not_zero_hits() {
         assert_failure("docker exit 1", &kb_recall().await, &["DOCKER_REQUIRED"]);
     }
 }
+
+// ── the standalone tools: the WIRING layer ───────────────────────────────────────────────────
+//
+// `skill_forget` and `kb_index` are `#[tool]` methods in tools/mod.rs that forward to the
+// functions the tests above drive. Those tests cannot reach the forwarding line, so reverting it
+// to "ignore the result, answer success" left every one of them green (measured by mutation).
+// This one spawns the real binary, in the toolset that carries both tools, with the same fake
+// `docker` first on PATH.
+
+/// Call `tool` on a freshly spawned `iris-interop-dev mcp` and return the payload plus isError.
+fn call_over_stdio(tool: &str, args: serde_json::Value) -> (serde_json::Value, bool) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    bin.pop();
+    bin.pop();
+    bin.push("target/debug/iris-interop-dev");
+    assert!(
+        bin.exists(),
+        "{} missing: run `cargo build --workspace` first; this test must fail, not skip",
+        bin.display()
+    );
+    let mut child = Command::new(&bin)
+        .arg("mcp")
+        .env("IRIS_HOST", "127.0.0.1")
+        .env("IRIS_WEB_PORT", "9")
+        .env("IRIS_TOOLSET", "merged")
+        .env("OBJECTSCRIPT_LEARNING", "true")
+        .env_remove("OBJECTSCRIPT_SKILLMCP_NAMESPACE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn iris-interop-dev mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |m: serde_json::Value| {
+        writeln!(stdin, "{m}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = |id: u64| -> serde_json::Value {
+        loop {
+            let mut l = String::new();
+            assert!(out.read_line(&mut l).unwrap() > 0, "server closed stdout");
+            let v: serde_json::Value = serde_json::from_str(&l).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+    };
+    send(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+    );
+    recv(1);
+    send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}));
+    send(
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":tool,"arguments":args}}),
+    );
+    let resp = recv(2);
+    let _ = child.kill();
+    let _ = child.wait();
+    let result = resp
+        .get("result")
+        .unwrap_or_else(|| panic!("{tool}: JSON-RPC error instead of a tool result: {resp}"));
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    (
+        serde_json::from_str(text).unwrap(),
+        result["isError"].as_bool().unwrap_or(false),
+    )
+}
+
+#[tokio::test]
+async fn the_standalone_tools_forward_the_write_outcome() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = kb_dir(&["a.md"]);
+    let kb_args = serde_json::json!({"workspace_path": dir.path().display().to_string()});
+    let forget_args = serde_json::json!({"name": "a"});
+    // positive control: the same two calls, good output -> success, so a failure below is the
+    // classification and not "this harness cannot reach the tools at all".
+    {
+        let _d = FakeDocker::new(&[GOOD], 0);
+        let (v, err) = call_over_stdio("skill_forget", forget_args.clone());
+        assert!(!err && v["success"] == true, "control skill_forget: {v}");
+    }
+    {
+        let _d = FakeDocker::new(&[GOOD], 0);
+        let (v, err) = call_over_stdio("kb_index", kb_args.clone());
+        assert!(!err && v["indexed"] == 1, "control kb_index: {v}");
+    }
+    for (what, out) in REFUSED {
+        let _d = FakeDocker::new(&[out], 0);
+        let (v, err) = call_over_stdio("skill_forget", forget_args.clone());
+        assert!(
+            err && v["success"] == false && v["error_code"] == "SKILLS_WRITE_FAILED",
+            "skill_forget / {what}: {v}"
+        );
+        let _d2 = FakeDocker::new(&[out], 0);
+        let (v, err) = call_over_stdio("kb_index", kb_args.clone());
+        assert!(
+            err && v["success"] == false && v["error_code"] == "KB_WRITE_FAILED",
+            "kb_index / {what}: {v}"
+        );
+    }
+}
