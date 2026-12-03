@@ -364,6 +364,12 @@ fn escape_attr(s: &str) -> Result<String, String> {
                     c as u32
                 ))
             }
+            '\u{FFFE}' | '\u{FFFF}' => {
+                return Err(format!(
+                    "{s:?} holds the non-character U+{:04X}, which an XML 1.0 document cannot carry",
+                    c as u32
+                ))
+            }
             c => o.push(c),
         }
     }
@@ -382,6 +388,12 @@ fn escape_text(s: &str) -> Result<String, String> {
             c if (c as u32) < 0x20 => {
                 return Err(format!(
                     "a setting value holds the control character U+{:04X}, which an XML 1.0 document cannot carry",
+                    c as u32
+                ))
+            }
+            '\u{FFFE}' | '\u{FFFF}' => {
+                return Err(format!(
+                    "{s:?} holds the non-character U+{:04X}, which an XML 1.0 document cannot carry",
                     c as u32
                 ))
             }

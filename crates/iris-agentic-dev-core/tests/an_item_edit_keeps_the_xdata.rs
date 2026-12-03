@@ -220,6 +220,43 @@ fn a_control_character_cannot_be_written_into_xml() {
     assert!(plan_add(CLASS, &it).is_err());
 }
 
+/// XML 1.0 forbids more than the C0 controls: U+FFFE and U+FFFF are not `Char`s either. Measured
+/// live on 45080: an item named `Bad\u{FFFE}Name` was PUT, the compile failed with "SAX XML Parser
+/// Error: invalid character 0xFFFE", the class was left stored but uncompilable, and every later
+/// call on the production answered "Cannot open production". The refusal has to come BEFORE the
+/// write, in the pure edit, so the preflight can say nothing was changed.
+#[test]
+fn a_non_character_cannot_be_written_into_xml() {
+    for bad in ['\u{FFFE}', '\u{FFFF}'] {
+        let mut it = probe();
+        it.name = format!("bad{bad}name");
+        assert!(
+            plan_add(CLASS, &it).is_err(),
+            "name with U+{:04X}",
+            bad as u32
+        );
+        let mut it = probe();
+        it.category = Some(format!("c{bad}"));
+        assert!(
+            plan_add(CLASS, &it).is_err(),
+            "category with U+{:04X}",
+            bad as u32
+        );
+        let mut it = probe();
+        it.settings = vec![("Host".into(), "X".into(), format!("v{bad}"))];
+        assert!(
+            plan_add(CLASS, &it).is_err(),
+            "value with U+{:04X}",
+            bad as u32
+        );
+    }
+    // Positive control: a non-ASCII name that IS a Char is still written, so the refusal above is
+    // the non-character and not "anything outside ASCII".
+    let mut it = probe();
+    it.name = "é日本\u{FFFD}\u{10000}".into();
+    assert!(plan_add(CLASS, &it).is_ok());
+}
+
 // ── an item that exists, and one that does not ───────────────────────────────────────────────
 
 #[test]
