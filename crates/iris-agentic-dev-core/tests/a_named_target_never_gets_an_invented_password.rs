@@ -18,10 +18,10 @@ use std::process::Command;
 
 // The loader reads IRIS_PASSWORD and `workspace_config_to_connection` sets it as a side effect, so
 // every test that touches either takes this guard (the #95 shape, see test_workspace_config.rs).
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-    let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn env_guard() -> crate::process_env::EnvSnapshot {
+    // The snapshot puts every key back as it was when the test ends, so clearing them here
+    // no longer removes the caller's values for the tests that run after this one.
+    let g = crate::process_env::env_snapshot();
     for k in [
         "OBJECTSCRIPT_WORKSPACE",
         "IRIS_NAMESPACE",
@@ -31,7 +31,7 @@ fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         "IRIS_USERNAME",
         "IRIS_PASSWORD",
     ] {
-        std::env::remove_var(k);
+        crate::process_env::remove_env(k);
     }
     g
 }
@@ -79,7 +79,7 @@ fn a_file_naming_a_container_without_a_password_is_refused() {
 #[test]
 fn iris_password_supplies_the_password_the_file_leaves_out() {
     let _g = env_guard();
-    std::env::set_var("IRIS_PASSWORD", "from-the-environment");
+    crate::process_env::set_env("IRIS_PASSWORD", "from-the-environment");
     let dir = dir_with_toml("host = \"iris.example.com\"\n");
     let cfg = load_workspace_config(Some(dir.path().to_str().unwrap()))
         .expect("IRIS_PASSWORD is set, so the file is usable")

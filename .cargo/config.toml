@@ -1,4 +1,10 @@
-[test]
-# Run tests sequentially by default to avoid port conflicts during IRIS discovery
-# Override: cargo test -- --test-threads=4
-test-threads = 1
+[env]
+# Run tests one at a time. The integration tests are one binary (tests/suite.rs), so every test
+# file shares one process, and several set process-wide state (IRIS_* variables, a PATH with a fake
+# `docker` first) that a test running alongside, or a server it spawns, would read mid-run.
+#
+# This replaces `[test] test-threads = 1`, which is not a cargo setting and had no effect: two
+# 2-second tests under it finished in 2.00s, and in 4.01s under this one (measured 2026-12-04).
+#
+# Not forced, so an explicit RUST_TEST_THREADS, or `cargo test -- --test-threads=N`, still wins.
+RUST_TEST_THREADS = "1"

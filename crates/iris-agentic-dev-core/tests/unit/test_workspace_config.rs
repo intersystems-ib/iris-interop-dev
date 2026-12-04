@@ -34,12 +34,10 @@ fn write_toml(dir: &tempfile::TempDir, contents: &str) {
 // directory, because `workspace_root` (:39-44) consults `OBJECTSCRIPT_WORKSPACE` BEFORE
 // the path argument: a racing `set_var` makes them read the wrong directory entirely.
 // The `generate_toml_*` and `score_*` tests touch no env and are deliberately unguarded.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-    // `into_inner`: a panicking test must not poison the mutex and turn one real failure
-    // into twenty-two misleading ones.
-    let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn env_guard() -> crate::process_env::EnvSnapshot {
+    // The snapshot puts every key back as it was when the test ends, so clearing them here
+    // no longer removes the caller's values for the tests that run after this one.
+    let g = crate::process_env::env_snapshot();
     for k in [
         "OBJECTSCRIPT_WORKSPACE",
         "IRIS_NAMESPACE",
@@ -49,7 +47,7 @@ fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         "IRIS_USERNAME",
         "IRIS_PASSWORD",
     ] {
-        std::env::remove_var(k);
+        crate::process_env::remove_env(k);
     }
     g
 }
@@ -144,9 +142,9 @@ fn test_workspace_root_uses_env_var() {
     // We only test the logic — the env var takes precedence over the path arg.
     let tmp = tempfile::TempDir::new().unwrap();
     let tmp_str = tmp.path().to_str().unwrap().to_string();
-    std::env::set_var("OBJECTSCRIPT_WORKSPACE", &tmp_str);
+    crate::process_env::set_env("OBJECTSCRIPT_WORKSPACE", &tmp_str);
     let root = workspace_root(Some("/some/other/path"));
-    std::env::remove_var("OBJECTSCRIPT_WORKSPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_WORKSPACE");
     assert_eq!(
         root,
         tmp.path(),
@@ -157,7 +155,7 @@ fn test_workspace_root_uses_env_var() {
 #[test]
 fn test_workspace_root_uses_path_when_no_env_var() {
     let _g = env_guard();
-    std::env::remove_var("OBJECTSCRIPT_WORKSPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_WORKSPACE");
     let root = workspace_root(Some("/explicit/path"));
     assert_eq!(root.to_str().unwrap(), "/explicit/path");
 }
@@ -197,7 +195,7 @@ fn test_workspace_config_host_returns_connection() {
 fn test_workspace_config_namespace_applied() {
     let _g = env_guard();
     // Container config sets IRIS_NAMESPACE env var
-    std::env::remove_var("IRIS_NAMESPACE");
+    crate::process_env::remove_env("IRIS_NAMESPACE");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         container: Some("mytest-iris".to_string()),
         namespace: Some("TESTNS".to_string()),
@@ -210,13 +208,13 @@ fn test_workspace_config_namespace_applied() {
         "IRIS_NAMESPACE should be set from workspace config namespace"
     );
     // Cleanup
-    std::env::remove_var("IRIS_NAMESPACE");
+    crate::process_env::remove_env("IRIS_NAMESPACE");
 }
 
 #[test]
 fn test_workspace_config_sets_iris_container_env() {
     let _g = env_guard();
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         container: Some("mytest-iris".to_string()),
         ..Default::default()
@@ -227,7 +225,7 @@ fn test_workspace_config_sets_iris_container_env() {
         Some("mytest-iris"),
         "IRIS_CONTAINER should be set from workspace config container"
     );
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
 }
 
 // ── T015: Priority ordering test ─────────────────────────────────────────────
@@ -236,7 +234,7 @@ fn test_workspace_config_sets_iris_container_env() {
 fn test_compile_workspace_config_overrides_env() {
     let _g = env_guard();
     // Set IRIS_CONTAINER to an "old" value via env
-    std::env::set_var("IRIS_CONTAINER", "old-container");
+    crate::process_env::set_env("IRIS_CONTAINER", "old-container");
 
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         container: Some("new-container".to_string()),
@@ -250,7 +248,7 @@ fn test_compile_workspace_config_overrides_env() {
         Some("new-container"),
         "workspace config container should override pre-existing IRIS_CONTAINER env var"
     );
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
 }
 
 // ── T019: generate_toml_content tests ────────────────────────────────────────
@@ -383,7 +381,7 @@ fn test_web_prefix_strips_leading_trailing_slashes() {
 #[test]
 fn test_no_web_prefix_gives_clean_base_url() {
     let _g = env_guard();
-    std::env::remove_var("IRIS_WEB_PREFIX");
+    crate::process_env::remove_env("IRIS_WEB_PREFIX");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(52773),
@@ -401,7 +399,7 @@ fn test_no_web_prefix_gives_clean_base_url() {
 #[test]
 fn test_iris_web_prefix_env_var_used_when_no_toml_prefix() {
     let _g = env_guard();
-    std::env::set_var("IRIS_WEB_PREFIX", "myprefix");
+    crate::process_env::set_env("IRIS_WEB_PREFIX", "myprefix");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(52773),
@@ -409,7 +407,7 @@ fn test_iris_web_prefix_env_var_used_when_no_toml_prefix() {
         ..Default::default()
     };
     let conn = workspace_config_to_connection(&cfg, "USER").unwrap();
-    std::env::remove_var("IRIS_WEB_PREFIX");
+    crate::process_env::remove_env("IRIS_WEB_PREFIX");
     assert_eq!(
         conn.base_url, "http://localhost:52773/myprefix",
         "IRIS_WEB_PREFIX env var should be used when web_prefix not in config, got: {}",
@@ -420,7 +418,7 @@ fn test_iris_web_prefix_env_var_used_when_no_toml_prefix() {
 #[test]
 fn test_toml_web_prefix_overrides_env_var() {
     let _g = env_guard();
-    std::env::set_var("IRIS_WEB_PREFIX", "envprefix");
+    crate::process_env::set_env("IRIS_WEB_PREFIX", "envprefix");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(52773),
@@ -428,7 +426,7 @@ fn test_toml_web_prefix_overrides_env_var() {
         ..Default::default()
     };
     let conn = workspace_config_to_connection(&cfg, "USER").unwrap();
-    std::env::remove_var("IRIS_WEB_PREFIX");
+    crate::process_env::remove_env("IRIS_WEB_PREFIX");
     assert_eq!(
         conn.base_url, "http://localhost:52773/tomlprefix",
         "TOML web_prefix should override IRIS_WEB_PREFIX env var, got: {}",
@@ -470,7 +468,7 @@ password = "test-pw"
 #[test]
 fn test_https_scheme_in_base_url() {
     let _g = env_guard();
-    std::env::remove_var("IRIS_SCHEME");
+    crate::process_env::remove_env("IRIS_SCHEME");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("iris.example.com".to_string()),
         web_port: Some(443),
@@ -489,7 +487,7 @@ fn test_https_scheme_in_base_url() {
 #[test]
 fn test_https_scheme_with_prefix() {
     let _g = env_guard();
-    std::env::remove_var("IRIS_SCHEME");
+    crate::process_env::remove_env("IRIS_SCHEME");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("dem".to_string()),
         web_port: Some(443),
@@ -508,7 +506,7 @@ fn test_https_scheme_with_prefix() {
 #[test]
 fn test_default_scheme_is_http() {
     let _g = env_guard();
-    std::env::remove_var("IRIS_SCHEME");
+    crate::process_env::remove_env("IRIS_SCHEME");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(52773),
@@ -526,7 +524,7 @@ fn test_default_scheme_is_http() {
 #[test]
 fn test_iris_scheme_env_var() {
     let _g = env_guard();
-    std::env::set_var("IRIS_SCHEME", "https");
+    crate::process_env::set_env("IRIS_SCHEME", "https");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(443),
@@ -534,7 +532,7 @@ fn test_iris_scheme_env_var() {
         ..Default::default()
     };
     let conn = workspace_config_to_connection(&cfg, "USER").unwrap();
-    std::env::remove_var("IRIS_SCHEME");
+    crate::process_env::remove_env("IRIS_SCHEME");
     assert!(
         conn.base_url.starts_with("https://"),
         "IRIS_SCHEME env var should set https, got: {}",
@@ -545,7 +543,7 @@ fn test_iris_scheme_env_var() {
 #[test]
 fn test_toml_scheme_overrides_env_var() {
     let _g = env_guard();
-    std::env::set_var("IRIS_SCHEME", "http");
+    crate::process_env::set_env("IRIS_SCHEME", "http");
     let cfg = iris_agentic_dev_core::iris::workspace_config::WorkspaceConfig {
         host: Some("localhost".to_string()),
         web_port: Some(443),
@@ -553,7 +551,7 @@ fn test_toml_scheme_overrides_env_var() {
         ..Default::default()
     };
     let conn = workspace_config_to_connection(&cfg, "USER").unwrap();
-    std::env::remove_var("IRIS_SCHEME");
+    crate::process_env::remove_env("IRIS_SCHEME");
     assert!(
         conn.base_url.starts_with("https://"),
         "TOML scheme should override IRIS_SCHEME env var, got: {}",

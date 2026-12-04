@@ -555,23 +555,26 @@ fn test_get_paginated_huge_offset_does_not_overflow() {
 
 #[test]
 fn test_read_inline_threshold_default() {
+    let _env = crate::process_env::env_snapshot();
     // Ensure a non-existent env var returns the default
-    std::env::remove_var("IRIS_INLINE_TEST_MISSING");
+    crate::process_env::remove_env("IRIS_INLINE_TEST_MISSING");
     assert_eq!(read_inline_threshold("IRIS_INLINE_TEST_MISSING", 20), 20);
 }
 
 #[test]
 fn test_read_inline_threshold_from_env() {
-    std::env::set_var("IRIS_INLINE_TEST_SET", "42");
+    let _env = crate::process_env::env_snapshot();
+    crate::process_env::set_env("IRIS_INLINE_TEST_SET", "42");
     assert_eq!(read_inline_threshold("IRIS_INLINE_TEST_SET", 20), 42);
-    std::env::remove_var("IRIS_INLINE_TEST_SET");
+    crate::process_env::remove_env("IRIS_INLINE_TEST_SET");
 }
 
 #[test]
 fn test_read_inline_threshold_zero_returns_default() {
-    std::env::set_var("IRIS_INLINE_TEST_ZERO", "0");
+    let _env = crate::process_env::env_snapshot();
+    crate::process_env::set_env("IRIS_INLINE_TEST_ZERO", "0");
     assert_eq!(read_inline_threshold("IRIS_INLINE_TEST_ZERO", 20), 20);
-    std::env::remove_var("IRIS_INLINE_TEST_ZERO");
+    crate::process_env::remove_env("IRIS_INLINE_TEST_ZERO");
 }
 
 // ── #301: a poisoned lock must not silently drop the entry ───────────────────

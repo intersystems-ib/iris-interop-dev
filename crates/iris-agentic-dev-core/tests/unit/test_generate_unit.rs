@@ -250,11 +250,12 @@ fn test_retry_template_contains_errors_placeholder() {
 // which one failed.
 #[test]
 fn llm_client_from_env_gate() {
+    let _env = crate::process_env::env_snapshot();
     use iris_agentic_dev_core::generate::LlmClient;
 
     // ── phase 1: no model -> None, whatever the keys say ─────────────────────
-    std::env::remove_var("IRIS_GENERATE_CLASS_MODEL");
-    std::env::set_var("OPENAI_API_KEY", "sk-test-key");
+    crate::process_env::remove_env("IRIS_GENERATE_CLASS_MODEL");
+    crate::process_env::set_env("OPENAI_API_KEY", "sk-test-key");
     assert!(
         LlmClient::from_env().is_none(),
         "phase 1 (was test_llm_client_from_env_none_when_model_unset): should be None when \
@@ -262,9 +263,9 @@ fn llm_client_from_env_gate() {
     );
 
     // ── phase 2: model but no key -> None ────────────────────────────────────
-    std::env::set_var("IRIS_GENERATE_CLASS_MODEL", "gpt-4o");
-    std::env::remove_var("OPENAI_API_KEY");
-    std::env::remove_var("ANTHROPIC_API_KEY");
+    crate::process_env::set_env("IRIS_GENERATE_CLASS_MODEL", "gpt-4o");
+    crate::process_env::remove_env("OPENAI_API_KEY");
+    crate::process_env::remove_env("ANTHROPIC_API_KEY");
     assert!(
         LlmClient::from_env().is_none(),
         "phase 2 (was test_llm_client_from_env_none_when_api_key_unset): should be None when \
@@ -272,7 +273,7 @@ fn llm_client_from_env_gate() {
     );
 
     // ── phase 3: model + OpenAI key -> Some ──────────────────────────────────
-    std::env::set_var("OPENAI_API_KEY", "sk-test-key");
+    crate::process_env::set_env("OPENAI_API_KEY", "sk-test-key");
     assert!(
         LlmClient::from_env().is_some(),
         "phase 3 (was test_llm_client_from_env_some_when_both_set): should return Some when \
@@ -280,9 +281,9 @@ fn llm_client_from_env_gate() {
     );
 
     // ── phase 4: model + Anthropic key, no OpenAI key -> Some ────────────────
-    std::env::set_var("IRIS_GENERATE_CLASS_MODEL", "claude-3-5-sonnet-20241022");
-    std::env::remove_var("OPENAI_API_KEY");
-    std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-test-key");
+    crate::process_env::set_env("IRIS_GENERATE_CLASS_MODEL", "claude-3-5-sonnet-20241022");
+    crate::process_env::remove_env("OPENAI_API_KEY");
+    crate::process_env::set_env("ANTHROPIC_API_KEY", "sk-ant-test-key");
     assert!(
         LlmClient::from_env().is_some(),
         "phase 4 (was test_llm_client_from_env_anthropic_key_accepted): should return Some \
@@ -290,7 +291,7 @@ fn llm_client_from_env_gate() {
     );
 
     // Leave the process as we found it for anything that runs after us.
-    std::env::remove_var("IRIS_GENERATE_CLASS_MODEL");
-    std::env::remove_var("OPENAI_API_KEY");
-    std::env::remove_var("ANTHROPIC_API_KEY");
+    crate::process_env::remove_env("IRIS_GENERATE_CLASS_MODEL");
+    crate::process_env::remove_env("OPENAI_API_KEY");
+    crate::process_env::remove_env("ANTHROPIC_API_KEY");
 }

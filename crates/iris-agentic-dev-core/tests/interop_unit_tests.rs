@@ -369,7 +369,8 @@ mod env_guard {
     /// `tools::write_gate_tests`; this pins the half that lives on `IrisTools`.
     #[test]
     fn live_mode_keeps_every_tool_reachable_and_gates_only_writes() {
-        std::env::remove_var("IRIS_ALLOW_PROD");
+        let _env = crate::process_env::env_snapshot();
+        crate::process_env::remove_env("IRIS_ALLOW_PROD");
         let tools =
             IrisTools::new_with_toolset(Some(conn_with_mode(SystemMode::Live)), Toolset::Merged)
                 .unwrap();
@@ -401,7 +402,8 @@ mod env_guard {
 
     #[test]
     fn write_tools_present_when_development() {
-        std::env::remove_var("IRIS_ALLOW_PROD");
+        let _env = crate::process_env::env_snapshot();
+        crate::process_env::remove_env("IRIS_ALLOW_PROD");
         let tools = IrisTools::new_with_toolset(
             Some(conn_with_mode(SystemMode::Development)),
             Toolset::Merged,
@@ -423,7 +425,8 @@ mod env_guard {
     /// differently.
     #[test]
     fn a_reload_cannot_reopen_a_write_gate_that_has_closed() {
-        std::env::remove_var("IRIS_ALLOW_PROD");
+        let _env = crate::process_env::env_snapshot();
+        crate::process_env::remove_env("IRIS_ALLOW_PROD");
         let tools =
             IrisTools::new_with_toolset(Some(conn_with_mode(SystemMode::Live)), Toolset::Merged)
                 .unwrap();
@@ -454,7 +457,8 @@ mod env_guard {
     /// or every long session would drift shut for no reason.
     #[test]
     fn a_gate_that_never_closed_stays_open_across_a_reload() {
-        std::env::remove_var("IRIS_ALLOW_PROD");
+        let _env = crate::process_env::env_snapshot();
+        crate::process_env::remove_env("IRIS_ALLOW_PROD");
         let tools = IrisTools::new_with_toolset(
             Some(conn_with_mode(SystemMode::Development)),
             Toolset::Merged,
@@ -480,7 +484,8 @@ mod env_guard {
     /// NARROWING is what #114 built the per-call gate for, and #169 must not cost it.
     #[test]
     fn a_reload_onto_a_live_instance_still_closes_the_gate() {
-        std::env::remove_var("IRIS_ALLOW_PROD");
+        let _env = crate::process_env::env_snapshot();
+        crate::process_env::remove_env("IRIS_ALLOW_PROD");
         let tools = IrisTools::new_with_toolset(
             Some(conn_with_mode(SystemMode::Development)),
             Toolset::Merged,

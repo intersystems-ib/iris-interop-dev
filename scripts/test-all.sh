@@ -12,9 +12,10 @@ mode="${1:-auto}"; rc=0
 run_unit() {
   echo "== unit (no IRIS) =="
   cargo test -p iris-agentic-dev-core --lib || rc=1
-  cargo test -p iris-agentic-dev-core \
-    --test test_toolset --test mcp_handshake --test test_doc_params \
-    --test test_compile_params --test interop_unit_tests || rc=1
+  # One test binary (tests/suite.rs); a filter per file, each matching that file's module.
+  cargo test -p iris-agentic-dev-core --test suite -- \
+    test_toolset:: mcp_handshake:: test_doc_params:: \
+    test_compile_params:: interop_unit_tests:: || rc=1
   echo "== per-tool gate =="
   ./scripts/validate-tools.sh || rc=1
 }
@@ -26,12 +27,14 @@ run_e2e() {
   # The handshake + iris_test e2e spawn the built binary — ensure it is fresh.
   cargo build -p iris-agentic-dev || rc=1
   echo "== e2e: transport matrix (HTTP/Atelier REST + Docker-exec) =="
-  cargo test -p iris-agentic-dev-core --test transport_e2e -- --test-threads=1 || rc=1
+  cargo test -p iris-agentic-dev-core --test suite -- transport_e2e:: --test-threads=1 || rc=1
   echo "== e2e: tools (live IRIS) =="
-  cargo test -p iris-agentic-dev-core \
-    --test test_e2e --test interop_e2e_tests -- --test-threads=1 || rc=1
+  # A filter matches anywhere in a test's name, so `test_e2e::` also selects test_iris_test_e2e,
+  # which runs on its own below.
+  cargo test -p iris-agentic-dev-core --test suite -- \
+    test_e2e:: interop_e2e_tests:: --skip test_iris_test_e2e:: --test-threads=1 || rc=1
   echo "== e2e: iris_test (both transports, ignored gate) =="
-  cargo test -p iris-agentic-dev-core --test test_iris_test_e2e -- --ignored --test-threads=1 || rc=1
+  cargo test -p iris-agentic-dev-core --test suite -- test_iris_test_e2e:: --ignored --test-threads=1 || rc=1
 }
 
 run_interop() {
@@ -43,8 +46,8 @@ run_interop() {
   fi
   cargo build -p iris-agentic-dev || rc=1
   echo "== interop e2e (licensed, interop-enabled namespace) =="
-  cargo test -p iris-agentic-dev-core --test interop_e2e_tests -- --test-threads=1 || rc=1
-  cargo test -p iris-agentic-dev-core --test interop_e2e_tests -- --ignored --test-threads=1 || rc=1
+  cargo test -p iris-agentic-dev-core --test suite -- interop_e2e_tests:: --test-threads=1 || rc=1
+  cargo test -p iris-agentic-dev-core --test suite -- interop_e2e_tests:: --ignored --test-threads=1 || rc=1
 }
 
 case "$mode" in

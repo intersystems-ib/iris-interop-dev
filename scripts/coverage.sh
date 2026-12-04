@@ -190,7 +190,7 @@ if [[ -n "${IRIS_HOST:-}" ]]; then
     IRIS_CONTAINER="${IRIS_CONTAINER:-iris-dev-iris}" \
     IRIS_USERNAME="${IRIS_USERNAME:-_SYSTEM}" \
     IRIS_PASSWORD="${IRIS_PASSWORD:-SYS}" IRIS_NAMESPACE="${IRIS_NAMESPACE:-USER}" \
-    cargo test --test test_e2e -- --test-threads=1 --include-ignored 2>&1 | tail -3
+    cargo test --test suite -- test_e2e:: --skip test_iris_test_e2e:: --test-threads=1 --include-ignored 2>&1 | tail -3
   E2E_TEST_RC=${PIPESTATUS[0]}
 
   set -e

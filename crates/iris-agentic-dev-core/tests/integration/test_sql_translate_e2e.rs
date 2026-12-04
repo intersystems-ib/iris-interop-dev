@@ -1,6 +1,6 @@
 // E2E tests for iris_execute &sql macro translation against live iris-dev-iris.
 // All tests are #[ignore] — run with:
-//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test test_sql_translate_e2e -- --ignored --nocapture
+//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test suite -- test_sql_translate_e2e:: --ignored --nocapture
 
 #![allow(dead_code)]
 

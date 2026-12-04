@@ -124,13 +124,32 @@ env -u IRIS_HOST -u IRIS_CONTAINER \
 Three things that have each produced a false verdict here:
 
 1. **Run the test step under `bash`.** `scripts/ci-test-targets.sh` emits `--test a --test b …` as a
-   string to be word-split. bash splits it into 90 arguments; **zsh does not split it at all**, so
-   cargo receives one giant argument, rejects it, and runs zero tests.
+   string to be word-split. bash splits it into separate arguments; **zsh does not split it at all**,
+   so cargo receives one giant argument, rejects it, and runs zero tests.
 2. **`cargo build --workspace` before any e2e run.** The e2e tests spawn
    `target/debug/iris-interop-dev` from the *other* package, and `cargo test` will not rebuild
    another package's binary for them. A stale binary has given a false verdict more than four times.
 3. **Unset the IRIS env.** With `IRIS_HOST` set, tests that are supposed to exercise the
    no-connection path acquire a real connection and assert the opposite of their names.
+
+### One test binary
+
+The core crate's integration tests are **one binary**, `crates/iris-agentic-dev-core/tests/suite.rs`.
+Each file under `tests/` is a module of it with the file's name, so a test is still `<file>::<test>`.
+
+- **A new test file must be declared in `tests/suite.rs`** (`mod <file_stem>;`, in name order).
+  `autotests = false` means cargo no longer finds it otherwise, and
+  `every_test_file_is_in_the_suite` fails while a file is declared nowhere.
+- **Run one file with a filter**: `cargo test --test suite -- mcp_handshake::`. A filter matches
+  anywhere in a name (`test_e2e::` also selects `test_iris_test_e2e::`), so read the
+  `N filtered out` count to check what actually ran.
+- **Tests run one at a time** (`RUST_TEST_THREADS=1` in `.cargo/config.toml`): every file now
+  shares one process, and several set process-wide environment variables.
+- **Change the environment only through `tests/support/process_env.rs`**: hold
+  `let _env = crate::process_env::env_snapshot();` and call `set_env` / `remove_env`. The snapshot
+  puts every variable back when it drops. A change that is not undone reaches every later test in
+  every file: the first CI run of the single binary lost `IRIS_PASSWORD` that way, and 34 live tests
+  answered HTTP 401. `every_env_change_is_restored` fails on a direct `std::env::set_var`.
 
 CI's `e2e-tests` job runs only on `push` to master and on `workflow_dispatch` — **a `pull_request`
 run skips it**. Validate a branch with `gh workflow run CI --ref <branch>`.

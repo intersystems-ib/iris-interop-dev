@@ -40,11 +40,9 @@ use std::path::{Path, PathBuf};
 // #378 review: this file's brace matcher counted `{` and `}` over the RAW text, so a brace inside a
 // string or char literal moved the closing brace. The repaired, mask-based matcher now lives in one
 // place, shared with `no_literal_leaks_its_source_indentation.rs` — the gate it was copied into,
-// where the defect was found and fixed while this copy was left behind. `#[path]` rather than a
-// `mod.rs` because Cargo auto-discovers `tests/*.rs` as test targets and would compile a
-// `tests/support.rs` as a test binary of its own.
-#[path = "support/rust_source_scan.rs"]
-mod rust_source_scan;
+// where the defect was found and fixed while this copy was left behind. It is declared once, in
+// `tests/suite.rs`, because both files are modules of that one binary.
+use crate::rust_source_scan;
 
 use rust_source_scan::{find_chars, fn_body, mask_of, match_paren, strip_test_mods};
 
