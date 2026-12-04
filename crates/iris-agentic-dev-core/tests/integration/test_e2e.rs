@@ -3693,12 +3693,13 @@ fn e2e_http_client_tcp_keepalive_set() {
 
 #[test]
 fn e2e_iris_tls_verify_false_disables_cert_check() {
+    let _env = crate::process_env::env_snapshot();
     // IRIS_TLS_VERIFY=false must produce the same result as IRIS_INSECURE=true.
     // We just verify the client builds — actual TLS behavior requires a self-signed
     // cert endpoint which isn't available in CI.
-    std::env::set_var("IRIS_TLS_VERIFY", "false");
+    crate::process_env::set_env("IRIS_TLS_VERIFY", "false");
     let client = iris_agentic_dev_core::iris::connection::IrisConnection::http_client();
-    std::env::remove_var("IRIS_TLS_VERIFY");
+    crate::process_env::remove_env("IRIS_TLS_VERIFY");
     assert!(
         client.is_ok(),
         "http_client() must build with IRIS_TLS_VERIFY=false: {:?}",

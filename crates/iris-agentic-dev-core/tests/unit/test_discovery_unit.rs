@@ -125,10 +125,11 @@ fn test_auth_401_maps_to_explained_not_not_found() {
 /// The actual behavior is tested via E2E; here we verify the env vars are read.
 #[test]
 fn test_iris_username_env_var_readable() {
-    std::env::set_var("IRIS_USERNAME_TEST_028", "testuser");
+    let _env = crate::process_env::env_snapshot();
+    crate::process_env::set_env("IRIS_USERNAME_TEST_028", "testuser");
     let val = std::env::var("IRIS_USERNAME_TEST_028").unwrap();
     assert_eq!(val, "testuser");
-    std::env::remove_var("IRIS_USERNAME_TEST_028");
+    crate::process_env::remove_env("IRIS_USERNAME_TEST_028");
 }
 
 // ── score_container_name (existing tests preserved below) ────────────────────

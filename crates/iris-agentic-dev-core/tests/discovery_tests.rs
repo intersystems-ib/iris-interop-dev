@@ -161,18 +161,19 @@ static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// negative-fact shape this tree keeps removing.
 #[tokio::test]
 async fn discover_iris_keeps_an_env_named_target_even_when_it_is_unreachable() {
+    let _env = crate::process_env::env_snapshot();
     let _guard = ENV_LOCK.lock().await;
-    std::env::set_var("IRIS_HOST", "nonexistent.invalid");
-    std::env::set_var("IRIS_WEB_PORT", "52773");
-    std::env::set_var("IRIS_USERNAME", "testuser");
-    std::env::set_var("IRIS_PASSWORD", "testpass");
+    crate::process_env::set_env("IRIS_HOST", "nonexistent.invalid");
+    crate::process_env::set_env("IRIS_WEB_PORT", "52773");
+    crate::process_env::set_env("IRIS_USERNAME", "testuser");
+    crate::process_env::set_env("IRIS_PASSWORD", "testpass");
 
     let result = discover_iris(None).await;
 
-    std::env::remove_var("IRIS_HOST");
-    std::env::remove_var("IRIS_WEB_PORT");
-    std::env::remove_var("IRIS_USERNAME");
-    std::env::remove_var("IRIS_PASSWORD");
+    crate::process_env::remove_env("IRIS_HOST");
+    crate::process_env::remove_env("IRIS_WEB_PORT");
+    crate::process_env::remove_env("IRIS_USERNAME");
+    crate::process_env::remove_env("IRIS_PASSWORD");
 
     let conn = match result {
         IrisDiscovery::Found(c) => c,
@@ -219,12 +220,13 @@ async fn discover_iris_keeps_an_env_named_target_even_when_it_is_unreachable() {
 /// container enumeration — leaving `IRIS_WEB_PORTS` as the whole of it.
 #[tokio::test]
 async fn discover_iris_returns_none_when_nothing_found() {
+    let _env = crate::process_env::env_snapshot();
     let _guard = ENV_LOCK.lock().await;
     // Ensure no env vars interfere
-    std::env::remove_var("IRIS_HOST");
-    std::env::remove_var("IRIS_WEB_PORT");
+    crate::process_env::remove_env("IRIS_HOST");
+    crate::process_env::remove_env("IRIS_WEB_PORT");
     let docker_host_was = std::env::var("DOCKER_HOST").ok();
-    std::env::set_var(
+    crate::process_env::set_env(
         "DOCKER_HOST",
         "unix:///nonexistent/iris-interop-dev-test.sock",
     );
@@ -246,8 +248,8 @@ async fn discover_iris_returns_none_when_nothing_found() {
     let result = discover_iris(None).await;
 
     match docker_host_was {
-        Some(v) => std::env::set_var("DOCKER_HOST", v),
-        None => std::env::remove_var("DOCKER_HOST"),
+        Some(v) => crate::process_env::set_env("DOCKER_HOST", v),
+        None => crate::process_env::remove_env("DOCKER_HOST"),
     }
 
     if answering.is_empty() {

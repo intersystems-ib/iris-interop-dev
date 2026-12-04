@@ -123,13 +123,14 @@ fn test_agent_info_params_missing_what_fails() {
 // the fix, and no assertion is lost.
 #[test]
 fn test_skills_namespace_env_precedence() {
+    let _env = crate::process_env::env_snapshot();
     // Remove env var if set, verify fallback
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     let ns = iris_agentic_dev_core::tools::skills_tools::skills_namespace(None);
     assert_eq!(ns, "USER");
 
-    std::env::set_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE", "SKILLS");
+    crate::process_env::set_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE", "SKILLS");
     let ns = iris_agentic_dev_core::tools::skills_tools::skills_namespace(None);
     assert_eq!(ns, "SKILLS");
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
 }

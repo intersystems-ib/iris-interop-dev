@@ -121,9 +121,10 @@ fn test_no_retry_on_404() {
 
 #[test]
 fn test_compile_uses_http_when_no_container() {
+    let _env = crate::process_env::env_snapshot();
     rt().block_on(async {
         // Explicitly remove IRIS_CONTAINER so docker path is unavailable
-        std::env::remove_var("IRIS_CONTAINER");
+        crate::process_env::remove_env("IRIS_CONTAINER");
 
         let mock_server = MockServer::start().await;
 

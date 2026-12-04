@@ -49,13 +49,17 @@ const OK_THEN_TRAP: &str =
 const ACCESS_DENIED: &str = "\nNode: a84782960061, Instance: IRIS\n\nAccess Denied\n";
 
 /// A fake `docker` on PATH. Call N prints `out.N` (else `out.last`) and exits with `exit`.
+///
+/// `PATH`, `FAKE_DIR` and `IRIS_CONTAINER` are changed for as long as it lives, and its snapshot
+/// puts back whatever they were before, set or unset, when it drops.
 struct FakeDocker {
     dir: tempfile::TempDir,
-    old_path: Option<String>,
+    _env: crate::process_env::EnvSnapshot,
 }
 
 impl FakeDocker {
     fn new(outputs: &[&str], exit: i32) -> Self {
+        let env = crate::process_env::env_snapshot();
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -79,30 +83,19 @@ impl FakeDocker {
         .unwrap();
         std::fs::write(dir.path().join("exit"), exit.to_string()).unwrap();
         let old_path = std::env::var("PATH").ok();
-        std::env::set_var(
+        crate::process_env::set_env(
             "PATH",
-            format!("{}:{}", bin.display(), old_path.clone().unwrap_or_default()),
+            format!("{}:{}", bin.display(), old_path.unwrap_or_default()),
         );
-        std::env::set_var("FAKE_DIR", dir.path());
-        std::env::set_var("IRIS_CONTAINER", "fake-container");
-        FakeDocker { dir, old_path }
+        crate::process_env::set_env("FAKE_DIR", dir.path());
+        crate::process_env::set_env("IRIS_CONTAINER", "fake-container");
+        FakeDocker { dir, _env: env }
     }
 
     fn calls(&self) -> usize {
         std::fs::read_to_string(self.dir.path().join("n"))
             .map(|s| s.trim().parse().unwrap())
             .unwrap_or(0)
-    }
-}
-
-impl Drop for FakeDocker {
-    fn drop(&mut self) {
-        match &self.old_path {
-            Some(p) => std::env::set_var("PATH", p),
-            None => std::env::remove_var("PATH"),
-        }
-        std::env::remove_var("FAKE_DIR");
-        std::env::remove_var("IRIS_CONTAINER");
     }
 }
 
@@ -196,8 +189,9 @@ const REFUSED: [(&str, &str); 4] = [
 
 #[tokio::test]
 async fn skill_forget_reads_the_marker() {
+    let _env = crate::process_env::env_snapshot();
     let _g = ENV_LOCK.lock().await;
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     {
         let _d = FakeDocker::new(&[GOOD], 0);
         let v = assert_success("forget", &skill("forget", Some("a")).await);
@@ -228,7 +222,7 @@ async fn skill_forget_reads_the_marker() {
     // no container configured at all
     {
         let _d = FakeDocker::new(&[GOOD], 0);
-        std::env::remove_var("IRIS_CONTAINER");
+        crate::process_env::remove_env("IRIS_CONTAINER");
         assert_failure(
             "no container",
             &skill("forget", Some("a")).await,
@@ -239,8 +233,9 @@ async fn skill_forget_reads_the_marker() {
 
 #[tokio::test]
 async fn skill_propose_reads_the_marker() {
+    let _env = crate::process_env::env_snapshot();
     let _g = ENV_LOCK.lock().await;
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     {
         let _d = FakeDocker::new(&[GOOD], 0);
         let v = assert_success("propose", &skill("propose", None).await);
@@ -280,8 +275,9 @@ async fn registry_with(name: &str) -> SkillRegistry {
 
 #[tokio::test]
 async fn community_install_reads_the_marker() {
+    let _env = crate::process_env::env_snapshot();
     let _g = ENV_LOCK.lock().await;
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     let reg = registry_with("alpha").await;
     let install = || SkillCommunityParams {
         action: "install".into(),
@@ -330,8 +326,9 @@ async fn kb_index(dir: &Path) -> rmcp::model::CallToolResult {
 
 #[tokio::test]
 async fn kb_index_counts_only_confirmed_chunks() {
+    let _env = crate::process_env::env_snapshot();
     let _g = ENV_LOCK.lock().await;
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     let dir = kb_dir(&["a.md", "b.md", "c.txt"]);
     // positive control: three confirmed Sets -> indexed 3
     {
@@ -363,7 +360,7 @@ async fn kb_index_counts_only_confirmed_chunks() {
     // no container: nothing was indexed and the answer must not be a count
     {
         let _d = FakeDocker::new(&[GOOD], 0);
-        std::env::remove_var("IRIS_CONTAINER");
+        crate::process_env::remove_env("IRIS_CONTAINER");
         assert_failure(
             "no container",
             &kb_index(dir.path()).await,
@@ -406,8 +403,9 @@ async fn kb_recall() -> rmcp::model::CallToolResult {
 
 #[tokio::test]
 async fn kb_recall_failure_is_not_zero_hits() {
+    let _env = crate::process_env::env_snapshot();
     let _g = ENV_LOCK.lock().await;
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
     // controls: a genuine zero-hit recall and a one-hit recall are both successes
     {
         let _d = FakeDocker::new(&["\nNode: n, Instance: IRIS\n\nUSER>\n[]\nUSER>\n"], 0);

@@ -145,6 +145,11 @@ Each file under `tests/` is a module of it with the file's name, so a test is st
   `N filtered out` count to check what actually ran.
 - **Tests run one at a time** (`RUST_TEST_THREADS=1` in `.cargo/config.toml`): every file now
   shares one process, and several set process-wide environment variables.
+- **Change the environment only through `tests/support/process_env.rs`**: hold
+  `let _env = crate::process_env::env_snapshot();` and call `set_env` / `remove_env`. The snapshot
+  puts every variable back when it drops. A change that is not undone reaches every later test in
+  every file: the first CI run of the single binary lost `IRIS_PASSWORD` that way, and 34 live tests
+  answered HTTP 401. `every_env_change_is_restored` fails on a direct `std::env::set_var`.
 
 CI's `e2e-tests` job runs only on `push` to master and on `workflow_dispatch` — **a `pull_request`
 run skips it**. Validate a branch with `gh workflow run CI --ref <branch>`.

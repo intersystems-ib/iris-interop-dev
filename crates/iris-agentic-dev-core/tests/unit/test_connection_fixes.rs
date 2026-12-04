@@ -178,13 +178,14 @@ fn test_execute_captures_multiline_without_trailing_newline() {
 // between parallel test threads.
 #[test]
 fn test_execute_iris_container_env_behavior() {
+    let _env = crate::process_env::env_snapshot();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
     // Sub-case A: no container set → DOCKER_REQUIRED
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
     let conn = IrisConnection::new(
         "http://localhost:52773",
         "USER",
@@ -203,7 +204,7 @@ fn test_execute_iris_container_env_behavior() {
     // Sub-case B: set env var AFTER construction → execute() must pick it up.
     // If OnceLock cached None at construction time the call would still return
     // DOCKER_REQUIRED. Without the cache it attempts docker exec instead.
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
     let conn2 = IrisConnection::new(
         "http://localhost:52773",
         "USER",
@@ -211,9 +212,9 @@ fn test_execute_iris_container_env_behavior() {
         "SYS",
         DiscoverySource::ExplicitFlag,
     );
-    std::env::set_var("IRIS_CONTAINER", "nonexistent-container-for-test");
+    crate::process_env::set_env("IRIS_CONTAINER", "nonexistent-container-for-test");
     let result2 = rt.block_on(conn2.execute("Write 1", "USER"));
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
     // Should be an error (container not found) but NOT "DOCKER_REQUIRED"
     if let Err(e) = result2 {
         assert!(

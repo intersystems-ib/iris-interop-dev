@@ -31,8 +31,9 @@ fn result_text(r: &rmcp::model::CallToolResult) -> serde_json::Value {
 // No assertion is lost; each phase is labelled so a future red says which one failed.
 #[test]
 fn admin_write_env_gate() {
+    let _env = crate::process_env::env_snapshot();
     // ── phase 1: unset -> the helper itself says no ──────────────────────────
-    std::env::remove_var("IRIS_ADMIN_TOOLS");
+    crate::process_env::remove_env("IRIS_ADMIN_TOOLS");
     assert!(
         !admin_write_allowed(),
         "phase 1 (was write_not_allowed_without_env): admin_write_allowed() must be false \
@@ -76,7 +77,7 @@ fn admin_write_env_gate() {
     }
 
     // ── phase 3: set -> the helper says yes ──────────────────────────────────
-    std::env::set_var("IRIS_ADMIN_TOOLS", "1");
+    crate::process_env::set_env("IRIS_ADMIN_TOOLS", "1");
     assert!(
         admin_write_allowed(),
         "phase 3 (was write_allowed_with_env_set): admin_write_allowed() must be true with \
@@ -84,7 +85,7 @@ fn admin_write_env_gate() {
     );
 
     // Leave the process as we found it for anything that runs after us.
-    std::env::remove_var("IRIS_ADMIN_TOOLS");
+    crate::process_env::remove_env("IRIS_ADMIN_TOOLS");
 }
 
 // ── T005: list_users never contains password ──────────────────────────────────

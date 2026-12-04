@@ -23,11 +23,17 @@
 //!   environment variables such as `IRIS_HOST` and `IRIS_CONTAINER`, and a `PATH` that puts a fake
 //!   `docker` first. Running in parallel, another file's test, or a server it spawns, would read
 //!   that state in the middle of its own run.
+//! - **Change the environment only through `process_env`** (`support/process_env.rs`): hold
+//!   `let _env = crate::process_env::env_snapshot();` and call `set_env` / `remove_env`. The
+//!   snapshot puts every variable back when the test ends, so a change cannot reach the tests that
+//!   run after it; `every_env_change_is_restored` fails on a direct `std::env::set_var`.
 //!
 //! `docker_discovery_e2e` is still a target of its own: see Cargo.toml.
 
 // Helpers shared by several test files are declared once, here, and imported where they are used:
 // a file that two modules each declare is compiled twice (clippy::duplicate_mod).
+#[path = "support/process_env.rs"]
+mod process_env;
 #[path = "support/rust_source_scan.rs"]
 mod rust_source_scan;
 
@@ -67,6 +73,7 @@ mod credential_create_names_the_real_failure;
 mod discovery_tests;
 mod doc_put_runs_the_test;
 mod docs_are_not_silently_ignored;
+mod every_env_change_is_restored;
 mod every_refusal_names_a_remedy;
 mod every_test_file_is_in_the_suite;
 mod execute_method_names_what_was_missing;

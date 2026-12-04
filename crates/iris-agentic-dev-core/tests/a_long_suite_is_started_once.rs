@@ -221,14 +221,15 @@ async fn a_failure_before_the_run_is_still_retried() {
 /// HTTP. A `docker` that never answers stands in for a container running a long suite.
 #[tokio::test]
 async fn a_docker_exec_that_gives_no_reply_is_typed_not_unavailable() {
+    let _env = crate::process_env::env_snapshot();
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::TempDir::new().expect("tempdir");
     let fake = dir.path().join("docker");
     std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").expect("write fake docker");
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let old_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
-    std::env::set_var("IRIS_CONTAINER", "wf576-fake");
+    crate::process_env::set_env("PATH", format!("{}:{old_path}", dir.path().display()));
+    crate::process_env::set_env("IRIS_CONTAINER", "wf576-fake");
     let server = MockServer::start().await;
     let started = std::time::Instant::now();
     let err = conn(&server)
@@ -236,8 +237,8 @@ async fn a_docker_exec_that_gives_no_reply_is_typed_not_unavailable() {
         .await
         .expect_err("the fake docker never answers inside 1 s");
     let took = started.elapsed();
-    std::env::remove_var("IRIS_CONTAINER");
-    std::env::set_var("PATH", old_path);
+    crate::process_env::remove_env("IRIS_CONTAINER");
+    crate::process_env::set_env("PATH", old_path);
     assert!(
         run_may_still_be_going(&err),
         "a docker exec with no reply must be typed so no caller falls through to HTTP: {err}"

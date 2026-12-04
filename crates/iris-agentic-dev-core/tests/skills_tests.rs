@@ -245,6 +245,7 @@ kb_items = ["kb/iris-vector-patterns.md"]
 /// `skills_namespace_fallback_chain`).
 #[test]
 fn agent_info_stats_reports_unreachable_not_a_count_of_zero() {
+    let _env = crate::process_env::env_snapshot();
     use iris_agentic_dev_core::iris::connection::{DiscoverySource, IrisConnection};
     use iris_agentic_dev_core::tools::skills_tools::{handle_agent_info, AgentInfoParams};
 
@@ -256,8 +257,8 @@ fn agent_info_stats_reports_unreachable_not_a_count_of_zero() {
         serde_json::from_str(text).unwrap()
     }
 
-    std::env::remove_var("IRIS_CONTAINER");
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("IRIS_CONTAINER");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -328,7 +329,7 @@ fn agent_info_stats_reports_unreachable_not_a_count_of_zero() {
         assert_eq!(payload(&r)["error_code"], "INVALID_PARAM");
     });
 
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
 }
 
 // ── Issue #99: agent_stats must report the SAME registry agent_info does ──────
@@ -352,6 +353,7 @@ fn agent_info_stats_reports_unreachable_not_a_count_of_zero() {
 /// race (same rule as `skills_namespace_fallback_chain` and the #89 test above).
 #[test]
 fn agent_stats_reports_unreachable_not_a_count_of_zero() {
+    let _env = crate::process_env::env_snapshot();
     use iris_agentic_dev_core::iris::connection::{DiscoverySource, IrisConnection};
     use iris_agentic_dev_core::skills::SkillRegistry;
     use iris_agentic_dev_core::tools::skills_tools::{
@@ -366,8 +368,8 @@ fn agent_stats_reports_unreachable_not_a_count_of_zero() {
         serde_json::from_str(text).unwrap()
     }
 
-    std::env::remove_var("IRIS_CONTAINER");
-    std::env::remove_var("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
+    crate::process_env::remove_env("IRIS_CONTAINER");
+    crate::process_env::remove_env("OBJECTSCRIPT_SKILLMCP_NAMESPACE");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -449,5 +451,5 @@ fn agent_stats_reports_unreachable_not_a_count_of_zero() {
         assert_eq!(v["source"], "^SKILLS", "{v}");
     });
 
-    std::env::remove_var("IRIS_CONTAINER");
+    crate::process_env::remove_env("IRIS_CONTAINER");
 }

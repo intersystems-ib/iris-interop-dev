@@ -84,15 +84,16 @@ fn test_agent_history_shape() {
 
 #[test]
 fn test_learning_enabled_false_when_env_set() {
+    let _env = crate::process_env::env_snapshot();
     // When OBJECTSCRIPT_LEARNING=false, learning_enabled() returns false
-    std::env::set_var("OBJECTSCRIPT_LEARNING", "false");
+    crate::process_env::set_env("OBJECTSCRIPT_LEARNING", "false");
     // We can't call learning_enabled() directly (it's private to skills_tools),
     // but we verify the env var parsing logic
     let val = std::env::var("OBJECTSCRIPT_LEARNING").unwrap_or_default();
     assert_eq!(val, "false");
     let enabled = val != "false";
     assert!(!enabled);
-    std::env::remove_var("OBJECTSCRIPT_LEARNING");
+    crate::process_env::remove_env("OBJECTSCRIPT_LEARNING");
 }
 
 #[test]
