@@ -6,15 +6,21 @@
 # minus the explicit opt-outs below. A newly added test target is therefore covered by
 # default — you do not have to remember to add it anywhere.
 #
+# A new test FILE in iris-agentic-dev-core is not a target any more. The core crate's
+# integration tests are one binary, tests/suite.rs, with `autotests = false`, so a file runs
+# only once it is a module of the suite — and every_test_file_is_in_the_suite fails, inside
+# this gate, while a file under tests/ is declared nowhere.
+#
 # If you are adding a test target that CANNOT run in CI (needs a live IRIS, a container,
 # or the network), you have two options, in order of preference:
 #   1. Mark the individual tests `#[ignore = "requires <what>"]`. This is what the live
 #      IRIS e2e targets do; they stay in the gate, cost ~0s, and self-document.
 #   2. If the whole target is unrunnable, add it to EXCLUDED below WITH A REASON.
 #
-# Targets are read from `cargo metadata`, not from Cargo.toml, on purpose: transport_e2e
-# is auto-discovered from tests/*.rs and appears in no [[test]] block, so a hand-kept list
-# could never see it. That is exactly the blind spot #95 exists to close.
+# Targets are read from `cargo metadata`, not from Cargo.toml, on purpose: a target cargo
+# auto-discovers appears in no [[test]] block, so a hand-kept list could never see it. That is
+# exactly the blind spot #95 exists to close. (transport_e2e was the case in point; it is now a
+# module of tests/suite.rs, and the bin crate still auto-discovers its tests.)
 
 set -euo pipefail
 

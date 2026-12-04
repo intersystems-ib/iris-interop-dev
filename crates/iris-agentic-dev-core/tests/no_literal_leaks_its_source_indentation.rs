@@ -88,11 +88,9 @@
 
 use std::path::{Path, PathBuf};
 
-// The scanner, shared with `every_refusal_names_a_remedy.rs`. `#[path]` rather than a `mod.rs`
-// because Cargo auto-discovers `tests/*.rs` as test targets and would compile a `tests/support.rs`
-// as a test binary of its own; a file nested in `tests/support/` is not auto-discovered.
-#[path = "support/rust_source_scan.rs"]
-mod rust_source_scan;
+// The scanner, shared with `every_refusal_names_a_remedy.rs`. Both are modules of the one test
+// binary, so it is declared once, in `tests/suite.rs`: a second `mod` would compile it twice.
+use crate::rust_source_scan;
 
 use rust_source_scan::{
     brace_depth, find_chars, in_any, line_of, mask_of, match_paren, scan, test_mod_ranges,

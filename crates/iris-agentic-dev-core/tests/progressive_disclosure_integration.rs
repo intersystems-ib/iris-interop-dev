@@ -1,7 +1,7 @@
 // Integration tests for progressive disclosure — require a live iris-dev-iris container.
 // Run with:
 //   IRIS_HOST=localhost IRIS_WEB_PORT=52780 \
-//   cargo test --test progressive_disclosure_integration -- --ignored --nocapture
+//   cargo test --test suite -- progressive_disclosure_integration:: --ignored --nocapture
 
 #![allow(dead_code)]
 

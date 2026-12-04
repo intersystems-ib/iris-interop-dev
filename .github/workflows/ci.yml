@@ -210,7 +210,7 @@ jobs:
         continue-on-error: true
         run: |
           cargo test --no-fail-fast -p iris-agentic-dev-core \
-            --test manifest_tests --test skills_tests -- --nocapture
+            --test suite -- manifest_tests:: skills_tests:: --nocapture
         env:
           RUST_LOG: warn
           IRIS_DEV_LIVE_GITHUB: "1"

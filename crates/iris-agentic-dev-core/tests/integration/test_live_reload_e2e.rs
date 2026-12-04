@@ -1,6 +1,6 @@
 // E2E tests for live connection hot-reload and check_config against iris-dev-iris.
 // All tests are #[ignore] — run with:
-//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test test_live_reload_e2e -- --ignored --nocapture
+//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test suite -- test_live_reload_e2e:: --ignored --nocapture
 
 #![allow(dead_code)]
 

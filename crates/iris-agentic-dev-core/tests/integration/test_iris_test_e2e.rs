@@ -1,6 +1,6 @@
 // E2E tests for iris_test HTTP path against a live iris-dev-iris container.
 // All tests are #[ignore] — run with:
-//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test test_iris_test_e2e -- --ignored --nocapture
+//   IRIS_HOST=localhost IRIS_WEB_PORT=52780 cargo test --test suite -- test_iris_test_e2e:: --ignored --nocapture
 
 #![allow(dead_code)]
 

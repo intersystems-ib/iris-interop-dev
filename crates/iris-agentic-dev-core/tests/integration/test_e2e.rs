@@ -5,7 +5,7 @@
 //! Run with a live IRIS container:
 //!   IRIS_HOST=localhost IRIS_WEB_PORT=52773 IRIS_CONTAINER=iris-e2e \
 //!   IRIS_USERNAME=_SYSTEM IRIS_PASSWORD=SYS \
-//!   cargo test --test test_e2e -- --nocapture
+//!   cargo test --test suite -- test_e2e:: --skip test_iris_test_e2e:: --nocapture
 //!
 //! All tests skip gracefully when IRIS_HOST is not set.
 #![allow(dead_code, clippy::zombie_processes)]
