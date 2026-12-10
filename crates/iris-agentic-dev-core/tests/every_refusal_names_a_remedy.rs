@@ -135,6 +135,8 @@ const REMEDIES: &[(&str, &str)] = &[
     ("IRIS_LOCKED", "the document is checked out or locked by another process; release it, or wait and retry"),
     ("IRIS_REQUEST_FAILED", "the request reached IRIS and came back unusable; the message carries what arrived — check the instance log for the matching entry"),
     ("IRIS_RUNTIME_ERROR", "the code ran and IRIS raised an error mid-execution; the message carries the ObjectScript error and location — this will not succeed on retry unchanged"),
+    ("IRIS_UNAVAILABLE", "IRIS answered 503 and ran nothing; on a licensed instance no unit is left for a new web session — check the licence use, end stale web sessions or wait for their timeout, then retry; otherwise check the web application is enabled"),
+    ("DOCKER_LOGIN_REQUIRED", "the container's terminal asked for a user name, so nothing ran through docker exec; run over HTTP instead (remove `container` from the workspace config or unset IRIS_CONTAINER), or allow OS authentication for the terminal service"),
     ("IRIS_SERVER_ERROR", "IRIS raised a 5xx; this is an instance fault, not a bad request — check the instance log, then retry"),
     ("IRIS_UNREACHABLE", "nothing answered at the configured address; check IRIS_HOST and IRIS_WEB_PORT, and that the instance is up — this is NOT evidence that what you asked for is absent"),
     ("IRIS_UNREADABLE_OUTPUT", "IRIS answered but the reply could not be decoded, so the result is UNKNOWN and this is NOT an empty one; the message carries what was received — re-run the same call, and if it repeats narrow the request (fewer nodes, a deeper subscript) so the reply is smaller"),

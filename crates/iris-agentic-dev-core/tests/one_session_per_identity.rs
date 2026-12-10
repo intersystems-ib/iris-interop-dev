@@ -325,7 +325,10 @@ mod live {
         rt.block_on(async {
             for c in clients {
                 let _ = c
-                    .get(format!("{base}/api/atelier/?IRISLogout=end"))
+                    .get(format!(
+                        "{base}/api/atelier/?{}",
+                        iris_agentic_dev_core::iris::csp_session::LOGOUT_QUERY
+                    ))
                     .send()
                     .await;
             }

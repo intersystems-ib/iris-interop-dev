@@ -116,6 +116,10 @@ pub async fn handle_iris_search(
             );
         }
     };
+    // I-6: Atelier does not apply a regex to the text of a line; see `regex_search`.
+    if p.regex {
+        return regex_search(iris, client, &namespace, category, &p, &log_store).await;
+    }
     // Atelier `/action/search` treats a *missing* `case` param as case-SENSITIVE,
     // so omitting it (the old behaviour when `case_sensitive=false`) silently made
     // every default search exact-case. Always send `case` explicitly:
@@ -373,6 +377,250 @@ async fn poll_async_search(
     }
 }
 
+/// The most documents one regex search reads.
+pub const REGEX_DOCUMENT_CAP: usize = 200;
+
+/// The `/docnames` listings a scope pattern can name: its own suffix's, or else `category`'s, or
+/// else the four that hold ObjectScript source. Routines are listed by type under `RTN`;
+/// `/docnames/MAC` answers 400 (measured on IRIS 2026.1, IRIS 2018.1 and Caché 2018.1).
+fn regex_listings(pattern: &str, category: &str) -> Vec<&'static str> {
+    let listing = |cat: &str| match cat {
+        "CLS" => Some("CLS"),
+        "MAC" => Some("RTN/mac"),
+        "INT" => Some("RTN/int"),
+        "INC" => Some("RTN/inc"),
+        _ => None,
+    };
+    let ext = pattern
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_uppercase())
+        .unwrap_or_default();
+    if let Some(l) = listing(&ext) {
+        return vec![l];
+    }
+    match listing(&category.to_ascii_uppercase()) {
+        Some(l) => vec![l],
+        None => vec!["CLS", "RTN/mac", "RTN/inc", "RTN/int"],
+    }
+}
+
+/// A scope pattern as a regex over full document names: `*` any run of characters, `?` one,
+/// the rest literal, case aside.
+fn scope_regex(pattern: &str) -> regex::Regex {
+    let mut re = String::from("(?i)^");
+    for c in pattern.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push('$');
+    regex::Regex::new(&re).expect("an escaped glob is a valid regex")
+}
+
+/// I-6 (iris-legacy-kit, Caché 2018.1 work): a regex search, evaluated by this server.
+///
+/// Atelier's `/action/search` with `regex` set does not match a regex against the text of a
+/// line: `ISS.E` found nothing in a routine holding `ISSUE(ITEM,QTY)`, and neither did
+/// `.*ISS.E.*`, while the plain `ISSUE` found it. Measured 2026-12-10 on IRIS 2026.1 (API 8),
+/// IRIS 2018.1 (API 2) and Caché 2018.1.13 (API 4), with `files` and with `documents`, `regex=1`
+/// and `regex=true`. The tool answered `success: true, total_found: 0`.
+///
+/// So the regex never goes to IRIS. The scope is listed (`/docnames`, narrowed by the pattern's
+/// literal prefix), each document is read, and the regex is applied to each line here. Every step
+/// that cannot be done is a refusal, never a smaller result: an unreadable listing or document,
+/// and a scope wider than [`REGEX_DOCUMENT_CAP`] documents.
+async fn regex_search(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    namespace: &str,
+    category: &str,
+    p: &SearchParams,
+    log_store: &Arc<Mutex<log_store::LogStore>>,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    use crate::tools::envelope;
+    let re = match regex::RegexBuilder::new(&p.query)
+        .case_insensitive(!p.case_sensitive)
+        .build()
+    {
+        Ok(re) => re,
+        Err(e) => {
+            return envelope::fail_with(
+                "INVALID_PARAM",
+                &format!("iris_search: the query is not a valid regex: {e}"),
+                serde_json::json!({"query": p.query}),
+            )
+        }
+    };
+
+    let mut docs: std::collections::BTreeSet<String> = Default::default();
+    for pattern in &p.documents {
+        let names = scope_regex(pattern);
+        for listing in regex_listings(pattern, category) {
+            let list_url = iris.versioned_ns_url(namespace, &format!("/docnames/{listing}"));
+            let filter = super::wildcard_listing_filter(pattern);
+            let mut url = match filter {
+                Some(f) => format!("{list_url}?filter={}", urlencoding::encode(f)),
+                None => list_url.clone(),
+            };
+            let mut listing = client
+                .get(&url)
+                .basic_auth(&iris.username, Some(&iris.password))
+                .send()
+                .await;
+            // A listing that refuses `?filter=` is read once more, unfiltered, as
+            // `expand_compile_wildcard` does. The scope regex still selects the names.
+            if filter.is_some() && !matches!(&listing, Ok(r) if r.status().is_success()) {
+                url = list_url;
+                listing = client
+                    .get(&url)
+                    .basic_auth(&iris.username, Some(&iris.password))
+                    .send()
+                    .await;
+            }
+            let body: serde_json::Value = match listing {
+                Ok(r) if r.status().is_success() => match r.json().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return envelope::fail_with(
+                            "LISTING_UNAVAILABLE",
+                            &format!(
+                                "iris_search: the document listing could not be read ({e}), so \
+                                 nothing was searched. This is not a result of zero matches."
+                            ),
+                            serde_json::json!({"attempted_url": url}),
+                        )
+                    }
+                },
+                Ok(r) => {
+                    return envelope::fail_with(
+                        "LISTING_UNAVAILABLE",
+                        &format!(
+                            "iris_search: IRIS answered the document listing with HTTP {}, so \
+                             nothing was searched. This is not a result of zero matches.",
+                            r.status()
+                        ),
+                        serde_json::json!({"attempted_url": url}),
+                    )
+                }
+                Err(e) => {
+                    return envelope::transport_fail("iris_search", &e.to_string());
+                }
+            };
+            if body["result"]["content"].as_array().is_none() {
+                return envelope::fail_with(
+                    "LISTING_UNAVAILABLE",
+                    "iris_search: the document listing carried no list, so nothing was searched. \
+                     This is not a result of zero matches.",
+                    serde_json::json!({"attempted_url": url}),
+                );
+            }
+            for name in super::docnames_in_body(&body) {
+                // `sys=false`, as for the plain search: system documents are out of scope.
+                if !name.starts_with('%') && names.is_match(name) {
+                    docs.insert(name.to_string());
+                }
+            }
+        }
+        if docs.len() > REGEX_DOCUMENT_CAP {
+            return envelope::fail_with(
+                "TOO_BROAD",
+                &format!(
+                    "iris_search: the scope matches more than {REGEX_DOCUMENT_CAP} documents, and \
+                     a regex search reads each one; nothing was searched. Narrow `documents` \
+                     (add the next package level), or search for a plain text with regex: false."
+                ),
+                serde_json::json!({"documents": p.documents, "cap": REGEX_DOCUMENT_CAP}),
+            );
+        }
+    }
+
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    // Listed with no source to read (a deployed routine answers 404, as `EnsJob.mac` does on IRIS
+    // 2026.1): named in the answer, never silently dropped.
+    let mut without_source: Vec<String> = Vec::new();
+    for name in &docs {
+        let url = iris.versioned_ns_url(namespace, &format!("/doc/{}", urlencoding::encode(name)));
+        let read = client
+            .get(&url)
+            .basic_auth(&iris.username, Some(&iris.password))
+            .send()
+            .await;
+        let body: serde_json::Value = match read {
+            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                without_source.push(name.clone());
+                continue;
+            }
+            Ok(r) => {
+                return envelope::fail_with(
+                    "READ_ERROR",
+                    &format!(
+                        "iris_search: {name} could not be read (HTTP {}), so the search is \
+                         incomplete and nothing is reported.",
+                        r.status()
+                    ),
+                    serde_json::json!({"document": name, "attempted_url": url}),
+                )
+            }
+            Err(e) => return envelope::transport_fail("iris_search", &e.to_string()),
+        };
+        let Some(lines) = body["result"]["content"].as_array() else {
+            return envelope::fail_with(
+                "READ_ERROR",
+                &format!(
+                    "iris_search: {name} came back without its text, so the search is \
+                     incomplete and nothing is reported."
+                ),
+                serde_json::json!({"document": name, "attempted_url": url}),
+            );
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let text = line.as_str().unwrap_or_default();
+            if re.is_match(text) {
+                results.push(serde_json::json!({
+                    "document": name,
+                    "line": i + 1,
+                    "member": null,
+                    "content": text,
+                }));
+            }
+        }
+    }
+
+    if !docs.is_empty() && without_source.len() == docs.len() {
+        return envelope::fail_with(
+            "READ_ERROR",
+            "iris_search: every document in scope answered 404 (listed, but no source to read), \
+             so nothing was searched. This is not a result of zero matches.",
+            serde_json::json!({"documents_without_source": without_source}),
+        );
+    }
+    let total = results.len();
+    let mut resp = serde_json::json!({
+        "success": true,
+        "query": p.query,
+        "regex": true,
+        "results": results,
+        "total_found": total,
+        // The denominator: a zero means these documents were read and none matched.
+        "documents_searched": docs.len() - without_source.len(),
+        "documents_without_source": without_source,
+        "evaluated_by": "iris-interop-dev (Atelier does not apply a regex to line text)",
+    });
+    let threshold = log_store::read_inline_threshold("IRIS_INLINE_SEARCH", 30);
+    log_store::apply_truncation(
+        &mut resp,
+        "results",
+        threshold,
+        p.inline,
+        log_store,
+        "iris_search",
+    );
+    ok_json(resp)
+}
+
 fn parse_search_results(
     body: serde_json::Value,
     query: &str,
@@ -406,6 +654,216 @@ fn parse_search_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── I-6: regex search evaluated by this server ────────────────────────────
+    mod regex_search_tests {
+        use super::*;
+        use crate::iris::connection::DiscoverySource;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn lines(v: &[&str]) -> serde_json::Value {
+            serde_json::json!({"status": {"errors": []}, "console": [], "result": {"content": v}})
+        }
+
+        async fn iris_with_demostk() -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/docnames/RTN/mac"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "console": [],
+                    "result": {"content": [
+                        {"name": "DEMOSTK.mac"}, {"name": "OTHER.mac"}, {"name": "%DEMOSYS.mac"}
+                    ]}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/doc/DEMOSTK.mac"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(lines(&[
+                    "DEMOSTK ; stock demo",
+                    "ISSUE(ITEM,QTY) ; take QTY out of stock",
+                    " quit",
+                ])))
+                .mount(&server)
+                .await;
+            // The Atelier search must not be asked: it would answer zero matches.
+            Mock::given(path_regex(r"/action/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(lines(&[])))
+                .expect(0)
+                .mount(&server)
+                .await;
+            server
+        }
+
+        async fn search(server: &MockServer, args: serde_json::Value) -> serde_json::Value {
+            let iris = IrisConnection::new(
+                server.uri(),
+                "USER",
+                "_SYSTEM",
+                "SYS",
+                DiscoverySource::ExplicitFlag,
+            );
+            let client = reqwest::Client::new();
+            let p: SearchParams = serde_json::from_value(args).unwrap();
+            let store = Arc::new(Mutex::new(log_store::LogStore::new(50, 600)));
+            let r = handle_iris_search(&iris, &client, p, store).await.unwrap();
+            let text = r.content[0].as_text().unwrap().text.clone();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_regex_matches_inside_a_line() {
+            let server = iris_with_demostk().await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISS.E", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["success"], true, "{v}");
+            assert_eq!(v["total_found"], 1, "{v}");
+            assert_eq!(
+                v["documents_searched"], 1,
+                "OTHER.mac and %DEMOSYS.mac are out: {v}"
+            );
+            assert_eq!(v["results"][0]["document"], "DEMOSTK.mac", "{v}");
+            assert_eq!(v["results"][0]["line"], 2, "{v}");
+        }
+
+        #[tokio::test]
+        async fn case_follows_case_sensitive() {
+            let server = iris_with_demostk().await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "iss.e", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["total_found"], 1, "insensitive by default: {v}");
+            let v = search(
+                &server,
+                serde_json::json!({"query": "iss.e", "regex": true, "case_sensitive": true,
+                                   "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["success"], true, "{v}");
+            assert_eq!(v["total_found"], 0, "{v}");
+            assert_eq!(
+                v["documents_searched"], 1,
+                "a zero over a document that was read: {v}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_listing_is_a_refusal_not_zero_matches() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/docnames/RTN/mac"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISS.E", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["error_code"], "LISTING_UNAVAILABLE", "{v}");
+            assert!(v.get("total_found").is_none(), "{v}");
+        }
+
+        /// A listed document with no source (404) is named and skipped; the rest is searched.
+        #[tokio::test]
+        async fn a_document_without_source_is_named_not_dropped() {
+            let server = iris_with_demostk().await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/docnames/RTN/mac"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "console": [],
+                    "result": {"content": [{"name": "DEMOSTK.mac"}, {"name": "DEMODEPL.mac"}]}
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/doc/DEMODEPL.mac"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISS.E", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["total_found"], 1, "{v}");
+            assert_eq!(v["documents_searched"], 1, "{v}");
+            assert_eq!(
+                v["documents_without_source"],
+                serde_json::json!(["DEMODEPL.mac"]),
+                "{v}"
+            );
+        }
+
+        /// A listing that refuses `?filter=` is read unfiltered.
+        #[tokio::test]
+        async fn a_listing_that_refuses_the_filter_is_read_unfiltered() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/docnames/RTN/mac"))
+                .and(wiremock::matchers::query_param("filter", "DEMO"))
+                .respond_with(ResponseTemplate::new(400))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/docnames/RTN/mac"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "console": [],
+                    "result": {"content": [{"name": "DEMOSTK.mac"}, {"name": "OTHER.mac"}]}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/atelier/v1/USER/doc/DEMOSTK.mac"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(lines(&["ISSUE(ITEM,QTY) ;"])),
+                )
+                .mount(&server)
+                .await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISS.E", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["total_found"], 1, "{v}");
+            assert_eq!(v["documents_searched"], 1, "{v}");
+        }
+
+        #[tokio::test]
+        async fn an_invalid_regex_is_refused() {
+            let server = MockServer::start().await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISSUE(", "regex": true, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            assert_eq!(v["error_code"], "INVALID_PARAM", "{v}");
+        }
+
+        #[test]
+        fn scope_patterns_select_whole_names() {
+            let re = scope_regex("DEMO*.mac");
+            assert!(re.is_match("DEMOSTK.mac") && re.is_match("demostk.MAC"));
+            assert!(!re.is_match("XDEMOSTK.mac") && !re.is_match("DEMOSTK.int"));
+            assert!(scope_regex("My.Pkg.*.cls").is_match("My.Pkg.Sub.A.cls"));
+            assert!(
+                !scope_regex("My.Pkg.*.cls").is_match("MyXPkg.A.cls"),
+                "dots are literal"
+            );
+            assert_eq!(regex_listings("DEMO*.mac", "ALL"), vec!["RTN/mac"]);
+            assert_eq!(regex_listings("DEMO*.INC", "ALL"), vec!["RTN/inc"]);
+            assert_eq!(regex_listings("My.Pkg.*", "CLS"), vec!["CLS"]);
+            assert_eq!(regex_listings("My.Pkg.*", "ALL").len(), 4);
+        }
+    }
 
     // ── SearchParams serde ────────────────────────────────────────────────────
     #[test]

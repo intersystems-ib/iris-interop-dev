@@ -105,6 +105,9 @@ pub fn http_status_code(status: u16) -> &'static str {
         404 => "NOT_FOUND",
         409 => "IRIS_CONFLICT",
         423 => "IRIS_LOCKED",
+        // iris-legacy-kit#14: a 503 is IRIS declining to serve, most often for want of a licence
+        // unit for a new web session, and it was reported as an instance fault.
+        503 => "IRIS_UNAVAILABLE",
         s if s >= 500 => "IRIS_SERVER_ERROR",
         _ => "IRIS_HTTP_ERROR",
     }
@@ -134,6 +137,17 @@ pub fn auth_error_code(msg: &str) -> Option<&'static str> {
     }
     if msg.contains("HTTP 403") || msg.contains("403 Forbidden") {
         return Some("IRIS_FORBIDDEN");
+    }
+    None
+}
+
+/// iris-legacy-kit#14: the string-level sibling of the 503 arm in [`http_status_code`], for a
+/// caller holding only a message. A Caché with its licence spent answered every call with 503, and
+/// `iris_execute` reported it as "IRIS_CONTAINER is not set for docker exec fallback". Token pair
+/// required, as in [`auth_error_code`].
+pub fn unavailable_error_code(msg: &str) -> Option<&'static str> {
+    if msg.contains("HTTP 503") || msg.contains("503 Service Unavailable") {
+        return Some("IRIS_UNAVAILABLE");
     }
     None
 }
@@ -191,6 +205,19 @@ pub const SUSPENDED_MISMATCH_HINT: &str =
      code=\"Do ##class(Ens.Director).CleanProduction()\") and start again. CAUTION: \
      CleanProduction removes all messages from queues and all current information about the \
      production (EGDV 13.1.3) — development only, never on a deployed production.";
+
+/// iris-legacy-kit#14: what a 503 means and what to do about it. Measured on Caché 2018.1.13 with a
+/// 2-user key: past the licence, every call answered 503 for up to an hour, until the sessions that
+/// held the units timed out.
+pub const UNAVAILABLE_HINT: &str =
+    "IRIS answered HTTP 503 Service Unavailable: it is running and declined to serve this \
+     request. Nothing ran. The usual cause on a licensed instance is the licence: no unit is left \
+     for a new web session. IRIS and Caché charge web sessions per user and client address, up to \
+     25 connections on one unit and a unit each beyond, and an open session keeps its unit until it \
+     ends or times out (3600 s for /api/atelier by default). Check the licence use (Management \
+     Portal, System Operation > License Usage, or $SYSTEM.License.ShowSummary() in a terminal), end \
+     stale sessions or wait for them to time out, then retry. Other causes: the web application \
+     is disabled, or the web gateway cannot reach the instance. Retrying at once does not help.";
 
 /// #216: a TIMEOUT envelope carried NO hint at all — `fail` passes Value::Null and
 /// `builtin_hint` had no TIMEOUT branch — so the caller got one line and no indication that the
@@ -347,6 +374,9 @@ fn builtin_hint(code: &str, msg: &str) -> Option<String> {
              reach. Do not change IRIS_USERNAME / IRIS_PASSWORD."
                 .into(),
         );
+    }
+    if code == "IRIS_UNAVAILABLE" {
+        return Some(UNAVAILABLE_HINT.into());
     }
     if code == "TIMEOUT" {
         return Some(TIMEOUT_HINT.into());
@@ -645,6 +675,25 @@ mod tests {
     /// The Bug-18 guard, and the thing most likely to bite: a loose `contains("401")` would
     /// match an IRIS message ID, a line number or a byte count and would ship a NEW wrong
     /// answer to fix an old one.
+    #[test]
+    fn a_503_is_unavailability_with_its_remedy() {
+        assert_eq!(http_status_code(503), "IRIS_UNAVAILABLE");
+        assert_eq!(
+            http_status_code(500),
+            "IRIS_SERVER_ERROR",
+            "control: other 5xx unchanged"
+        );
+        assert_eq!(
+            unavailable_error_code("PUT doc failed: HTTP 503 Service Unavailable"),
+            Some("IRIS_UNAVAILABLE")
+        );
+        for innocent in ["ERROR #503: something", "line 503", "HTTP 500"] {
+            assert_eq!(unavailable_error_code(innocent), None, "{innocent}");
+        }
+        let hint = builtin_hint("IRIS_UNAVAILABLE", "HTTP 503").expect("a remedy");
+        assert!(hint.contains("licence"), "{hint}");
+    }
+
     #[test]
     fn auth_error_code_requires_the_token_pair() {
         assert_eq!(

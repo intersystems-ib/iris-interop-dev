@@ -948,6 +948,40 @@ pub fn no_tests_found_guidance(
     (hint, did_you_mean)
 }
 
+/// I-1 (iris-legacy-kit#12): the run was refused for its `/verbose` qualifier, which
+/// `%UnitTest.Manager` on IRIS 2018.1 and Caché 2018.1 does not know. Measured on IRIS 2018.1.2:
+/// `ERROR #5001: qualifier '/verbose' does not exist`, printed twice, and no test run.
+pub fn verbose_qualifier_refused(run_output: &str) -> bool {
+    run_output
+        .lines()
+        .any(|l| l.contains("#5001") && l.contains("'/verbose'"))
+}
+
+/// I-2 (iris-legacy-kit#13): the `ERROR #nnnn: …` lines IRIS printed during a run, in order,
+/// each once. A run that produced no result but did print these failed for the reason they give.
+pub fn iris_error_lines(run_output: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in run_output.lines() {
+        let Some(at) = line.find("ERROR #") else {
+            continue;
+        };
+        let rest = &line[at + "ERROR #".len()..];
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let text = line[at..]
+            .split("<<====")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 /// Issue #62: `NO_TESTS_FOUND` covered two states that need OPPOSITE actions — fix
 /// the pattern, or fix the class — and always reported the first. A class that
 /// matched but exposes no runnable test got told its pattern was "one segment away"
@@ -1561,30 +1595,13 @@ fn translate_select_into(sql: &str, rs_var: &str, sc_var: &str) -> String {
         return translate_select_no_into(sql, rs_var, sc_var);
     };
 
-    // Extract SELECT column names (between SELECT and INTO)
+    // The SELECT list (between SELECT and INTO), sent to %Prepare as written.
     // select_cols_sql is like "SELECT Name, Age"
     let col_list_str = if let Some(idx) = select_cols_sql.to_uppercase().find("SELECT") {
         select_cols_sql[idx + 6..].trim().to_string()
     } else {
         select_cols_sql.clone()
     };
-    let col_names: Vec<String> = split_csv(&col_list_str)
-        .iter()
-        .map(|c| {
-            // Handle "ColName AS alias" → use alias
-            let upper = c.to_uppercase();
-            if let Some(as_pos) = upper.find(" AS ") {
-                c[as_pos + 4..].trim().to_string()
-            } else {
-                // Strip table qualifier: "t.Name" → "Name"
-                c.trim()
-                    .split('.')
-                    .next_back()
-                    .unwrap_or(c.trim())
-                    .to_string()
-            }
-        })
-        .collect();
 
     // rest_after_into is like ":name, :age FROM table WHERE ..."
     // Split host vars from FROM clause
@@ -1629,12 +1646,12 @@ fn translate_select_into(sql: &str, rs_var: &str, sc_var: &str) -> String {
     ));
     // Fetch row — use single-line if/else for compatibility with execute_via_generator
     out.push_str(&format!("if {}.%Next() {{", rs_var));
+    // The INTO list binds BY POSITION, as embedded SQL does. Reading each column by its text,
+    // `%Get("count(*)")`, raised <PROPERTY DOES NOT EXIST> for every aggregate, expression or
+    // function without an alias: IRIS names those columns Aggregate_1, Expression_1, and so on
+    // (iris-legacy-kit, I-5; on IRIS 2018.1, Caché 2018.1 and IRIS 2027.1 alike).
     for (idx, var) in host_vars.iter().enumerate() {
-        let col = col_names
-            .get(idx)
-            .map(String::as_str)
-            .unwrap_or(var.as_str());
-        out.push_str(&format!(" set {} = {}.%Get(\"{}\")", var, rs_var, col));
+        out.push_str(&format!(" set {} = {}.%GetData({})", var, rs_var, idx + 1));
     }
     out.push_str(" } else {");
     for var in &host_vars {
@@ -6984,37 +7001,12 @@ impl IrisTools {
         // C-style quote escaping, so a pattern containing `"` grew a backslash and was taken
         // for a directory path.
         let is_class_pattern = !p.pattern.contains('/') && !p.pattern.contains('\\');
-        let flags = if is_class_pattern {
+        let mut flags = if is_class_pattern {
             "/verbose=1/nodelete/noload"
         } else {
             "/verbose=1/nodelete"
-        };
-
-        // Run tests via execute_via_generator (HTTP path).
-        // After RunTest completes, the ^UnitTest.Result global IS persisted.
-        // This used to be explained by "globals bypass the objectgenerator transaction
-        // boundary". That explanation is dead: user code has not run at compile time since
-        // build_exec_class moved it into RunUser(), and `write $TLEVEL` through this path
-        // reports 0 on 2026.1 — there is no enclosing transaction to bypass.
-        let run_code = if is_class_pattern {
-            build_class_test_run_code(&p.pattern, flags, &correlation_token)
-        } else {
-            // Directory path: set ^UnitTestRoot and pre-create the pattern subdirectory.
-            // ^UnitTestRoot is platform-aware: a portable temp dir on Windows (mgr/Temp via
-            // %File.TempFilename), or /tmp/httest/ on Linux (matches the container e2e fixtures).
-            format!(
-                r#"set tIsWin=($zcvt($system.Version.GetOS(),"U")="WINDOWS")
-set utRoot=$select(tIsWin:##class(%File).NormalizeDirectory("httest",##class(%File).GetDirectory(##class(%File).TempFilename())),1:"/tmp/httest/")
-if '##class(%File).DirectoryExists(utRoot) {{ do ##class(%File).CreateDirectoryChain(utRoot) }}
-set pkgDir=##class(%File).NormalizeDirectory({pattern},utRoot)
-if '##class(%File).DirectoryExists(pkgDir) {{ do ##class(%File).CreateDirectoryChain(pkgDir) }}
-set ^UnitTestRoot=utRoot
-do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
-                token = correlation_token,
-                pattern = os_str_expr(&p.pattern),
-                flags = flags,
-            )
-        };
+        }
+        .to_string();
 
         // Capture the latest %UnitTest result-instance id BEFORE running, so afterwards we can read
         // back exactly the instance(s) THIS run produces. RunTest's verbose stdout is unreliable over
@@ -7051,145 +7043,183 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             .filter(|v| !v.is_empty())
             .is_some();
 
-        let run_output = if has_container {
-            // Docker exec: full filesystem access, captures terminal output from RunTest
-            //
-            // #576: `execute_for` owns this wait. It used to be wrapped in a second
-            // `tokio::time::timeout` of the SAME length, and the two raced: whichever fired first
-            // decided whether the typed arm below or the wrapper's own arm answered, so
-            // disabling the typed arm was invisible to every test. One owner, one path.
-            match iris.execute_for(&run_code, &namespace, timeout).await {
-                Err(e) => {
-                    // #576: the docker session got no reply inside the caller's wait, so the
-                    // suite may be running in it. "Unavailable" is the only reason to fall
-                    // through; starting it again over HTTP would run two copies against the
-                    // same production.
-                    if crate::iris::connection::run_may_still_be_going(&e) {
-                        self.record_call("iris_test", false);
-                        return run_may_still_be_going_timeout(&e.to_string());
-                    }
-                    // Docker exec unavailable — fall through to HTTP
-                    match tokio::time::timeout(
-                        timeout,
-                        iris.execute_via_generator_for(
-                            &run_code,
-                            &namespace,
-                            client,
-                            Some(timeout),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(out)) => out,
-                        Err(_) => {
+        let run_output = loop {
+            // Run tests via execute_via_generator (HTTP path).
+            // After RunTest completes, the ^UnitTest.Result global IS persisted.
+            // This used to be explained by "globals bypass the objectgenerator transaction
+            // boundary". That explanation is dead: user code has not run at compile time since
+            // build_exec_class moved it into RunUser(), and `write $TLEVEL` through this path
+            // reports 0 on 2026.1 — there is no enclosing transaction to bypass.
+            let run_code = if is_class_pattern {
+                build_class_test_run_code(&p.pattern, &flags, &correlation_token)
+            } else {
+                // Directory path: set ^UnitTestRoot and pre-create the pattern subdirectory.
+                // ^UnitTestRoot is platform-aware: a portable temp dir on Windows (mgr/Temp via
+                // %File.TempFilename), or /tmp/httest/ on Linux (matches the container e2e fixtures).
+                format!(
+                    r#"set tIsWin=($zcvt($system.Version.GetOS(),"U")="WINDOWS")
+set utRoot=$select(tIsWin:##class(%File).NormalizeDirectory("httest",##class(%File).GetDirectory(##class(%File).TempFilename())),1:"/tmp/httest/")
+if '##class(%File).DirectoryExists(utRoot) {{ do ##class(%File).CreateDirectoryChain(utRoot) }}
+set pkgDir=##class(%File).NormalizeDirectory({pattern},utRoot)
+if '##class(%File).DirectoryExists(pkgDir) {{ do ##class(%File).CreateDirectoryChain(pkgDir) }}
+set ^UnitTestRoot=utRoot
+do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
+                    token = correlation_token,
+                    pattern = os_str_expr(&p.pattern),
+                    flags = flags,
+                )
+            };
+
+            let run_output = if has_container {
+                // Docker exec: full filesystem access, captures terminal output from RunTest
+                //
+                // #576: `execute_for` owns this wait. It used to be wrapped in a second
+                // `tokio::time::timeout` of the SAME length, and the two raced: whichever fired first
+                // decided whether the typed arm below or the wrapper's own arm answered, so
+                // disabling the typed arm was invisible to every test. One owner, one path.
+                match iris.execute_for(&run_code, &namespace, timeout).await {
+                    Err(e) => {
+                        // #576: the docker session got no reply inside the caller's wait, so the
+                        // suite may be running in it. "Unavailable" is the only reason to fall
+                        // through; starting it again over HTTP would run two copies against the
+                        // same production.
+                        if crate::iris::connection::run_may_still_be_going(&e) {
                             self.record_call("iris_test", false);
-                            return run_may_still_be_going_timeout(&format!(
-                                "Test run timed out after {}s",
-                                p.timeout
-                            ));
+                            return run_may_still_be_going_timeout(&e.to_string());
                         }
-                        Ok(Err(e)) => {
-                            // #101/#102: the HTTP leg's error was discarded here, so a wrong
-                            // password and a mistyped namespace both answered DOCKER_REQUIRED
-                            // — naming an env var with no bearing on either problem.
-                            self.record_call("iris_test", false);
-                            // #576: no reply to the call that runs the suite is not "unreachable".
-                            if crate::iris::connection::run_may_still_be_going(&e) {
-                                return run_may_still_be_going_timeout(&e.to_string());
-                            }
-                            if let Some(missing) = interop::namespace_missing_error_for(
-                                &iris,
-                                client,
+                        // Docker exec unavailable — fall through to HTTP
+                        match tokio::time::timeout(
+                            timeout,
+                            iris.execute_via_generator_for(
+                                &run_code,
                                 &namespace,
-                                "No tests were run.",
-                                &e,
-                            )
-                            .await
-                            {
-                                return missing;
+                                client,
+                                Some(timeout),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(out)) => out,
+                            Err(_) => {
+                                self.record_call("iris_test", false);
+                                return run_may_still_be_going_timeout(&format!(
+                                    "Test run timed out after {}s",
+                                    p.timeout
+                                ));
                             }
-                            let msg = e.to_string();
-                            // #390, same missing distinction as `iris_execute`: IRIS answered and
-                            // reported this itself, so Docker is not the remedy and
-                            // DOCKER_REQUIRED_HINT's "verify /api/atelier" is the wrong advice for
-                            // a leg that answered 200. Wired here in the same change deliberately
-                            // — a second copy of this path that quietly kept the old behaviour
-                            // would look MORE trustworthy for having a working sibling.
-                            // No frame gate here, unlike `iris_execute`: on THIS path the docker
-                            // leg was tried FIRST and already failed, so there is no second
-                            // opinion left to fall through to — a server-capture `<MAXSTRING>`
-                            // included. All that is left to decide is the label, and IRIS's own
-                            // verdict is the honest one.
-                            if crate::iris::connection::iris_reported(&e).is_some() {
-                                return envelope::fail("IRIS_RUNTIME_ERROR", &msg);
+                            Ok(Err(e)) => {
+                                // #101/#102: the HTTP leg's error was discarded here, so a wrong
+                                // password and a mistyped namespace both answered DOCKER_REQUIRED
+                                // — naming an env var with no bearing on either problem.
+                                self.record_call("iris_test", false);
+                                // #576: no reply to the call that runs the suite is not "unreachable".
+                                if crate::iris::connection::run_may_still_be_going(&e) {
+                                    return run_may_still_be_going_timeout(&e.to_string());
+                                }
+                                if let Some(missing) = interop::namespace_missing_error_for(
+                                    &iris,
+                                    client,
+                                    &namespace,
+                                    "No tests were run.",
+                                    &e,
+                                )
+                                .await
+                                {
+                                    return missing;
+                                }
+                                let msg = e.to_string();
+                                // #390, same missing distinction as `iris_execute`: IRIS answered and
+                                // reported this itself, so Docker is not the remedy and
+                                // DOCKER_REQUIRED_HINT's "verify /api/atelier" is the wrong advice for
+                                // a leg that answered 200. Wired here in the same change deliberately
+                                // — a second copy of this path that quietly kept the old behaviour
+                                // would look MORE trustworthy for having a working sibling.
+                                // No frame gate here, unlike `iris_execute`: on THIS path the docker
+                                // leg was tried FIRST and already failed, so there is no second
+                                // opinion left to fall through to — a server-capture `<MAXSTRING>`
+                                // included. All that is left to decide is the label, and IRIS's own
+                                // verdict is the honest one.
+                                if crate::iris::connection::iris_reported(&e).is_some() {
+                                    return envelope::fail("IRIS_RUNTIME_ERROR", &msg);
+                                }
+                                let code = interop::classify_iris_error_or(&msg, "DOCKER_REQUIRED");
+                                let text = if code == "DOCKER_REQUIRED" {
+                                    format!("iris_test: IRIS_CONTAINER set but docker exec failed and HTTP fallback also failed: {msg}.{DOCKER_REQUIRED_HINT}")
+                                } else {
+                                    format!("iris_test: docker exec failed and the HTTP fallback was rejected: {msg}")
+                                };
+                                return envelope::fail(code, &text);
                             }
-                            let code = interop::classify_iris_error_or(&msg, "DOCKER_REQUIRED");
-                            let text = if code == "DOCKER_REQUIRED" {
-                                format!("iris_test: IRIS_CONTAINER set but docker exec failed and HTTP fallback also failed: {msg}.{DOCKER_REQUIRED_HINT}")
-                            } else {
-                                format!("iris_test: docker exec failed and the HTTP fallback was rejected: {msg}")
-                            };
-                            return envelope::fail(code, &text);
                         }
                     }
+                    Ok(out) => {
+                        path_label = "docker";
+                        out
+                    }
                 }
-                Ok(out) => {
-                    path_label = "docker";
-                    out
+            } else {
+                // HTTP path: works for remote IRIS without docker
+                match tokio::time::timeout(
+                    timeout,
+                    iris.execute_via_generator_for(&run_code, &namespace, client, Some(timeout)),
+                )
+                .await
+                {
+                    Err(_) => {
+                        self.record_call("iris_test", false);
+                        return run_may_still_be_going_timeout(&format!(
+                            "Test run timed out after {}s",
+                            p.timeout
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        self.record_call("iris_test", false);
+                        // #576: see the docker arm above.
+                        if crate::iris::connection::run_may_still_be_going(&e) {
+                            return run_may_still_be_going_timeout(&e.to_string());
+                        }
+                        // #101: "PUT doc failed: HTTP 401 Unauthorized" is a credentials failure,
+                        // not a test-execution failure — three tools used to give one cause three
+                        // different codes. #102: and a 404 here is a mistyped namespace.
+                        if let Some(missing) = interop::namespace_missing_error_for(
+                            &iris,
+                            client,
+                            &namespace,
+                            "No tests were run.",
+                            &e,
+                        )
+                        .await
+                        {
+                            return missing;
+                        }
+                        let msg = e.to_string();
+                        // #390's sibling, which the first pass left behind: this tool has TWO
+                        // `execute_via_generator` `Err` arms and only the docker one was wired, so the
+                        // identical cause answered TEST_EXECUTION_ERROR or IRIS_RUNTIME_ERROR
+                        // depending on whether IRIS_CONTAINER happened to be set — a caller branching
+                        // on `error_code` was reading the configuration, not the cause. There is no
+                        // docker leg on this arm to fall through to, so no frame gate either.
+                        if crate::iris::connection::iris_reported(&e).is_some() {
+                            return envelope::fail("IRIS_RUNTIME_ERROR", &msg);
+                        }
+                        return envelope::fail(
+                            interop::classify_iris_error_or(&msg, ERR_TEST_EXECUTION_ERROR),
+                            &msg,
+                        );
+                    }
+                    Ok(Ok(out)) => out,
                 }
+            };
+            // I-1 (iris-legacy-kit#12): IRIS 2018.1 and Caché 2018.1 know no `/verbose` qualifier
+            // and refuse the whole run before any test starts (`ERROR #5001: qualifier '/verbose'
+            // does not exist`), so nothing was run. Their default output is already the one the
+            // stdout fallback reads, so the run goes again without it; newer versions never get here.
+            if flags.contains("/verbose") && verbose_qualifier_refused(&run_output) {
+                tracing::info!("iris_test: this IRIS refused /verbose; running again without it");
+                flags = flags.replace("/verbose=1", "");
+                continue;
             }
-        } else {
-            // HTTP path: works for remote IRIS without docker
-            match tokio::time::timeout(
-                timeout,
-                iris.execute_via_generator_for(&run_code, &namespace, client, Some(timeout)),
-            )
-            .await
-            {
-                Err(_) => {
-                    self.record_call("iris_test", false);
-                    return run_may_still_be_going_timeout(&format!(
-                        "Test run timed out after {}s",
-                        p.timeout
-                    ));
-                }
-                Ok(Err(e)) => {
-                    self.record_call("iris_test", false);
-                    // #576: see the docker arm above.
-                    if crate::iris::connection::run_may_still_be_going(&e) {
-                        return run_may_still_be_going_timeout(&e.to_string());
-                    }
-                    // #101: "PUT doc failed: HTTP 401 Unauthorized" is a credentials failure,
-                    // not a test-execution failure — three tools used to give one cause three
-                    // different codes. #102: and a 404 here is a mistyped namespace.
-                    if let Some(missing) = interop::namespace_missing_error_for(
-                        &iris,
-                        client,
-                        &namespace,
-                        "No tests were run.",
-                        &e,
-                    )
-                    .await
-                    {
-                        return missing;
-                    }
-                    let msg = e.to_string();
-                    // #390's sibling, which the first pass left behind: this tool has TWO
-                    // `execute_via_generator` `Err` arms and only the docker one was wired, so the
-                    // identical cause answered TEST_EXECUTION_ERROR or IRIS_RUNTIME_ERROR
-                    // depending on whether IRIS_CONTAINER happened to be set — a caller branching
-                    // on `error_code` was reading the configuration, not the cause. There is no
-                    // docker leg on this arm to fall through to, so no frame gate either.
-                    if crate::iris::connection::iris_reported(&e).is_some() {
-                        return envelope::fail("IRIS_RUNTIME_ERROR", &msg);
-                    }
-                    return envelope::fail(
-                        interop::classify_iris_error_or(&msg, ERR_TEST_EXECUTION_ERROR),
-                        &msg,
-                    );
-                }
-                Ok(Ok(out)) => out,
-            }
+            break run_output;
         };
         // Parse RunTest stdout to build structured results.
         // IRIS RunTest output format (per-method lines):
@@ -7384,11 +7414,38 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             // is already right. If it NAMES a compiled class, no pattern could have helped —
             // the class is what exposed no runnable test, and saying otherwise sent callers
             // round a loop whose only suggestion was the input they had just sent.
+            // I-2 (iris-legacy-kit#13): what IRIS itself printed. A class that looks runnable
+            // yet ran nothing was told to fix itself ("check OnBeforeAllTests/%OnNew") while
+            // IRIS had named the cause, e.g. a qualifier it does not know.
+            let iris_errors = iris_error_lines(&run_output);
             if is_class_pattern {
                 if let Some(shape) =
                     probe_test_class_shape(&iris, &namespace, client, &p.pattern).await
                 {
                     let (cause, hint) = no_runnable_tests_cause(&shape, &namespace);
+                    if cause == "UNKNOWN" && !iris_errors.is_empty() {
+                        return envelope::fail_with(
+                            "IRIS_RUNTIME_ERROR",
+                            &format!(
+                                "No test ran: IRIS refused the run of '{}' in namespace '{}': {}",
+                                shape.class,
+                                namespace,
+                                iris_errors.join(" | ")
+                            ),
+                            serde_json::json!({
+                                "hint": "The test class looks runnable; IRIS reported the error \
+                                         above while starting the run, so read it before editing \
+                                         the class. An unknown qualifier or a missing class is a \
+                                         difference in this IRIS version or setup, not in the \
+                                         class.",
+                                "iris_errors": iris_errors,
+                                "class": shape.class,
+                                "pattern": p.pattern,
+                                "namespace": namespace,
+                                "path": path_label,
+                            }),
+                        );
+                    }
                     return envelope::fail_with(
                         ERR_NO_RUNNABLE_TESTS,
                         &format!(
@@ -7410,6 +7467,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                             // is exactly the field a naive green-check reaches for, and it reads
                             // as a passing run. `success:false` + `error_code` is the contract.
                             "path": path_label,
+                            "iris_errors": iris_errors,
                         }),
                     );
                 }
@@ -7470,6 +7528,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     // shaped like a zeroed scoreboard.
                     "path": path_label,
                     "source": "stdout_parse",
+                    "iris_errors": iris_errors,
                 }),
             );
         }
@@ -8317,6 +8376,30 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 // "verify /api/atelier" for a leg that answered HTTP 200 with the diagnosis in it.
                 if let Some(text) = deferred_iris_verdict.as_deref() {
                     return iris_reported_envelope(text, &namespace, redirect_hint, true);
+                }
+                // iris-legacy-kit#14: a 503 on the HTTP path is the cause, whatever the docker
+                // leg says. A Caché out of licence units answered every call with 503, and this
+                // reported "IRIS_CONTAINER is not set for docker exec fallback".
+                if let Some(code) = envelope::unavailable_error_code(&http_leg_error) {
+                    let docker_leg = if msg == "DOCKER_REQUIRED" {
+                        "IRIS_CONTAINER is not set".to_string()
+                    } else {
+                        msg.clone()
+                    };
+                    return envelope::fail(
+                        code,
+                        &format!(
+                            "iris_execute: IRIS declined the HTTP path ({http_leg_error}), and the \
+                             docker exec fallback did not run the code either ({docker_leg})."
+                        ),
+                    );
+                }
+                // I-3: the container's terminal asked for a user name, so docker ran nothing.
+                if msg.starts_with(crate::iris::connection::DOCKER_LOGIN_REQUIRED) {
+                    return envelope::fail(
+                        "DOCKER_LOGIN_REQUIRED",
+                        &format!("iris_execute: HTTP execution failed ({http_leg_error}); {msg}"),
+                    );
                 }
                 if msg == "DOCKER_REQUIRED" {
                     // #101: both legs have now failed. If the HTTP leg was an auth refusal,
@@ -10516,7 +10599,7 @@ Methods:
     }
 
     #[tool(
-        description = "Discover IRIS namespace contents. what=documents lists all docs, what=modified lists recently changed, what=namespace returns config, what=metadata returns IRIS version, what=jobs lists active jobs, what=csp_apps lists CSP apps, what=csp_debug returns debug ID, what=sa_schema returns SQL Analytics schema."
+        description = "Discover IRIS namespace contents. what=documents lists all docs, what=modified is refused (Atelier needs database hashes this tool does not take), what=namespace returns config, what=metadata returns IRIS version, what=jobs lists the instance's active jobs, what=csp_apps lists the namespace's web applications, what=csp_debug returns debug ID, what=sa_schema returns SQL Analytics schema."
     )]
     async fn iris_info(
         &self,
@@ -15986,7 +16069,10 @@ mod get_wrapper_tests {
 
 #[cfg(test)]
 mod no_runnable_tests_tests {
-    use super::{no_runnable_tests_cause, no_tests_found_guidance, TestClassShape};
+    use super::{
+        iris_error_lines, no_runnable_tests_cause, no_tests_found_guidance,
+        verbose_qualifier_refused, TestClassShape,
+    };
 
     fn shape(super_chain: &str, production: &str, methods: u64) -> TestClassShape {
         TestClassShape {
@@ -16030,6 +16116,35 @@ mod no_runnable_tests_tests {
         let cands = vec!["Wk47.Tests.SmokeTest".to_string()];
         let (_, dym) = no_tests_found_guidance("Wk47.Tests", "APP", &cands, false);
         assert_eq!(dym, vec!["Wk47.Tests.SmokeTest".to_string()]);
+    }
+
+    /// I-1 (iris-legacy-kit#12): IRIS 2018.1.2's answer to `/verbose=1/nodelete/noload`, captured
+    /// from `DebugRunTestCase` in a terminal.
+    const REFUSED_VERBOSE: &str = "\nERROR #5001: qualifier '/verbose' does not exist\nERROR #5001: qualifier '/verbose' does not exist\n";
+
+    #[test]
+    fn a_refused_verbose_qualifier_is_recognised() {
+        assert!(verbose_qualifier_refused(REFUSED_VERBOSE));
+        // Control: other #5001s, and a run that merely mentions the word, are not it.
+        assert!(!verbose_qualifier_refused(
+            "ERROR #5001: Parameter PRODUCTION must be specified"
+        ));
+        assert!(!verbose_qualifier_refused("  TestVerbose() passed\n"));
+    }
+
+    /// I-2 (iris-legacy-kit#13): IRIS's own words, each once, without the runner's marker.
+    #[test]
+    fn iris_error_lines_are_read_from_the_run_output() {
+        assert_eq!(
+            iris_error_lines(REFUSED_VERBOSE),
+            vec!["ERROR #5001: qualifier '/verbose' does not exist".to_string()]
+        );
+        let run = "  (root) begins ...\nLogStateStatus:0:RunOneTest: ERROR #5653: Compiled class 'No.Such.Class' does not exist  <<==== **FAILED**\n";
+        assert_eq!(
+            iris_error_lines(run),
+            vec!["ERROR #5653: Compiled class 'No.Such.Class' does not exist".to_string()]
+        );
+        assert!(iris_error_lines("  TestA() passed\nERROR #: no number\n").is_empty());
     }
 
     /// #66 made a plain %UnitTest.TestCase class runnable, so its superclass is no longer

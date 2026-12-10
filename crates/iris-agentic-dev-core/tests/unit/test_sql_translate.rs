@@ -41,8 +41,9 @@ fn test_select_into_single_var() {
         "should contain %Execute"
     );
     assert!(
-        r.translated_code.contains("%Get(\"Name\")"),
-        "should contain %Get(\"Name\")"
+        r.translated_code.contains("set name = sqlrs1.%GetData(1)"),
+        "the INTO variable binds to column 1: {}",
+        r.translated_code
     );
     assert!(
         r.translated_code.contains("set name = "),
@@ -62,8 +63,8 @@ fn test_select_into_multiple_vars() {
     let code = "&sql(SELECT Name, Description INTO :nm, :desc FROM MyApp.Table WHERE ID = :id)";
     let r = translate_sql_macros(code);
     assert!(r.found);
-    assert!(r.translated_code.contains("%Get(\"Name\")"));
-    assert!(r.translated_code.contains("%Get(\"Description\")"));
+    assert!(r.translated_code.contains("set nm = sqlrs1.%GetData(1)"));
+    assert!(r.translated_code.contains("set desc = sqlrs1.%GetData(2)"));
     assert!(r.translated_code.contains("set nm = "));
     assert!(r.translated_code.contains("set desc = "));
 }
@@ -310,16 +311,45 @@ fn test_nested_parens_correct_boundary() {
     );
 }
 
-// ── T018: Column alias — %Get uses alias ─────────────────────────────────────
+// ── T018: INTO binds by position, alias or not ───────────────────────────────
 
 #[test]
-fn test_column_alias_uses_alias() {
+fn test_column_alias_binds_by_position() {
     let code = "&sql(SELECT Name AS nm INTO :nm FROM foo WHERE ID = :id)";
     let r = translate_sql_macros(code);
     assert!(r.found);
     assert!(
-        r.translated_code.contains("%Get(\"nm\")"),
-        "should use alias 'nm' not original column name"
+        r.translated_code.contains("set nm = sqlrs1.%GetData(1)"),
+        "{}",
+        r.translated_code
+    );
+    assert!(
+        r.translated_code.contains("SELECT Name AS nm FROM foo"),
+        "the alias still reaches IRIS: {}",
+        r.translated_code
+    );
+}
+
+/// I-5 (iris-legacy-kit, Caché 2018.1 work): a column without a name of its own — an aggregate, an
+/// expression, a function — was read with `%Get("count(*)")`, which raises <PROPERTY DOES NOT
+/// EXIST> on every IRIS and Caché: IRIS names such a column Aggregate_1 or Expression_1.
+#[test]
+fn test_aggregates_and_expressions_bind_by_position() {
+    let code = "&sql(SELECT COUNT(*), MAX(Age), Name || '!' INTO :n, :oldest, :shout FROM foo)";
+    let r = translate_sql_macros(code);
+    assert!(r.found);
+    for (var, pos) in [("n", 1), ("oldest", 2), ("shout", 3)] {
+        assert!(
+            r.translated_code
+                .contains(&format!("set {var} = sqlrs1.%GetData({pos})")),
+            "{var} binds to column {pos}: {}",
+            r.translated_code
+        );
+    }
+    assert!(
+        !r.translated_code.contains("%Get(\""),
+        "no column is read by its text: {}",
+        r.translated_code
     );
 }
 
@@ -362,8 +392,8 @@ fn test_multi_column_translated_code_has_all_gets() {
     let code = "&sql(SELECT ColA, ColB INTO :a, :b FROM foo)";
     let r = translate_sql_macros(code);
     assert!(r.found);
-    assert!(r.translated_code.contains("%Get(\"ColA\")"));
-    assert!(r.translated_code.contains("%Get(\"ColB\")"));
+    assert!(r.translated_code.contains("set a = sqlrs1.%GetData(1)"));
+    assert!(r.translated_code.contains("set b = sqlrs1.%GetData(2)"));
 }
 
 #[test]
@@ -447,8 +477,8 @@ fn test_sc001_representative_patterns() {
             "alias" => {
                 assert!(r.found);
                 assert!(
-                    r.translated_code.contains("%Get(\"n\")"),
-                    "alias should be used for: {code}"
+                    r.translated_code.contains(".%GetData(1)"),
+                    "an aliased column binds by position for: {code}"
                 );
             }
             "multi" => {

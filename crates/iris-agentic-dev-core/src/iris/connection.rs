@@ -132,6 +132,50 @@ pub(crate) fn docker_exec_failure(exit_code: Option<i32>, stdout: &str) -> Optio
     })
 }
 
+/// The prefix of the error [`IrisConnection::execute_for`] returns when the terminal asked for a
+/// user name, for callers that name it in their envelope.
+pub const DOCKER_LOGIN_REQUIRED: &str = "DOCKER_LOGIN_REQUIRED";
+
+/// The containers whose terminal asked for a user name in this process, with the refusal: the
+/// docker leg is not tried again for them until the server restarts.
+static DOCKER_LOGIN_REFUSED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Did the terminal ask for a user name instead of running the code? (I-3, iris-legacy-kit,
+/// Caché 2018.1 work.)
+///
+/// `iris session` logs in by the OS user only where the terminal service allows OS
+/// authentication. Elsewhere — the 2018.1 container images, and most Caché installations — it
+/// prompts `Username:`, and the piped code is read as a user name and a password: `Access Denied`
+/// three times, the run's own lines consumed as credentials, and nothing run. The output was then
+/// parsed as the run's: iris_test answered NO_RUNNABLE_TESTS after 13 s. Measured on IRIS 2018.1.2:
+/// `Username: ` / `Password: ` / `Access Denied`, after the banner.
+///
+/// Read on the RAW output: a prompt before the first `Username:` means the session logged in, and
+/// the words are the run's own output.
+pub(crate) fn docker_login_refused(raw: &str) -> Option<String> {
+    let mut asked = false;
+    for line in raw.lines().map(str::trim) {
+        if is_bare_prompt_line(line) {
+            return None;
+        }
+        if line.starts_with("Username:") {
+            asked = true;
+            break;
+        }
+    }
+    if !asked || !raw.contains("Access Denied") {
+        return None;
+    }
+    Some(format!(
+        "{DOCKER_LOGIN_REQUIRED}: the container's terminal asked for a user name (it does not \
+         log in by the OS user), so docker exec ran NOTHING. Run over HTTP: remove `container` \
+         from .iris-agentic-dev.toml or unset IRIS_CONTAINER. Or allow OS authentication for the \
+         terminal service (%Service_Terminal; %Service_Console on Windows)."
+    ))
+}
+
 /// Whether a failed `execute_via_generator` attempt is worth repeating: a 5xx or a transport
 /// fault, never a 4xx and never a deterministic IRIS error.
 ///
@@ -726,7 +770,8 @@ impl IrisConnection {
 
     /// Probe this connection: fetch IRIS version, Atelier API level, and SystemMode.
     pub async fn probe(&mut self) {
-        let client = match Self::probe_client() {
+        let store = std::sync::Arc::new(crate::iris::csp_session::CspSessionStore::new());
+        let client = match Self::probe_client(store.clone()) {
             Ok(c) => c,
             Err(_) => return,
         };
@@ -766,8 +811,8 @@ impl IrisConnection {
         // One extra round-trip at startup; result cached for session lifetime.
         let mode = self.detect_system_mode(&client).await;
         self.system_mode = mode;
-        // The probe's client is dropped here; its session would stay open until it timed out.
-        self.end_session(&client).await;
+        // iris-legacy-kit#14: the probe's session is the server's session from here on.
+        self.keep_probe_session(&store, &client).await;
         tracing::info!(
             host = %self.base_url,
             version = ?self.version,
@@ -1385,6 +1430,15 @@ impl IrisConnection {
     ) -> anyhow::Result<String> {
         let container =
             std::env::var("IRIS_CONTAINER").map_err(|_| anyhow::anyhow!("DOCKER_REQUIRED"))?;
+        // I-3: a terminal that asked for a user name once asks every time, after the same wait
+        // (13 s per call measured on IRIS 2018.1.2): later calls fail at once.
+        if let Some(why) = DOCKER_LOGIN_REFUSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&container)
+        {
+            anyhow::bail!("{why}");
+        }
 
         use tokio::io::AsyncWriteExt;
 
@@ -1417,6 +1471,13 @@ impl IrisConnection {
         let raw = String::from_utf8_lossy(&output.stdout).to_string();
         let stripped = strip_iris_banner(&raw);
         if let Some(why) = docker_exec_failure(output.status.code(), &stripped) {
+            anyhow::bail!("{why}");
+        }
+        if let Some(why) = docker_login_refused(&raw) {
+            DOCKER_LOGIN_REFUSED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(container.clone(), why.clone());
             anyhow::bail!("{why}");
         }
         Ok(stripped)
@@ -1583,13 +1644,64 @@ impl IrisConnection {
     /// Short-timeout client used only for the startup probe — a down/unreachable IRIS
     /// should fail fast (5s connect / 10s total) instead of stalling startup for the
     /// 30s general-client timeout (issue #21, upstream #85).
-    pub fn probe_client() -> anyhow::Result<reqwest::Client> {
+    ///
+    /// Its cookies go to `store`, a store of the probe's own: the probe's requests share one CSP
+    /// session, which [`Self::keep_probe_session`] then hands over or ends. Not a shared store,
+    /// because IRIS reads `CSPSESSIONID` before the `Authorization` header: a probe sent with an
+    /// earlier session's cookie would ride on it, and a wrong password would read as accepted
+    /// (#101).
+    pub fn probe_client(
+        store: std::sync::Arc<crate::iris::csp_session::CspSessionStore>,
+    ) -> anyhow::Result<reqwest::Client> {
         Ok(reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
             .danger_accept_invalid_certs(tls_checks_off())
-            .cookie_store(true) // the probe's requests share one CSP session, which it then ends
+            .cookie_provider(store)
             .build()?)
+    }
+
+    /// iris-legacy-kit#14: one CSP session per server, from its first request to its exit.
+    ///
+    /// The probe used to end its session, and the server's first call then opened another: two
+    /// sessions per server start, both left open on Caché, which ignored the logout. A user's CSP
+    /// connections share one licence unit up to 25, so with one session per server, 25 servers or
+    /// subagents of one user on one workstation hold one unit, and none is held past their exit.
+    ///
+    /// The probe's session goes to the stores this connection's later calls use: the process's
+    /// shared store (the server's client, `hook post-edit`, `compile`) and the store of this
+    /// identity (the interop and admin handlers). Each ends it at exit, once. A store that already
+    /// holds a session for this application keeps its own (a re-probe after a config reload), and
+    /// when neither takes the probe's session the probe ends it, as it always did.
+    async fn keep_probe_session(
+        &self,
+        probe: &crate::iris::csp_session::CspSessionStore,
+        client: &reqwest::Client,
+    ) {
+        use crate::iris::csp_session;
+        let root = self.atelier_url("/");
+        if !probe.has_session_for(&root) {
+            return;
+        }
+        let mut kept = false;
+        for store in [
+            csp_session::shared_store(),
+            csp_session::store_for(&self.base_url, &self.username),
+        ] {
+            if !store.has_session_for(&root) {
+                probe.hand_over(&store);
+                kept = true;
+            }
+        }
+        if !kept {
+            // Not `end_session`: its `forget_everywhere` would also drop the sessions the other
+            // stores still hold, which then would never be logged out.
+            let url = self.atelier_url(&format!("/?{}", csp_session::LOGOUT_QUERY));
+            match client.get(&url).send().await {
+                Ok(resp) => tracing::debug!("probe's CSP session ended (HTTP {})", resp.status()),
+                Err(e) => tracing::debug!("could not end the probe's CSP session: {e}"),
+            }
+        }
     }
 
     /// The settings every Atelier client shares, before its cookie store is chosen.
@@ -1628,21 +1740,23 @@ impl IrisConnection {
             .build()?)
     }
 
-    /// End the CSP session that `client`'s cookie names, for a caller that is done with it: the
-    /// startup probe, and processes that live for one call (`hook post-edit`, `compile`).
+    /// End the CSP session that `client`'s cookie names, for a process that lives for one call
+    /// (`hook post-edit`, `compile`) and is done with it.
     ///
     /// #43 keeps ONE session for the life of a client. A process that exits leaves that session
     /// open until the web application's timeout (3600 s for `/api/atelier` by default), and with
     /// a licence that counts users every open session is a connection: up to
     /// `$SYSTEM.License.MaxConnections()` (25) share the user's unit, and past that the user
     /// takes one unit per connection. A hook run per edit therefore spent the licence in about
-    /// an hour of editing. `IRISLogout=end` ends the session at once.
+    /// an hour of editing. [`LOGOUT_QUERY`] ends the session at once, on IRIS and on Caché.
+    ///
+    /// [`LOGOUT_QUERY`]: crate::iris::csp_session::LOGOUT_QUERY
     ///
     /// IRIS answers the logout with a 401 and no body: that is its normal reply, and nothing is
     /// decided on it. Best effort, by design — a session this fails to end still times out on
     /// its own, so a failure here is logged, never reported as the caller's outcome.
     pub async fn end_session(&self, client: &reqwest::Client) {
-        let url = self.atelier_url("/?IRISLogout=end");
+        let url = self.atelier_url(&format!("/?{}", crate::iris::csp_session::LOGOUT_QUERY));
         match client.get(&url).send().await {
             Ok(resp) => {
                 tracing::debug!("CSP session ended (HTTP {})", resp.status());
@@ -1973,6 +2087,24 @@ mod system_mode_tests {
     use super::*;
 
     // ── strip_iris_banner (issue #20, upstream 37fdc95) ──────────────────────
+    /// I-3: the 2018.1 image's terminal, captured with piped code: the banner, then three
+    /// refused logins.
+    #[test]
+    fn a_terminal_login_prompt_is_a_refusal_not_output() {
+        let raw = "\nNode: 805adad793dd, Instance: IRIS\n\nUsername: \nPassword: \nAccess Denied\n\nUsername: \nPassword: \nAccess Denied\n\nUsername: \nAccess Denied\n";
+        let why = docker_login_refused(raw).expect("a refusal");
+        assert!(why.starts_with(DOCKER_LOGIN_REQUIRED), "{why}");
+        assert!(why.contains("ran NOTHING"), "{why}");
+    }
+
+    #[test]
+    fn output_that_mentions_a_login_is_still_output() {
+        // A run whose own output names the words, after the prompt: not a refusal.
+        let raw = "\nUSER>\nUsername: alice\nAccess Denied for bob\n\nUSER>\n";
+        assert_eq!(docker_login_refused(raw), None);
+        assert_eq!(docker_login_refused(""), None);
+    }
+
     #[test]
     fn strip_iris_banner_removes_node_instance_line() {
         // IRIS 2026.2+ prints this on every `iris session` connect. Its embedded ':'
