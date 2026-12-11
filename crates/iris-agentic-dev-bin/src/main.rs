@@ -39,6 +39,8 @@ enum Commands {
     Init(cmd::init::InitCommand),
     /// Install packages from iris-agentic-dev.toml
     Install(cmd::install::InstallCommand),
+    /// Bring local copies in step with the namespace (iris-legacy-kit source-control modes)
+    Sync(cmd::sync::SyncCommand),
     // #86: any other leading token is a plugin invocation — `iris-interop-dev <name> [args…]`
     // execs `iris-agentic-dev-<name>` from PATH. Declaring this variant is what turns on clap's
     // allow_external_subcommands; without it clap exits 2 with "unrecognized subcommand" and the
@@ -217,6 +219,7 @@ async fn run() -> Result<()> {
         Some(Commands::Hook(cmd)) => cmd.run().await,
         Some(Commands::Init(cmd)) => cmd.run().await,
         Some(Commands::Install(cmd)) => cmd.run().await,
+        Some(Commands::Sync(cmd)) => cmd.run().await,
         Some(Commands::External(argv)) => {
             // clap always puts the command name first; stay defensive rather than index.
             let Some((name, rest)) = argv.split_first() else {

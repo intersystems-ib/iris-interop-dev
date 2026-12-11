@@ -46,7 +46,9 @@ async fn mount_compile(server: &MockServer, resp: ResponseTemplate) {
 }
 
 fn ok_envelope() -> serde_json::Value {
-    serde_json::json!({"status": {"errors": []}, "console": [], "result": {}})
+    // `result.status` is "" when a PUT stored the document: a real Atelier PUT always carries it,
+    // and the hook now reads it (#417, the #566 shape).
+    serde_json::json!({"status": {"errors": []}, "console": [], "result": {"status": ""}})
 }
 
 /// The request log, in arrival order, as `METHOD path`.
@@ -360,5 +362,47 @@ async fn the_namespace_comes_from_the_connection_not_from_a_default() {
     assert!(
         !t.iter().any(|p| p.contains("/USER/")),
         "nothing may be sent to a default namespace the connection never named, got {t:?}"
+    );
+}
+
+/// #417: a server-side source-control hook that refuses the save (OnBeforeSave), byte for byte as
+/// IRIS 2026.1 answered it: HTTP 200, `status.errors` EMPTY, the refusal in `result.status`. The
+/// hook read `status.errors` only, compiled the copy IRIS already held, and said "no errors".
+#[tokio::test]
+async fn a_source_control_hook_refusal_is_not_a_clean_compile() {
+    let server = MockServer::start().await;
+    let refusal = "ERROR #5001: probe hook: OM.API.CUSTOMER.CLS is not checked out";
+    mount_put(
+        &server,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": {"errors": [], "summary": ""},
+            "console": ["", refusal],
+            "result": {"name": DOC, "db": "", "ts": "", "cat": "CLS", "enc": false,
+                       "content": "", "status": refusal}
+        })),
+    )
+    .await;
+    mount_compile(
+        &server,
+        ResponseTemplate::new(200).set_body_json(ok_envelope()),
+    )
+    .await;
+    match run(&server).await {
+        HookVerdict::CouldNotTell { why, .. } => {
+            assert!(
+                why.contains("not checked out"),
+                "the reason is IRIS's: {why}"
+            );
+            assert!(
+                why.contains("iris_source_control"),
+                "and names the way out: {why}"
+            );
+        }
+        other => panic!("a refused save cannot be a clean compile, got {other:?}"),
+    }
+    let t = trail(&server).await;
+    assert!(
+        !t.iter().any(|r| r.contains("action/compile")),
+        "no compile may follow a refusal. Saw {t:?}"
     );
 }

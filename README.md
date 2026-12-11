@@ -349,6 +349,7 @@ IRIS_TOOLSET=routines iris-interop-dev mcp
 | `IRIS_STRICT_READ_ONLY` | _(unset)_ | As above, and additionally refuses the tools that answer by PUT/compile/delete of a scratch class in `IrisDevTmp` — `iris_table_info`, `iris_production_diff`, `iris_message_body`, the `hl7_schema_*` pair and the rest of `GENERATOR_WRITE_TOOLS`. They are read-only in intent but the data they read has no SQL projection to reach it through, so strict is the level for an instance that must not be written at all. Those tools are also absent from the advertised list. Wins over `IRIS_SOFT_READ_ONLY` if both are set. Set to `1` |
 | `IRIS_BLOCK_CODEGEN` | _(unset)_ | Refuse an `iris_doc` put whose class declares `CodeMode = objectgenerator`. Off by default: a generator grants no capability `iris_execute` does not already have on a write-allowed connection, and on a Live one `IRIS_ALLOW_PROD` already governs the write. Turn it on where a *later* compile, by *another* identity, is the thing you are protecting. The methods are named in `compile_time_methods` on every put either way |
 | `IRIS_DISCOVERY_RETRY_SECS` | `15` | Minimum gap between lazy re-probes when a session has no connection. A session started before IRIS was ready heals on a later tool call instead of answering `IRIS_UNREACHABLE` for its lifetime |
+| `IRIS_INTEROP_SCM` | `files` | Source-control model: `files` (the files are the truth; uploads overwrite) or `ccr` (the namespace is the truth; `iris_doc` put is checked against the version this session read). A `.claude/iis-scm` file containing `ccr` does the same in a folder Claude Code does not trust yet. The iris-interop-skills hooks read the same switch. See [Working under source control in the namespace](#working-under-source-control-in-the-namespace) |
 | `OBJECTSCRIPT_WORKSPACE` | `$PWD` | Workspace root for `.iris-agentic-dev.toml` lookup |
 | `OBJECTSCRIPT_SKILLMCP_NAMESPACE` | _(connection namespace)_ | Namespace holding the `^SKILLS` / `^KBCHUNKS` registry (baseline toolset). Defaults to the connection namespace (`IRIS_NAMESPACE` / `--namespace`); set it only to centralise the registry in one namespace |
 
@@ -379,6 +380,82 @@ global map, and a bootstrap for Docker or an existing development instance. Inst
 claude plugin marketplace add intersystems-ib/iris-legacy-kit --scope project
 claude plugin install iris-legacy@iris-legacy-kit --scope project
 ```
+
+## Working under source control in the namespace
+
+Where source control lives in IRIS rather than in git on the client, the namespace is the truth
+and a local file is at best a copy. That covers server-side source-control hooks (a
+`%Studio.SourceControl` subclass set for the namespace) and CCR, InterSystems' change control,
+whose hooks (`%Studio.SourceControl.ISC`) export each saved item and queue it for a CCR. Every
+write this server makes goes through Atelier, which runs the namespace's hooks (`OnBeforeSave`,
+`OnAfterSave`), so the hooks see each save. A save a hook refuses is reported as refused, with the
+hook's reason, by `iris_doc` and by `hook post-edit`. IRIS signals that refusal with HTTP 200 and
+the reason in `result.status`, so a check of the HTTP code alone would miss it.
+
+### What `IRIS_INTEROP_SCM=ccr` changes
+
+- **`iris_doc` put no longer overwrites blindly.** It names the version this session last read or
+  wrote (`If-None-Match`) instead of sending `?ignoreConflict=1`. When IRIS holds another version,
+  because someone saved it in the meantime, the put is refused with `DOC_CONFLICT` and IRIS keeps
+  that version. A document this session never read is refused the same way when it exists, and
+  created when it does not. The way out is always `iris_doc get` → apply the change to that
+  version → put. Compiling does not move the version, so `put` → `iris_compile` → `put` goes
+  through.
+- **`check_config` reports `scm_mode`**, plus `scm_mode_warning` for a setting that is not a mode
+  (it falls back to `files`, which keeps the checks it already had).
+- The iris-interop-skills hooks switch from "files first" to "read before put" on the same setting.
+
+Set it where both halves see it: `{"env": {"IRIS_INTEROP_SCM": "ccr"}}` in the project's
+`.claude/settings.json` reaches the hooks and the MCP server Claude Code starts, once the folder is
+trusted. A `.claude/iis-scm` file containing `ccr` also works before then. The `env` block of an
+MCP server in `.mcp.json` reaches only the server, never the hooks.
+
+### Working under CCR
+
+1. **Connect as the developer's own IRIS user**, not a shared account: check-outs, the
+   uncommitted queue and the CCR record are attributed to it. Point at the **BASE** namespace and
+   pass `namespace=` on every call.
+2. **The edit loop:** `iris_source_control action=checkout` → `iris_doc get` → edit →
+   `iris_doc put` → `iris_compile` → `iris_doc get` again (the hook may have added
+   `Parameter SrcVer`). Release what you did not change with
+   `iris_source_control action=execute action_id=%UndoCheckout`.
+3. **What the CCR menu allows through `iris_source_control`**, measured on a connected BASE by the
+   iris-interop-skills `ccr-workflow` skill:
+
+   | Menu item | Through `iris_source_control` |
+   |---|---|
+   | `%CheckOut`, `%UndoCheckout`, `%AddToSourceControl`, `%GetLatest` | Works (`checkout` / `execute`), answering the yes/no dialog |
+   | `%CheckIn`, `CommitChanges`, `CCRControls`, `Diff`, `TakeOwnership` | A page in the CCR UI: use the UI |
+   | `%Disconnect`, `%Reconnect` | Run at once: never by an agent |
+
+4. **Connected BASE:** without a valid Perforce ticket for the IRIS user, a check-out comes back as
+   a CCR login page. Log in through the source-control menu first. `IRIS_SCM_ALLOW_CHECKIN` stays
+   off.
+5. **Not done by this server:** bundle, upload, CCR state transitions and peer review stay with
+   the people in the CCR UI.
+
+### A local copy kept in step (the legacy kit)
+
+The [legacy kit](#the-legacy-kit) edits files, so with IRIS as the truth it keeps a local copy in
+step with the namespace through three commands. Each one records, in a sync store (a JSON file),
+the IRIS version each copy came from:
+
+- `iris-interop-dev sync --sync-store P --dir src [--match GLOB] [--exclude GLOB] [--check]`
+  writes a copy of each source document that has none, and refreshes a copy whose IRIS version
+  moved. A copy that differs from IRIS (edits that never reached it) gets IRIS's version, and its
+  text goes to `iris-legacy-conflicts/yours/` beside the store. It deletes nothing, and leaves out `%` documents,
+  generated ones and the InterSystems libraries an interop or health namespace maps in (`Ens*`,
+  `HS.*`, …; `--include-libraries` keeps them).
+- `hook pre-edit --sync-store P` (a `PreToolUse` hook) makes an edit start from IRIS's version: a
+  copy IRIS changed is refreshed, and the edit is blocked once so it is redone on the new text.
+  Local edits that never reached IRIS are set aside the same way as on a sync.
+- `hook post-edit --sync-store P --truth iris|files` saves checked against the recorded version.
+  With `--truth iris`, when IRIS changed in the meantime the file gets IRIS's version and the edit
+  goes to `iris-legacy-conflicts/yours/`, to be re-applied: nobody's change is lost, and nothing
+  unmerged can be saved over a colleague's. The file also gets back what a hook changed on save.
+  With `--truth files` (git on the client, on a shared instance), the first upload of a file
+  overwrites and each later one is checked: a conflict keeps the edit in the file and puts IRIS's
+  version in `iris-legacy-conflicts/`. Saving again is the decision to overwrite it.
 
 ---
 
@@ -469,6 +546,9 @@ Verbose HTTP logging: `iris-interop-dev mcp --verbose 2>debug.log`.
 ```bash
 iris-interop-dev mcp                     # Start the MCP server
 iris-interop-dev compile MyApp.Foo.cls   # Compile from the terminal
+iris-interop-dev hook post-edit          # Claude Code PostToolUse hook: upload, compile, report
+iris-interop-dev hook pre-edit --sync-store P   # PreToolUse hook: edit from IRIS's version
+iris-interop-dev sync --sync-store P     # Bring local copies in step with the namespace
 iris-interop-dev init                    # Generate .iris-agentic-dev.toml from running containers
 iris-interop-dev --version               # Print version
 ```

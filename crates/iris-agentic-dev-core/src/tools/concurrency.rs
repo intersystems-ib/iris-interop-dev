@@ -50,12 +50,23 @@ pub(crate) async fn send_with_retry(
     make_req: impl Fn() -> reqwest::RequestBuilder,
     retry_on_400: bool,
 ) -> reqwest::Result<reqwest::Response> {
+    send_with_retry_on(make_req, retry_on_400, true).await
+}
+
+/// [`send_with_retry`], with the 409 retry optional: a conflict-checked write (#417) gets 409 as
+/// its answer ("IRIS holds another version"), which no retry changes.
+pub(crate) async fn send_with_retry_on(
+    make_req: impl Fn() -> reqwest::RequestBuilder,
+    retry_on_400: bool,
+    retry_on_409: bool,
+) -> reqwest::Result<reqwest::Response> {
     let mut attempt: u32 = 1;
     loop {
         match make_req().send().await {
             Ok(resp) => {
                 let s = resp.status().as_u16();
-                let transient = matches!(s, 409 | 423) || (retry_on_400 && s == 400);
+                let transient =
+                    s == 423 || (retry_on_409 && s == 409) || (retry_on_400 && s == 400);
                 if transient && attempt < MAX_ATTEMPTS {
                     tokio::time::sleep(backoff(attempt)).await;
                     attempt += 1;

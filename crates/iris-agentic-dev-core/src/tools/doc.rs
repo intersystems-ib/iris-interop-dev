@@ -815,6 +815,7 @@ async fn handle_get(
                         ok_count += 1;
                         let body: serde_json::Value = resp.json().await.unwrap_or_default();
                         let content = doc_content_to_string(&body);
+                        remember_version(iris, &namespace, &name, &doc_version(&body));
                         serde_json::json!({"name": name, "content": content})
                     }
                     Ok(resp) => {
@@ -966,10 +967,10 @@ async fn handle_get(
 
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     let content = doc_content_to_string(&body);
-    let ts = body["result"]["content"][0]["ts"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    // #417: the version is `result.ts`. This read `result.content[0].ts`, and `content` is the
+    // array of LINES, so `timestamp` came back empty on every get.
+    let ts = doc_version(&body);
+    remember_version(iris, &namespace, name, &ts);
 
     // #430 item 1: the view transforms, in the only order that works. `strip_license` runs on the
     // raw text because its `/* */` must still be the first thing in the string; the skeleton banner
@@ -2323,6 +2324,98 @@ pub fn classify_document_write(put_body: &serde_json::Value) -> DocumentWrite {
     }
 }
 
+/// A document's IRIS version in an Atelier `/doc` answer (GET, PUT, or a 409's server copy).
+fn doc_version(body: &serde_json::Value) -> String {
+    body["result"]["ts"].as_str().unwrap_or("").to_string()
+}
+
+/// #417: the IRIS version of each document as this process last read or wrote it, which a checked
+/// write (CCR mode) names as its base. Per server and namespace; a name differing only in case is
+/// the same document to Atelier's routes.
+fn seen_versions() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+fn version_key(iris: &IrisConnection, namespace: &str, name: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        iris.base_url,
+        namespace.to_ascii_uppercase(),
+        name.to_ascii_lowercase()
+    )
+}
+
+fn remember_version(iris: &IrisConnection, namespace: &str, name: &str, ts: &str) {
+    if ts.is_empty() {
+        return;
+    }
+    if let Ok(mut m) = seen_versions().lock() {
+        m.insert(version_key(iris, namespace, name), ts.to_string());
+    }
+}
+
+fn seen_version(iris: &IrisConnection, namespace: &str, name: &str) -> Option<String> {
+    seen_versions()
+        .lock()
+        .ok()?
+        .get(&version_key(iris, namespace, name))
+        .cloned()
+}
+
+/// Whether a write names its base version (CCR mode) instead of overwriting.
+fn write_is_checked() -> bool {
+    #[cfg(test)]
+    if let Some(v) = CHECKED_WRITES.with(|c| c.get()) {
+        return v;
+    }
+    crate::scm_mode::scm_mode() == crate::scm_mode::ScmMode::Ccr
+}
+
+// The mode for a test on this thread, so no test sets a process-wide variable under the others.
+#[cfg(test)]
+thread_local! {
+    static CHECKED_WRITES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A checked write refused: IRIS holds a version this session did not read.
+fn doc_conflict(
+    name: &str,
+    based_on: Option<&str>,
+    server_ts: &str,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let server = if server_ts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({server_ts})")
+    };
+    let why = match based_on {
+        Some(ts) => format!(
+            "IRIS holds a newer version{server} than the one this session read ({ts}): someone \
+             saved it in the meantime"
+        ),
+        None => format!(
+            "it exists in IRIS{server} and this session has not read it, so the put would \
+             overwrite a version nobody here looked at"
+        ),
+    };
+    crate::tools::envelope::fail_with(
+        "DOC_CONFLICT",
+        &format!(
+            "'{name}' was NOT written: {why}. Under CCR (IRIS_INTEROP_SCM=ccr) the namespace is the \
+             truth, so a put never overwrites it blindly. Read it with iris_doc(mode='get', \
+             name='{name}'), apply your change to that version, then put it again."
+        ),
+        serde_json::json!({
+            "name": name,
+            "based_on": based_on,
+            "server_version": if server_ts.is_empty() { None } else { Some(server_ts) },
+            "scm_mode": "ccr",
+        }),
+    )
+}
+
 async fn do_write(
     iris: &IrisConnection,
     client: &reqwest::Client,
@@ -2394,25 +2487,45 @@ async fn do_write(
     }
     let lines: Vec<&str> = content_for_write.lines().collect();
 
-    // I-4: use ?ignoreConflict=1 — IRIS accepts the write unconditionally, never returns 409.
+    // #417: under CCR the namespace is the truth, so the write is CHECKED: it names the version
+    // this session read (`If-None-Match`), and Atelier answers 409 when IRIS holds another one. A
+    // document this session never read goes with no header, which Atelier refuses for an existing
+    // document and accepts for a new one. Otherwise (I-4) `?ignoreConflict=1`: IRIS accepts the
+    // write unconditionally.
+    let checked = write_is_checked();
+    let based_on = if checked {
+        seen_version(iris, namespace, name)
+    } else {
+        None
+    };
     let url = iris.versioned_ns_url(
         namespace,
-        &format!("/doc/{}?ignoreConflict=1", urlencoding::encode(name)),
+        &format!(
+            "/doc/{}{}",
+            urlencoding::encode(name),
+            if checked { "" } else { "?ignoreConflict=1" }
+        ),
     );
 
     // Retry transient same-document locks (423) / conflicts (409). The `?ignoreConflict=1` flag avoids
     // 409 version conflicts but NOT the 423 lock taken when another write/compile of the same doc is in
     // flight (reproduced under concurrency), so a bounded retry is still needed — also for the
-    // cross-process case (multiple MCP processes) the in-process compile gate cannot coordinate.
+    // cross-process case (multiple MCP processes) the in-process compile gate cannot coordinate. A
+    // checked write's 409 is an answer, not contention, and is not retried.
     let put_body = serde_json::json!({"enc": false, "content": lines});
-    let resp = match crate::tools::concurrency::send_with_retry(
+    let resp = match crate::tools::concurrency::send_with_retry_on(
         || {
-            client
+            let req = client
                 .put(&url)
                 .basic_auth(&iris.username, Some(&iris.password))
-                .json(&put_body)
+                .json(&put_body);
+            match &based_on {
+                Some(ts) => req.header("If-None-Match", ts),
+                None => req,
+            }
         },
         false,
+        !checked,
     )
     .await
     {
@@ -2420,6 +2533,10 @@ async fn do_write(
         Err(e) => return crate::tools::envelope::transport_fail("do_write", &e.to_string()),
     };
 
+    if checked && resp.status().as_u16() == 409 {
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        return doc_conflict(name, based_on.as_deref(), &doc_version(&body));
+    }
     if !resp.status().is_success() {
         return http_err(resp, Some(name)).await;
     }
@@ -2430,7 +2547,7 @@ async fn do_write(
     // `classify_document_write` carries the measured table; the HTTP code is not a discriminator.
     let put_body: serde_json::Value = resp.json().await.unwrap_or_default();
     match classify_document_write(&put_body) {
-        DocumentWrite::Stored => {}
+        DocumentWrite::Stored => remember_version(iris, namespace, name, &doc_version(&put_body)),
         DocumentWrite::Refused(msg) => return err_json("UPLOAD_FAILED", &msg),
         DocumentWrite::Unreported => {
             return err_json(
@@ -5124,5 +5241,203 @@ mod doc_mode_single_source_tests {
         let writes = every_variant().iter().filter(|m| m.is_write()).count();
         assert!(writes > 0, "no write modes at all?");
         assert!(writes < every_variant().len(), "every mode is a write?");
+    }
+}
+
+#[cfg(test)]
+mod checked_write_tests {
+    //! #417: under CCR a put names the version this session read, and a 409 is a typed refusal.
+    use super::*;
+    use crate::iris::connection::DiscoverySource;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const P: &str = "/api/atelier/v1/USER/doc/Demo.Item.cls";
+    const CLS: &str = "Class Demo.Item\n{\n}\n";
+
+    fn conn(server: &MockServer) -> IrisConnection {
+        // wiremock hands a finished test's server to the next one, URI included: forget what an
+        // earlier test recorded against it.
+        let prefix = format!("{}|", server.uri());
+        seen_versions()
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        IrisConnection::new(
+            server.uri(),
+            "USER",
+            "_SYSTEM",
+            "SYS",
+            DiscoverySource::EnvVar,
+        )
+    }
+
+    fn json_of(r: &rmcp::model::CallToolResult) -> serde_json::Value {
+        match &r.content[0] {
+            rmcp::model::ContentBlock::Text(t) => serde_json::from_str(&t.text).unwrap(),
+            _ => panic!("expected text content"),
+        }
+    }
+
+    async fn serve_get(server: &MockServer, ts: &str) {
+        Mock::given(method("GET"))
+            .and(path(P))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": {"errors": []},
+                "result": {"name": "Demo.Item.cls", "ts": ts, "content": ["Class Demo.Item", "{", "}"]}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn get(iris: &IrisConnection) -> serde_json::Value {
+        let p: IrisDocParams =
+            serde_json::from_value(serde_json::json!({"mode": "get", "name": "Demo.Item.cls"}))
+                .unwrap();
+        json_of(&handle_get(iris, &reqwest::Client::new(), p).await.unwrap())
+    }
+
+    async fn put(iris: &IrisConnection) -> serde_json::Value {
+        json_of(
+            &do_write(
+                iris,
+                &reqwest::Client::new(),
+                "Demo.Item.cls",
+                CLS,
+                "USER",
+                false,
+                false,
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_get_reports_the_version() {
+        let server = MockServer::start().await;
+        serve_get(&server, "2026-12-11 10:00:00.000").await;
+        let v = get(&conn(&server)).await;
+        assert_eq!(v["timestamp"], "2026-12-11 10:00:00.000", "{v}");
+    }
+
+    #[tokio::test]
+    async fn under_ccr_a_put_names_the_version_read_and_the_next_one_the_version_written() {
+        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        let server = MockServer::start().await;
+        serve_get(&server, "T1").await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .and(header("If-None-Match", "T1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status": {"errors": []}, "result": {"status": "", "ts": "T2"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .and(header("If-None-Match", "T2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status": {"errors": []}, "result": {"status": "", "ts": "T3"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let iris = conn(&server);
+        get(&iris).await;
+        assert_eq!(put(&iris).await["success"], true);
+        assert_eq!(put(&iris).await["success"], true);
+        let reqs: Vec<Request> = server.received_requests().await.unwrap();
+        assert!(
+            reqs.iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .all(|r| r.url.query().is_none()),
+            "a checked write never sends ignoreConflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn under_ccr_a_newer_version_is_a_typed_refusal_and_is_not_retried() {
+        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        let server = MockServer::start().await;
+        serve_get(&server, "T1").await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "status": {"errors": []},
+                "result": {"name": "Demo.Item.cls", "ts": "T9", "content": ["Class Demo.Item", "{", "}"]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let iris = conn(&server);
+        get(&iris).await;
+        let v = put(&iris).await;
+        assert_eq!(v["error_code"], "DOC_CONFLICT", "{v}");
+        assert_eq!(v["based_on"], "T1", "{v}");
+        assert_eq!(v["server_version"], "T9", "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("iris_doc(mode='get'"),
+            "{v}"
+        );
+        // The refusal does not adopt the server's version: only a read does.
+        assert_eq!(
+            seen_version(&iris, "USER", "Demo.Item.cls").as_deref(),
+            Some("T1")
+        );
+    }
+
+    #[tokio::test]
+    async fn under_ccr_a_document_never_read_goes_without_a_base() {
+        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .respond_with(ResponseTemplate::new(409).set_body_json(
+                serde_json::json!({"status": {"errors": []}, "result": {"ts": "T4"}}),
+            ))
+            .mount(&server)
+            .await;
+        let v = put(&conn(&server)).await;
+        assert_eq!(v["error_code"], "DOC_CONFLICT", "{v}");
+        assert!(v["based_on"].is_null(), "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("has not read it"),
+            "{v}"
+        );
+        let reqs: Vec<Request> = server.received_requests().await.unwrap();
+        assert!(reqs
+            .iter()
+            .all(|r| !r.headers.contains_key("if-none-match")));
+    }
+
+    #[tokio::test]
+    async fn outside_ccr_a_put_still_overwrites() {
+        CHECKED_WRITES.with(|c| c.set(Some(false)));
+        let server = MockServer::start().await;
+        serve_get(&server, "T1").await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .and(query_param("ignoreConflict", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status": {"errors": []}, "result": {"status": "", "ts": "T2"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let iris = conn(&server);
+        get(&iris).await;
+        assert_eq!(put(&iris).await["success"], true);
+        let reqs: Vec<Request> = server.received_requests().await.unwrap();
+        assert!(reqs
+            .iter()
+            .all(|r| !r.headers.contains_key("if-none-match")));
     }
 }

@@ -38,7 +38,8 @@ fn conn(server: &MockServer) -> IrisConnection {
 }
 
 fn ok_envelope() -> serde_json::Value {
-    serde_json::json!({"status": {"errors": []}, "console": [], "result": {}})
+    // `result.status: ""` is how a PUT says the document was stored; the hook reads it (#417).
+    serde_json::json!({"status": {"errors": []}, "console": [], "result": {"status": ""}})
 }
 
 /// A 200 that opens a session, the way IRIS does on the first authenticated request.
