@@ -799,6 +799,9 @@ pub async fn handle_iris_source_control(
                     "Source control status is indeterminate for this document",
                 );
             };
+            // iris-legacy-kit, SCM-2: the class says why a document is uncontrolled — no source
+            // control at all, or a provider that does not control this document.
+            let scm_class = parse_scm_class(&raw);
             ok_json(serde_json::json!({
                 "success": true,
                 "controlled": status.controlled,
@@ -806,6 +809,8 @@ pub async fn handle_iris_source_control(
                 "locked": status.locked,
                 "checked_out_by_me": status.checked_out_by_me,
                 "owner": status.owner,
+                "source_control": if scm_class.as_deref() == Some("") { serde_json::json!("none") } else { serde_json::Value::Null },
+                "source_control_class": scm_class.filter(|c| !c.is_empty()),
             }))
         }
 
@@ -824,8 +829,22 @@ pub async fn handle_iris_source_control(
                     );
                 }
             };
+            let scm_class = parse_scm_class(&raw);
             let items = match parse_menu_output(&raw) {
                 MenuRead::Items(items) => items,
+                MenuRead::NoSourceControl => {
+                    return ok_json(serde_json::json!({
+                        "success": true,
+                        "document": doc,
+                        "source_control": "none",
+                        "source_control_class": null,
+                        "actions": [],
+                        "note": format!(
+                            "No source-control class is configured for namespace {ns}: documents \
+                             are saved directly, with no check-out and no source-control actions."
+                        ),
+                    }))
+                }
                 MenuRead::Unavailable => {
                     return err_json(
                         "SCM_UNAVAILABLE",
@@ -851,7 +870,12 @@ pub async fn handle_iris_source_control(
                     actions.push(serde_json::json!({"id": name, "label": name, "enabled": true}));
                 }
             }
-            ok_json(serde_json::json!({"success": true, "document": doc, "actions": actions}))
+            ok_json(serde_json::json!({
+                "success": true,
+                "document": doc,
+                "source_control_class": scm_class.filter(|c| !c.is_empty()),
+                "actions": actions,
+            }))
         }
 
         "checkout" => {
@@ -1075,7 +1099,7 @@ fn status_check_code(doc: &str, username: &str, password: &str) -> String {
     // job before the SCMSTATUS sentinel is written. Without this, any partial failure produced
     // "no status signal returned" instead of a usable (possibly indeterminate) status.
     format!(
-        "set isErr=0,isInSC=0,editable=0,isCheckedOut=0,owner=\"\" \
+        "{probe}set isErr=0,isInSC=0,editable=0,isCheckedOut=0,owner=\"\" \
          set hasCheckOut=0,hasUndoCheckout=0,hasAddToSC=0 \
          try {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.created,.flags,.outuser) }} catch {{ set isErr=1 }} \
          try {{ set sc=##class(%Studio.SourceControl.Interface).GetStatus(\"{doc_q}\",.isInSC,.editable,.isCheckedOut,.owner) if $system.Status.IsError(sc) {{ set isErr=1 }} }} catch {{ set isErr=1 }} \
@@ -1089,7 +1113,8 @@ fn status_check_code(doc: &str, username: &str, password: &str) -> String {
              if itemEnabled&&(itemName=\"%AddToSourceControl\") {{ set hasAddToSC=1 }} \
            }} \
          }} catch {{ set isErr=1 }} \
-         write \"SCMSTATUS|\"_isErr_\"|\"_isInSC_\"|\"_editable_\"|\"_hasCheckOut_\"|\"_hasUndoCheckout_\"|\"_hasAddToSC_\"|\"_owner"
+         write \"SCMSTATUS|\"_isErr_\"|\"_isInSC_\"|\"_editable_\"|\"_hasCheckOut_\"|\"_hasUndoCheckout_\"|\"_hasAddToSC_\"|\"_owner",
+        probe = scm_class_probe(),
     )
 }
 
@@ -1248,6 +1273,33 @@ fn parse_checked_out_by(raw: &str) -> Option<(String, Option<String>)> {
     Some((owner, ts))
 }
 
+/// The line that names the namespace's source-control class: `SCMCLASS|<class>`, empty for none.
+///
+/// iris-legacy-kit, SCM-2: with no class configured, `SourceControlCreate` makes no session, and
+/// the menu answered "No source-control session could be started … the menu is UNKNOWN" for a
+/// namespace that simply has no source control, while `status` said `controlled: false`. The class
+/// is the fact that tells the two apart. `SourceControlClassGet` reads
+/// `^%SYS("SourceControlClass",$namespace)`; the global is the fallback for a version without the
+/// method. Measured on IRIS 2026.1 and IRIS 2018.1.2: both empty with no class configured.
+pub const SCM_CLASS_LINE: &str = "SCMCLASS|";
+
+fn scm_class_probe() -> String {
+    format!(
+        "set scmClass=\"\" try {{ set scmClass=##class(%Studio.SourceControl.Interface).SourceControlClassGet() }} \
+         catch {{ set scmClass=$get(^%SYS(\"SourceControlClass\",$namespace)) }} \
+         write \"{SCM_CLASS_LINE}\"_scmClass,! "
+    )
+}
+
+/// The class named by a `SCMCLASS|` line, when the output carries one: `Some("")` means IRIS
+/// answered that no class is configured, `None` that the probe never reported.
+pub fn parse_scm_class(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix(SCM_CLASS_LINE))
+        .map(|c| c.trim().to_string())
+}
+
 /// Prefix that initializes a SCM session via SourceControlCreate and binds obj=%SourceControl.
 /// All SCM methods are instance methods — they require an active %SourceControl object.
 fn scm_init_prefix(username: &str, password: &str) -> String {
@@ -1343,12 +1395,19 @@ pub struct MenuItem {
 pub enum MenuRead {
     /// The snippet ran to its completion marker. May legitimately be empty.
     Items(Vec<MenuItem>),
+    /// IRIS answered that no source-control class is configured for the namespace: a fact about
+    /// the namespace, not a failure (iris-legacy-kit, SCM-2).
+    NoSourceControl,
     /// No source-control session could start (the snippet's bare `SCM_UNAVAILABLE`).
     Unavailable,
     /// The read did not complete — an `ERROR…` line, a failed `MenuItems` query inside IRIS, or
     /// no completion marker at all. Carries the reason.
     Failed(String),
 }
+
+/// What `menu_all_items_code` writes, and nothing else, when the namespace has no source-control
+/// class.
+pub const SCM_NONE: &str = "SCM_NONE";
 
 /// The completion marker `menu_all_items_code` writes last: `SCMMENU|<isErr>|<message>`. Only
 /// output carrying it can be an answer, because `execute_via_generator` returns `Ok("")` for a
@@ -1358,6 +1417,11 @@ pub const SCM_MENU_END: &str = "SCMMENU|";
 /// Classify the captured output of `menu_all_items_code`.
 pub fn parse_menu_output(raw: &str) -> MenuRead {
     let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    // Both lines, never the bare word: `SCM_NONE` is written only after the class probe answered
+    // with an empty class.
+    if lines.contains(&SCM_NONE) && parse_scm_class(raw).as_deref() == Some("") {
+        return MenuRead::NoSourceControl;
+    }
     if lines.contains(&"SCM_UNAVAILABLE") {
         return MenuRead::Unavailable;
     }
@@ -1408,7 +1472,11 @@ pub fn parse_menu_output(raw: &str) -> MenuRead {
 }
 
 fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
-    let prefix = scm_init_prefix(username, password);
+    let prefix = format!(
+        "{}if scmClass=\"\" {{ write \"{SCM_NONE}\",! quit }} {}",
+        scm_class_probe(),
+        scm_init_prefix(username, password)
+    );
     let doc_q = os_quote(doc);
     // TRY/CATCH plus the discarded `%Status` of `Execute` are what make the completion marker
     // honest: a MenuItems query that fails inside IRIS used to produce zero rows and nothing else.

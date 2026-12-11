@@ -109,6 +109,47 @@ fn assert_refusal(v: &serde_json::Value, what: &str) {
     );
 }
 
+/// iris-legacy-kit SCM-2: a namespace with NO source-control class is a fact IRIS states (the class
+/// probe answers empty), and the answer says so: success, `source_control: none`, no actions. It
+/// used to be the `SCM_UNAVAILABLE` refusal "the menu is UNKNOWN", while `status` on the same
+/// document said `controlled: false`.
+#[tokio::test]
+async fn a_namespace_without_source_control_says_so() {
+    let server = MockServer::start().await;
+    generator(&server).await;
+    menu_output(&server, "SCMCLASS|\nSCM_NONE").await;
+    let v = run(&server).await;
+    assert_eq!(v["success"], true, "{v}");
+    assert_eq!(v["source_control"], "none", "{v}");
+    assert_eq!(v["actions"], serde_json::json!([]), "{v}");
+    assert!(
+        v["note"].as_str().is_some_and(|n| n.contains("USER")),
+        "{v}"
+    );
+}
+
+/// With a class configured, a session that will not start is still a refusal, and the class
+/// travels with an answered menu.
+#[tokio::test]
+async fn a_configured_class_that_will_not_start_is_still_unavailable() {
+    let server = MockServer::start().await;
+    generator(&server).await;
+    menu_output(&server, "SCMCLASS|Acme.SourceControl\nSCM_UNAVAILABLE").await;
+    let v = run(&server).await;
+    assert_refusal(&v, "configured class, no session");
+
+    let server = MockServer::start().await;
+    generator(&server).await;
+    menu_output(
+        &server,
+        "SCMCLASS|Acme.SourceControl\n%CheckOut|1\nSCMMENU|0|",
+    )
+    .await;
+    let v = run(&server).await;
+    assert_eq!(v["success"], true, "{v}");
+    assert_eq!(v["source_control_class"], "Acme.SourceControl", "{v}");
+}
+
 #[tokio::test]
 async fn a_failed_request_is_not_an_empty_menu() {
     // Nothing mounted: the scratch-class PUT is refused, so execute_via_generator returns Err.
@@ -266,4 +307,13 @@ fn the_classification_has_three_outcomes() {
         MenuRead::Items(items) => assert!(items.is_empty()),
         _ => panic!("an answered empty menu was refused"),
     }
+    assert!(matches!(
+        parse_menu_output("SCMCLASS|\nSCM_NONE"),
+        MenuRead::NoSourceControl
+    ));
+    // The marker alone, without the probe's empty class, is not that fact.
+    assert!(!matches!(
+        parse_menu_output("SCM_NONE"),
+        MenuRead::NoSourceControl
+    ));
 }
