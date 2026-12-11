@@ -1478,6 +1478,18 @@ async fn handle_put(
         // an expired entry, so the second sees NotFound and the user is told the id never existed.
         let looked_up = elicitation_store.lookup(eid);
         if let crate::elicitation::LookupResult::Found(pending) = looked_up {
+            // #551: a grant answers the dialog of the tool that issued it. It is left in the store,
+            // so the right tool can still redeem it.
+            if pending.action != crate::elicitation::ElicitationAction::Put {
+                return crate::tools::envelope::fail(
+                    "ELICITATION_WRONG_TOOL",
+                    &format!(
+                        "Elicitation {eid} was not issued by iris_doc, so nothing was written. \
+                         Answer it with {}.",
+                        pending.action.redeemed_by()
+                    ),
+                );
+            }
             elicitation_store.clear(eid);
             if answer.to_lowercase() != "yes" {
                 return crate::tools::envelope::fail("WRITE_ABORTED", "User declined checkout");

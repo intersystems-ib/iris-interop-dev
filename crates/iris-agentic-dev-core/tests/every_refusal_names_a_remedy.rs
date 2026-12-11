@@ -83,6 +83,7 @@ const REMEDIES: &[(&str, &str)] = &[
     ("DELETE_FAILED", "the delete was attempted and refused; the message carries the server's reason — check for a lock or a dependent item before retrying"),
     ("DOCKER_REQUIRED", "this path needs a reachable Docker daemon and IRIS_CONTAINER set; start the daemon, or use the HTTP path by setting IRIS_HOST and IRIS_WEB_PORT"),
     ("ELICITATION_EXPIRED", "pending dialogs are held for five minutes only; re-run the original write to get a fresh one and confirm it promptly"),
+    ("ELICITATION_WRONG_TOOL", "the elicitation id was issued by another tool's dialog, so nothing ran and the grant is still pending; answer it with the tool the message names"),
     ("ELICITATION_NOT_FOUND", "no pending dialog has that id; re-run the write to get a new one, and note a server restart discards the in-memory store"),
     ("EMPTY_QUERY", "the statement was empty once comments were stripped; send the SQL itself rather than a comment block"),
     ("ERROR_LOG_UNAVAILABLE", "the error log could not be read, so nothing is known about what this namespace logged — do NOT read it as `no errors`; the message carries the reason, and ^ERRORS can be read directly with iris_global(action=walk, name='ERRORS') or iris_execute once the connecting user holds READ on the database that holds it"),

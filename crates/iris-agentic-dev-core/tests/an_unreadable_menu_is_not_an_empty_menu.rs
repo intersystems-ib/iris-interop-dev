@@ -317,3 +317,81 @@ fn the_classification_has_three_outcomes() {
         MenuRead::NoSourceControl
     ));
 }
+
+/// #551: an elicitation issued by iris_doc's put dialog cannot be redeemed here: it is refused,
+/// names the tool that redeems it, and stays pending for that tool.
+#[tokio::test]
+async fn a_put_grant_is_not_redeemed_by_source_control() {
+    let server = MockServer::start().await;
+    let store = ElicitationStore::new();
+    let id = store.insert(
+        "Wf551.Doc.cls",
+        iris_agentic_dev_core::elicitation::ElicitationAction::Put,
+        Some("Class Wf551.Doc {}".to_string()),
+        None,
+        "USER",
+    );
+    let params: ScmParams = serde_json::from_value(serde_json::json!({
+        "action": "execute", "elicitation_id": id, "answer": "yes"
+    }))
+    .unwrap();
+    let v = payload(
+        &handle_iris_source_control(
+            &conn(&server),
+            &reqwest::Client::new(),
+            params,
+            &store,
+            &CheckoutCache::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(v["error_code"], "ELICITATION_WRONG_TOOL", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("iris_doc"), "{v}");
+    assert!(
+        store.lookup(&id).is_found(),
+        "the grant stays for the tool that issued it"
+    );
+    let rs = server.received_requests().await.unwrap_or_default();
+    assert!(rs.is_empty(), "nothing reached IRIS: {}", rs.len());
+}
+
+/// #551, the other redeem site: a source-control grant is not redeemed by iris_doc.
+#[tokio::test]
+async fn a_source_control_grant_is_not_redeemed_by_iris_doc() {
+    let server = MockServer::start().await;
+    let store = ElicitationStore::new();
+    let id = store.insert(
+        "Wf551.Doc.cls",
+        iris_agentic_dev_core::elicitation::ElicitationAction::ScmExecute,
+        None,
+        Some("%CheckOut".to_string()),
+        "USER",
+    );
+    let params: iris_agentic_dev_core::tools::doc::IrisDocParams =
+        serde_json::from_value(serde_json::json!({
+            "mode": "put", "name": "Wf551.Doc.cls", "content": "Class Wf551.Doc {}",
+            "elicitation_id": id, "elicitation_answer": "yes"
+        }))
+        .unwrap();
+    let v = payload(
+        &iris_agentic_dev_core::tools::doc::handle_iris_doc(
+            &conn(&server),
+            &reqwest::Client::new(),
+            params,
+            &store,
+            &CheckoutCache::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(v["error_code"], "ELICITATION_WRONG_TOOL", "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("iris_source_control"),
+        "{v}"
+    );
+    assert!(
+        store.lookup(&id).is_found(),
+        "the grant stays for the tool that issued it"
+    );
+}

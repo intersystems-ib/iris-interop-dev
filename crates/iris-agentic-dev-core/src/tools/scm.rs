@@ -696,6 +696,17 @@ pub async fn handle_iris_source_control(
                 )
             }
         };
+        // #551: a grant answers the dialog of the tool that issued it; left in the store for it.
+        if pending.action != ElicitationAction::ScmExecute {
+            return err_json(
+                "ELICITATION_WRONG_TOOL",
+                &format!(
+                    "Elicitation {eid} was not issued by iris_source_control, so nothing ran. \
+                     Answer it with {}.",
+                    pending.action.redeemed_by()
+                ),
+            );
+        }
         elicitation_store.clear(eid);
         let action_id = pending.scm_action_id.as_deref().unwrap_or("");
         let after_code = after_user_action_code(
