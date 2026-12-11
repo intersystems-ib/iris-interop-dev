@@ -119,10 +119,21 @@ pub fn workspace_root(workspace_path: Option<&str>) -> PathBuf {
             return PathBuf::from(p);
         }
     }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    walk_up_for_config(&cwd, std::env::var("HOME").ok().as_deref())
+}
+
+/// The walk behind [`workspace_root`], from `cwd`: the nearest folder with
+/// `.iris-agentic-dev.toml` (or the legacy `.iris-dev.toml`), else `cwd` itself.
+///
+/// #499: a launcher (Claude Desktop, Claude Code) can start the server with cwd `/`. The config
+/// watcher already falls back to `$HOME` there (cmd/mcp.rs), but startup did not, so a
+/// `~/.iris-agentic-dev.toml` was watched and never loaded until it changed. From `/`, with nothing
+/// found, the root is now `$HOME`, the folder the watcher watches.
+pub fn walk_up_for_config(cwd: &std::path::Path, home: Option<&str>) -> PathBuf {
     // Walk up from current directory looking for .iris-agentic-dev.toml
     // (fall back to legacy .iris-dev.toml for backward compatibility)
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut dir = cwd.as_path();
+    let mut dir = cwd;
     let mut legacy_root: Option<PathBuf> = None;
     loop {
         if dir.join(".iris-agentic-dev.toml").exists() {
@@ -137,7 +148,10 @@ pub fn workspace_root(workspace_path: Option<&str>) -> PathBuf {
         }
     }
     // If no .iris-agentic-dev.toml found but legacy .iris-dev.toml exists, use that dir.
-    legacy_root.unwrap_or(cwd)
+    legacy_root.unwrap_or_else(|| match home.filter(|h| !h.trim().is_empty()) {
+        Some(h) if cwd == std::path::Path::new("/") => PathBuf::from(h),
+        _ => cwd.to_path_buf(),
+    })
 }
 
 /// The directory holding a workspace config file, when one was actually FOUND.
@@ -634,6 +648,44 @@ namespace = {namespace}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #499: from `/`, with no file found on the way up, the root is $HOME (where the watcher
+    /// looks); from anywhere else it stays the folder the walk started in.
+    #[test]
+    fn from_the_filesystem_root_the_workspace_is_home() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path().to_str().unwrap();
+        if !std::path::Path::new("/.iris-agentic-dev.toml").exists()
+            && !std::path::Path::new("/.iris-dev.toml").exists()
+        {
+            assert_eq!(
+                walk_up_for_config(std::path::Path::new("/"), Some(h)),
+                home.path()
+            );
+            assert_eq!(
+                walk_up_for_config(std::path::Path::new("/"), None),
+                std::path::Path::new("/"),
+                "no HOME: unchanged"
+            );
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(
+            walk_up_for_config(elsewhere.path(), Some(h)),
+            elsewhere.path()
+        );
+        std::fs::write(
+            elsewhere.path().join(".iris-agentic-dev.toml"),
+            "namespace = \"A\"\n",
+        )
+        .unwrap();
+        let nested = elsewhere.path().join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(
+            walk_up_for_config(&nested, Some(h)),
+            elsewhere.path(),
+            "control: the walk"
+        );
+    }
 
     /// #511: a value with a quote, a backslash or a newline round-trips instead of breaking the
     /// file or smuggling in a key.
