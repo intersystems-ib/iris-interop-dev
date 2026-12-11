@@ -215,6 +215,21 @@ jobs:
           IRIS_DEV_LIVE_GITHUB: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # #571/#502: audit Cargo.lock against RustSec on every run. GitHub's alert feed never fired for
+  # the Rust workspace (51 of 51 alerts were npm, for a manifest that no longer exists), so this is
+  # the check that sees an advisory in what we ship. An advisory that cannot be fixed yet goes in
+  # .cargo/audit.toml with its id, why, and a date to look again: an explicit ignore, never a
+  # silent one.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        run: cargo audit
+
   benchmark-lint:
     runs-on: ubuntu-latest
     steps:

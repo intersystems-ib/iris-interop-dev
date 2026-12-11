@@ -1,0 +1,4 @@
+# cargo audit configuration (#571). Every ignored advisory needs its id, the reason it cannot be
+# fixed yet, and a date to look again. An empty list means nothing is ignored.
+[advisories]
+ignore = []

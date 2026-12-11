@@ -3080,4 +3080,19 @@ mod tls_resolver_tests {
             "these build a client that ignores IRIS_TLS_VERIFY/IRIS_INSECURE: {offenders:?}"
         );
     }
+
+    /// #500: reqwest trusts the OS store as well as the bundled roots, so a gateway behind a
+    /// corporate CA validates, and so does a minimal container without system certificates.
+    #[test]
+    fn reqwest_trusts_the_os_store_and_the_bundled_roots() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).expect("the workspace manifest");
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("reqwest ="))
+            .expect("control: the manifest declares reqwest");
+        for feature in ["\"rustls-tls\"", "\"rustls-tls-native-roots\""] {
+            assert!(line.contains(feature), "{feature} missing: {line}");
+        }
+    }
 }

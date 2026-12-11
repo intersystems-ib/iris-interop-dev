@@ -28,7 +28,10 @@ which = "8"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 # IRIS HTTP client
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "cookies"], default-features = false }
+# #500: the OS trust store as well as the bundled webpki roots. With the bundled roots alone, a web
+# gateway behind a corporate CA failed the handshake; with native roots alone, a minimal container
+# with no system certificates would. Both: either one validates.
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "rustls-tls-native-roots", "cookies"], default-features = false }
 # Docker discovery
 bollard = "0.21"
 # Serialization
