@@ -1774,6 +1774,9 @@ impl IrisConnection {
     }
 }
 
+/// #501: the ONE resolver every HTTP client asks; `tls_resolver_is_the_only_switch` (below) fails
+/// on a client built with the switch hard-coded.
+///
 /// Whether TLS certificate checks are off: `IRIS_INSECURE=true` (or `1`), or
 /// `IRIS_TLS_VERIFY=false` (or `0`). On by default.
 pub fn tls_checks_off() -> bool {
@@ -3034,6 +3037,47 @@ mod delete_outcome_tests {
         assert!(
             whys[2].contains("403"),
             "the http error must name the status"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tls_resolver_tests {
+    /// #501: no production client decides certificate checking for itself. The discovery probes
+    /// hard-coded `danger_accept_invalid_certs(true)`, so `IRIS_TLS_VERIFY` reached some clients and
+    /// not others.
+    #[test]
+    fn tls_resolver_is_the_only_switch() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut scanned = 0usize;
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("readable src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                scanned += 1;
+                let text = std::fs::read_to_string(&path).expect("readable file");
+                // Production code only: everything before the first test module.
+                let prod = text.split("#[cfg(test)]").next().unwrap_or_default();
+                if prod.contains("danger_accept_invalid_certs(true)") {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+        assert!(
+            scanned > 20,
+            "control: the walk read the source tree ({scanned} files)"
+        );
+        assert!(
+            offenders.is_empty(),
+            "these build a client that ignores IRIS_TLS_VERIFY/IRIS_INSECURE: {offenders:?}"
         );
     }
 }
