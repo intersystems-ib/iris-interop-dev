@@ -1,0 +1,913 @@
+//! A local copy of a namespace's documents, kept in step with IRIS (iris-legacy-kit source-control
+//! modes, #417's conflict-checked put).
+//!
+//! When the files are the truth (git on the client), every upload may overwrite IRIS. When IRIS is
+//! the truth (no source control and isfs-style work, server-side source-control hooks, CCR), the
+//! local file is a copy: an edit starts from the version IRIS holds, and a save must not overwrite
+//! a version someone else saved in between. Atelier checks exactly that when a PUT carries the
+//! timestamp of the version it was based on (`If-None-Match`): measured on IRIS 2026.1 and IRIS
+//! 2018.1, a stale timestamp answers 409 with the server's current text, a current one saves, and a
+//! PUT with neither the header nor `ignoreConflict=1` is refused for an existing document.
+//!
+//! The [`SyncStore`] records, per document, the IRIS timestamp of the version the local copy came
+//! from, the hash of the local text written then, and the file's path. It belongs to one server and
+//! namespace: a store written for another reads as empty, so an old record never vouches for a
+//! document on a different instance.
+
+use crate::iris::connection::IrisConnection;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The store's format version.
+const VERSION: u32 = 1;
+
+/// One document's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocRecord {
+    /// The IRIS timestamp of the version the local copy came from. `None`: the document did not
+    /// exist in IRIS when it was recorded (a new document not saved yet).
+    pub ts: Option<String>,
+    /// [`text_sha`] of the local text as written or uploaded then.
+    pub sha256: String,
+    /// The file, relative to the store's project root when it is inside it.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoreData {
+    version: u32,
+    server: String,
+    namespace: String,
+    docs: BTreeMap<String, DocRecord>,
+}
+
+/// The records of one server and namespace, in a JSON file.
+#[derive(Debug, Clone)]
+pub struct SyncStore {
+    path: PathBuf,
+    data: StoreData,
+}
+
+impl SyncStore {
+    /// Load `path` for `server` and `namespace`. A missing file is an empty store. An unreadable or
+    /// unparseable one is an error: treating it as empty would let every document read as never
+    /// synced, and a refresh would then overwrite local edits it can no longer see.
+    pub fn load(path: &Path, server: &str, namespace: &str) -> Result<Self, String> {
+        let fresh = StoreData {
+            version: VERSION,
+            server: server.to_string(),
+            namespace: namespace.to_string(),
+            docs: BTreeMap::new(),
+        };
+        let data = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let d: StoreData = serde_json::from_str(&text).map_err(|e| {
+                    format!(
+                        "the sync store {} is not readable JSON ({e})",
+                        path.display()
+                    )
+                })?;
+                if d.server.eq_ignore_ascii_case(server)
+                    && d.namespace.eq_ignore_ascii_case(namespace)
+                {
+                    d
+                } else {
+                    // Another instance's records vouch for nothing here.
+                    fresh
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh,
+            Err(e) => {
+                return Err(format!(
+                    "the sync store {} cannot be read ({e})",
+                    path.display()
+                ))
+            }
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            data,
+        })
+    }
+
+    /// Write the store, through a temporary file so a crash never leaves half a store.
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, text + "\n")
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .map_err(|e| format!("cannot replace {}: {e}", self.path.display()))
+    }
+
+    pub fn get(&self, doc: &str) -> Option<&DocRecord> {
+        self.data.docs.get(&doc_key(doc))
+    }
+
+    pub fn set(&mut self, doc: &str, record: DocRecord) {
+        self.data.docs.insert(doc_key(doc), record);
+    }
+
+    pub fn docs(&self) -> impl Iterator<Item = (&String, &DocRecord)> {
+        self.data.docs.iter()
+    }
+
+    /// Where the server's copy of a document goes when both sides changed: beside the store, under
+    /// `iris-legacy-conflicts/`, named after the document.
+    pub fn conflict_path(&self, doc: &str) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("iris-legacy-conflicts")
+            .join(doc)
+    }
+
+    /// Write the server's text of `doc` to its [`Self::conflict_path`].
+    pub fn write_conflict_copy(&self, doc: &str, text: &str) -> Result<PathBuf, String> {
+        let p = self.conflict_path(doc);
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        Ok(p)
+    }
+}
+
+/// Document names are case-insensitive in IRIS; the extension is lower-cased too.
+fn doc_key(doc: &str) -> String {
+    match doc.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}.{}", ext.to_ascii_lowercase()),
+        None => doc.to_string(),
+    }
+}
+
+/// The text as compared: line endings as `\n`, one trailing newline. A file checked out on
+/// Windows and the same lines from IRIS are the same text.
+pub fn normalize(text: &str) -> String {
+    let mut s = text.replace("\r\n", "\n");
+    while s.ends_with("\n\n") {
+        s.pop();
+    }
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// SHA-256 of the normalized text, in hex.
+pub fn text_sha(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(normalize(text).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A document as IRIS holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDoc {
+    pub ts: String,
+    /// The lines joined with `\n`, ending with one.
+    pub text: String,
+}
+
+fn remote_from_result(result: &serde_json::Value) -> Option<RemoteDoc> {
+    let ts = result["ts"].as_str()?.to_string();
+    let lines = result["content"].as_array()?;
+    let text: Vec<&str> = lines.iter().filter_map(|l| l.as_str()).collect();
+    Some(RemoteDoc {
+        ts,
+        text: normalize(&text.join("\n")),
+    })
+}
+
+/// Read `doc` from IRIS. `Ok(None)` when IRIS answers that it does not exist (404); any other
+/// failure is an error, never "absent".
+pub async fn fetch_doc(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    doc: &str,
+) -> Result<Option<RemoteDoc>, String> {
+    let url = iris.versioned_ns_url(
+        &iris.namespace,
+        &format!("/doc/{}", urlencoding::encode(doc)),
+    );
+    let resp = client
+        .get(&url)
+        .basic_auth(&iris.username, Some(&iris.password))
+        .send()
+        .await
+        .map_err(|e| format!("{doc} could not be read from IRIS: {e}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("{doc} could not be read from IRIS: HTTP {status}"));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("{doc}: IRIS's answer is not readable JSON ({e})"))?;
+    remote_from_result(&body["result"])
+        .map(Some)
+        .ok_or_else(|| format!("{doc}: IRIS answered without a timestamp or text"))
+}
+
+/// What the upload is based on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base<'a> {
+    /// The IRIS version the local text started from: saved only if IRIS still holds it.
+    Ts(&'a str),
+    /// A document that did not exist in IRIS: saved only if it still does not.
+    New,
+    /// Overwrite whatever IRIS holds (the files are the truth).
+    Force,
+}
+
+/// How a checked upload ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutOutcome {
+    /// Stored; the timestamp IRIS gave the stored version, when it said.
+    Saved { ts: Option<String> },
+    /// IRIS holds another version than the one the edit was based on (409). `server` is that
+    /// version, when the answer carried it.
+    Conflict { server: Option<RemoteDoc> },
+    /// IRIS answered and would not store it: a status error, such as a source-control hook
+    /// refusing a document that is not checked out.
+    Refused(String),
+    /// The request did not complete, or the answer could not be read.
+    Failed(String),
+}
+
+/// PUT `text` as `doc`, checked against `base`.
+pub async fn put_checked(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    doc: &str,
+    text: &str,
+    base: Base<'_>,
+) -> PutOutcome {
+    let query = if base == Base::Force {
+        "?ignoreConflict=1"
+    } else {
+        ""
+    };
+    let url = iris.versioned_ns_url(
+        &iris.namespace,
+        &format!("/doc/{}{query}", urlencoding::encode(doc)),
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    let mut req = client
+        .put(&url)
+        .basic_auth(&iris.username, Some(&iris.password))
+        .json(&serde_json::json!({"enc": false, "content": lines}));
+    if let Base::Ts(ts) = base {
+        req = req.header("If-None-Match", ts);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return PutOutcome::Failed(format!("the upload did not reach IRIS: {e}")),
+    };
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if status == reqwest::StatusCode::CONFLICT {
+        return PutOutcome::Conflict {
+            server: remote_from_result(&body["result"]),
+        };
+    }
+    if !status.is_success() {
+        let hint = match status.as_u16() {
+            401 | 403 => " (credentials rejected)",
+            404 => " (check the namespace)",
+            503 => " (IRIS declined to serve: licence or service limit)",
+            _ => "",
+        };
+        return PutOutcome::Failed(format!("the upload was refused: HTTP {status}{hint}"));
+    }
+    if body.is_null() {
+        return PutOutcome::Failed(format!(
+            "IRIS answered HTTP {status} without a readable body, so whether it stored the \
+             document is unknown"
+        ));
+    }
+    if let Some(errs) = body["status"]["errors"].as_array() {
+        if let Some(first) = errs.first() {
+            let msg = first["error"].as_str().unwrap_or("no reason given");
+            return PutOutcome::Refused(msg.to_string());
+        }
+    }
+    PutOutcome::Saved {
+        ts: body["result"]["ts"].as_str().map(str::to_string),
+    }
+}
+
+/// Which side holds the truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truth {
+    /// The namespace (no source control, server-side hooks, CCR): the local file is a copy, and a
+    /// save never overwrites a version saved in IRIS since the copy was taken.
+    Iris,
+    /// The local files (git on the client): an upload may overwrite IRIS, except a version someone
+    /// changed in IRIS since this copy last uploaded it.
+    Files,
+}
+
+/// The local copy of one document: the file, how the store names it, and its text (absent for a
+/// file that does not exist yet).
+#[derive(Debug, Clone, Copy)]
+pub struct LocalCopy<'a> {
+    pub file: &'a Path,
+    pub rel_path: &'a str,
+    pub text: Option<&'a str>,
+}
+
+/// How a synced save ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Stored. `rewritten`: IRIS stored a different text (a source-control hook changed it) and
+    /// the local file now holds IRIS's version.
+    Saved { rewritten: bool },
+    /// IRIS changed since the version this edit was based on. Nothing was stored; the server's text
+    /// is at `server_copy`, and the record now names the server's version, so a merged save goes
+    /// through.
+    Conflict { server_copy: PathBuf },
+    /// IRIS answered and would not store it.
+    Refused(String),
+    /// The outcome is unknown.
+    Failed(String),
+}
+
+/// After an edit: save the local text as `doc`, checked against the record, and record the result.
+/// The local file is rewritten when IRIS stored something else.
+pub async fn save_synced(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    store: &mut SyncStore,
+    doc: &str,
+    local: LocalCopy<'_>,
+    truth: Truth,
+) -> SaveOutcome {
+    let (file, rel_path) = (local.file, local.rel_path);
+    let Some(local_text) = local.text else {
+        return SaveOutcome::Failed(format!("{doc}: there is no local text to save"));
+    };
+    let record = store.get(doc).cloned();
+    let base_ts = record.as_ref().and_then(|r| r.ts.clone());
+    let base = match (&record, &base_ts, truth) {
+        (_, Some(ts), _) => Base::Ts(ts),
+        (Some(_), None, _) => Base::New,
+        (None, None, Truth::Files) => Base::Force,
+        // A copy never synced from IRIS (no pre-edit refresh ran): whatever IRIS holds, this edit
+        // was not based on it. A new document is the one case that is safe.
+        (None, None, Truth::Iris) => Base::New,
+    };
+    match put_checked(iris, client, doc, local_text, base).await {
+        PutOutcome::Saved { ts } => {
+            // Read back what IRIS stored: a source-control hook may have changed it (CCR inserts
+            // `SrcVer`), and its timestamp is the base of the next save.
+            let (stored_ts, stored_text) = match fetch_doc(iris, client, doc).await {
+                Ok(Some(r)) => (Some(r.ts), Some(r.text)),
+                _ => (ts, None),
+            };
+            let mut rewritten = false;
+            let mut sha = text_sha(local_text);
+            if truth == Truth::Iris {
+                if let Some(text) = &stored_text {
+                    if *text != normalize(local_text) {
+                        if let Err(e) = std::fs::write(file, text) {
+                            return SaveOutcome::Failed(format!(
+                                "{doc} was saved, but IRIS changed its text and the local file \
+                                 could not be updated ({e}): read it from IRIS before editing again"
+                            ));
+                        }
+                        rewritten = true;
+                        sha = text_sha(text);
+                    }
+                }
+            }
+            store.set(
+                doc,
+                DocRecord {
+                    ts: stored_ts,
+                    sha256: sha,
+                    path: rel_path.to_string(),
+                },
+            );
+            SaveOutcome::Saved { rewritten }
+        }
+        PutOutcome::Conflict { server } => {
+            let server = match server {
+                Some(s) => s,
+                None => match fetch_doc(iris, client, doc).await {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        return SaveOutcome::Failed(format!(
+                            "IRIS refused {doc} as changed, and then reported it absent"
+                        ))
+                    }
+                    Err(e) => return SaveOutcome::Failed(e),
+                },
+            };
+            let server_copy = match store.write_conflict_copy(doc, &server.text) {
+                Ok(p) => p,
+                Err(e) => return SaveOutcome::Failed(e),
+            };
+            // The local edits are not in IRIS; keep their hash out of the record, so a refresh
+            // never overwrites them, and take the server's timestamp as the base of the merge.
+            let sha = record
+                .as_ref()
+                .map(|r| r.sha256.clone())
+                .unwrap_or_default();
+            store.set(
+                doc,
+                DocRecord {
+                    ts: Some(server.ts),
+                    sha256: sha,
+                    path: rel_path.to_string(),
+                },
+            );
+            SaveOutcome::Conflict { server_copy }
+        }
+        PutOutcome::Refused(msg) => SaveOutcome::Refused(msg),
+        PutOutcome::Failed(msg) => SaveOutcome::Failed(msg),
+    }
+}
+
+/// What to do before an edit, when IRIS holds the truth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreEdit {
+    /// The local copy is IRIS's current version (or a new document): edit it.
+    Proceed,
+    /// The local file now holds IRIS's current version; the edit must be redone on it.
+    Refreshed { why: String },
+    /// Both changed: the local edits are not in IRIS, and IRIS changed too. The server's text is at
+    /// `server_copy`; merge, then save.
+    Conflict { server_copy: PathBuf },
+    /// Nothing could be established; the edit should not start on this copy.
+    Unknown(String),
+}
+
+/// Before an edit of `doc`, make sure the local copy is the version IRIS holds.
+pub async fn refresh_before_edit(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    store: &mut SyncStore,
+    doc: &str,
+    local: LocalCopy<'_>,
+) -> PreEdit {
+    let (file, rel_path, local_text) = (local.file, local.rel_path, local.text);
+    let record = store.get(doc).cloned();
+    let server = match fetch_doc(iris, client, doc).await {
+        Ok(s) => s,
+        Err(e) => {
+            return PreEdit::Unknown(format!(
+                "{e}. With IRIS as the truth, an edit starts from the version IRIS holds, so the \
+                 local copy may be stale: check the connection (check_config), then edit again."
+            ))
+        }
+    };
+    let Some(server) = server else {
+        if record.as_ref().and_then(|r| r.ts.as_ref()).is_some() {
+            return PreEdit::Unknown(format!(
+                "{doc} no longer exists in IRIS: it was deleted there after this copy was taken. \
+                 Ask the user before creating it again."
+            ));
+        }
+        // A new document: nothing to compare against yet.
+        store.set(
+            doc,
+            DocRecord {
+                ts: None,
+                sha256: local_text.map(text_sha).unwrap_or_default(),
+                path: rel_path.to_string(),
+            },
+        );
+        return PreEdit::Proceed;
+    };
+    let record_ts = record.as_ref().and_then(|r| r.ts.clone());
+    if record_ts.as_deref() == Some(server.ts.as_str()) {
+        return PreEdit::Proceed;
+    }
+    let record_it = |store: &mut SyncStore, sha: String| {
+        store.set(
+            doc,
+            DocRecord {
+                ts: Some(server.ts.clone()),
+                sha256: sha,
+                path: rel_path.to_string(),
+            },
+        );
+    };
+    let write_server = |why: String| -> PreEdit {
+        match std::fs::write(file, &server.text) {
+            Ok(()) => PreEdit::Refreshed { why },
+            Err(e) => PreEdit::Unknown(format!(
+                "{doc} changed in IRIS and the local copy could not be refreshed ({e})"
+            )),
+        }
+    };
+    match local_text {
+        None => {
+            record_it(store, text_sha(&server.text));
+            write_server(format!(
+                "{doc} already exists in IRIS: the file now holds IRIS's version. Read it and edit \
+                 it, rather than writing a new one over it."
+            ))
+        }
+        Some(local) if normalize(local) == server.text => {
+            record_it(store, text_sha(local));
+            PreEdit::Proceed
+        }
+        Some(local) => {
+            let unsynced = record
+                .as_ref()
+                .is_some_and(|r| !r.sha256.is_empty() && r.sha256 != text_sha(local));
+            if unsynced {
+                let server_copy = match store.write_conflict_copy(doc, &server.text) {
+                    Ok(p) => p,
+                    Err(e) => return PreEdit::Unknown(e),
+                };
+                let keep = record.map(|r| r.sha256).unwrap_or_default();
+                record_it(store, keep);
+                PreEdit::Conflict { server_copy }
+            } else {
+                record_it(store, text_sha(&server.text));
+                write_server(format!(
+                    "{doc} changed in IRIS since this copy was taken{}: the file now holds IRIS's \
+                     version. Read it again, then redo the edit on it.",
+                    match record_ts {
+                        Some(old) => format!(" ({old} -> {})", server.ts),
+                        None => String::new(),
+                    }
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_text_ignores_line_endings_and_trailing_blank_lines() {
+        assert_eq!(normalize("A\r\nB"), "A\nB\n");
+        assert_eq!(normalize("A\nB\n\n\n"), "A\nB\n");
+        assert_eq!(text_sha("A\r\nB"), text_sha("A\nB\n"));
+        assert_ne!(text_sha("A\nB\n"), text_sha("A\nC\n"));
+    }
+
+    #[test]
+    fn a_store_is_per_server_and_namespace_and_survives_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude/iris-legacy-sync.json");
+        let mut s = SyncStore::load(&path, "http://h:1", "APP").expect("missing = empty");
+        assert!(s.get("A.mac").is_none());
+        s.set(
+            "A.MAC",
+            DocRecord {
+                ts: Some("2026-12-11 10:00:00.000".into()),
+                sha256: text_sha("x"),
+                path: "src/A.mac".into(),
+            },
+        );
+        s.save().unwrap();
+        let again = SyncStore::load(&path, "http://h:1", "app").unwrap();
+        assert_eq!(
+            again.get("A.mac").map(|r| r.path.as_str()),
+            Some("src/A.mac"),
+            "names and namespaces ignore case"
+        );
+        let other = SyncStore::load(&path, "http://h:1", "OTHER").unwrap();
+        assert!(
+            other.get("A.mac").is_none(),
+            "another namespace's records vouch for nothing"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_store_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let e = SyncStore::load(&path, "http://h:1", "APP").unwrap_err();
+        assert!(e.contains("not readable JSON"), "{e}");
+    }
+
+    #[test]
+    fn a_conflict_copy_goes_beside_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::load(&dir.path().join(".claude/s.json"), "h", "N").unwrap();
+        let p = s.write_conflict_copy("A.mac", "ROUTINE A\n").unwrap();
+        assert!(
+            p.ends_with(".claude/iris-legacy-conflicts/A.mac"),
+            "{}",
+            p.display()
+        );
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "ROUTINE A\n");
+    }
+
+    // ── against a mock Atelier ───────────────────────────────────────────────────────────────
+    mod atelier {
+        use super::super::*;
+        use crate::iris::connection::DiscoverySource;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const DOC: &str = "DEMO.mac";
+        const P: &str = "/api/atelier/v1/USER/doc/DEMO.mac";
+
+        fn conn(server: &MockServer) -> IrisConnection {
+            IrisConnection::new(
+                server.uri(),
+                "USER",
+                "_SYSTEM",
+                "SYS",
+                DiscoverySource::ExplicitFlag,
+            )
+        }
+
+        fn doc_body(ts: &str, lines: &[&str]) -> serde_json::Value {
+            serde_json::json!({"status": {"errors": []}, "console": [],
+                "result": {"name": DOC, "ts": ts, "content": lines}})
+        }
+
+        async fn serve_get(server: &MockServer, ts: &str, lines: &[&str]) {
+            Mock::given(method("GET"))
+                .and(path(P))
+                .respond_with(ResponseTemplate::new(200).set_body_json(doc_body(ts, lines)))
+                .mount(server)
+                .await;
+        }
+
+        struct Fixture {
+            _dir: tempfile::TempDir,
+            file: PathBuf,
+            store: SyncStore,
+        }
+
+        fn fixture(local: Option<&str>, record: Option<(&str, &str)>) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("DEMO.mac");
+            if let Some(t) = local {
+                std::fs::write(&file, t).unwrap();
+            }
+            let mut store =
+                SyncStore::load(&dir.path().join(".claude/sync.json"), "h", "USER").unwrap();
+            if let Some((ts, synced_text)) = record {
+                store.set(
+                    DOC,
+                    DocRecord {
+                        ts: Some(ts.into()),
+                        sha256: text_sha(synced_text),
+                        path: "DEMO.mac".into(),
+                    },
+                );
+            }
+            Fixture {
+                _dir: dir,
+                file,
+                store,
+            }
+        }
+
+        fn local<'a>(file: &'a Path, text: Option<&'a str>) -> LocalCopy<'a> {
+            LocalCopy {
+                file,
+                rel_path: "DEMO.mac",
+                text,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_current_copy_is_edited_as_it_is() {
+            let server = MockServer::start().await;
+            serve_get(&server, "T1", &["ROUTINE DEMO", " quit"]).await;
+            let mut f = fixture(
+                Some("ROUTINE DEMO\n quit\n"),
+                Some(("T1", "ROUTINE DEMO\n quit\n")),
+            );
+            let r = refresh_before_edit(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some("ROUTINE DEMO\n quit\n")),
+            )
+            .await;
+            assert_eq!(r, PreEdit::Proceed);
+        }
+
+        #[tokio::test]
+        async fn a_copy_iris_changed_is_refreshed_and_the_edit_redone() {
+            let server = MockServer::start().await;
+            serve_get(&server, "T2", &["ROUTINE DEMO", " write 2", " quit"]).await;
+            let old = "ROUTINE DEMO\n quit\n";
+            let mut f = fixture(Some(old), Some(("T1", old)));
+            let r = refresh_before_edit(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(old)),
+            )
+            .await;
+            assert!(matches!(r, PreEdit::Refreshed { .. }), "{r:?}");
+            assert!(std::fs::read_to_string(&f.file)
+                .unwrap()
+                .contains("write 2"));
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T2"));
+        }
+
+        #[tokio::test]
+        async fn local_edits_and_a_change_in_iris_are_a_conflict_not_an_overwrite() {
+            let server = MockServer::start().await;
+            serve_get(
+                &server,
+                "T2",
+                &["ROUTINE DEMO", " write \"theirs\"", " quit"],
+            )
+            .await;
+            let synced = "ROUTINE DEMO\n quit\n";
+            let mine = "ROUTINE DEMO\n write \"mine\"\n quit\n";
+            let mut f = fixture(Some(mine), Some(("T1", synced)));
+            let r = refresh_before_edit(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+            )
+            .await;
+            let PreEdit::Conflict { server_copy } = r else {
+                panic!("{r:?}")
+            };
+            assert!(std::fs::read_to_string(&server_copy)
+                .unwrap()
+                .contains("theirs"));
+            assert!(
+                std::fs::read_to_string(&f.file).unwrap().contains("mine"),
+                "local edits kept"
+            );
+            let rec = f.store.get(DOC).unwrap();
+            assert_eq!(
+                rec.ts.as_deref(),
+                Some("T2"),
+                "the merge is based on IRIS's version"
+            );
+            assert_eq!(
+                rec.sha256,
+                text_sha(synced),
+                "and the local edits still read as unsynced"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_new_document_proceeds() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(P))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let mut f = fixture(None, None);
+            let r = refresh_before_edit(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, None),
+            )
+            .await;
+            assert_eq!(r, PreEdit::Proceed);
+            assert_eq!(f.store.get(DOC).unwrap().ts, None);
+        }
+
+        #[tokio::test]
+        async fn a_save_is_checked_and_what_a_hook_changed_comes_back() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .and(header("If-None-Match", "T1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(doc_body("T2", &[])))
+                .expect(1)
+                .mount(&server)
+                .await;
+            // The source-control hook added a line on save.
+            serve_get(
+                &server,
+                "T2",
+                &["ROUTINE DEMO", " ; $Id$", " write 1", " quit"],
+            )
+            .await;
+            let mine = "ROUTINE DEMO\n write 1\n quit\n";
+            let mut f = fixture(Some(mine), Some(("T1", "ROUTINE DEMO\n quit\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+                Truth::Iris,
+            )
+            .await;
+            assert_eq!(r, SaveOutcome::Saved { rewritten: true });
+            assert!(std::fs::read_to_string(&f.file).unwrap().contains("$Id$"));
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T2"));
+        }
+
+        #[tokio::test]
+        async fn a_save_over_a_newer_version_is_a_conflict() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .respond_with(
+                    ResponseTemplate::new(409)
+                        .set_body_json(doc_body("T9", &["ROUTINE DEMO", " write \"theirs\""])),
+                )
+                .mount(&server)
+                .await;
+            let mine = "ROUTINE DEMO\n write \"mine\"\n";
+            let mut f = fixture(Some(mine), Some(("T1", "ROUTINE DEMO\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+                Truth::Iris,
+            )
+            .await;
+            let SaveOutcome::Conflict { server_copy } = r else {
+                panic!("{r:?}")
+            };
+            assert!(std::fs::read_to_string(server_copy)
+                .unwrap()
+                .contains("theirs"));
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T9"));
+        }
+
+        #[tokio::test]
+        async fn files_as_the_truth_overwrite_on_the_first_upload_only() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .and(query_param("ignoreConflict", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(doc_body("T5", &[])))
+                .expect(1)
+                .mount(&server)
+                .await;
+            serve_get(&server, "T5", &["ROUTINE DEMO"]).await;
+            let mut f = fixture(Some("ROUTINE DEMO\n"), None);
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some("ROUTINE DEMO\n")),
+                Truth::Files,
+            )
+            .await;
+            assert_eq!(r, SaveOutcome::Saved { rewritten: false });
+            assert_eq!(
+                f.store.get(DOC).unwrap().ts.as_deref(),
+                Some("T5"),
+                "the next one is checked"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_hook_refusal_is_reported_and_nothing_is_recorded() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": [{"error": "ERROR #5865: not checked out"}]},
+                    "result": {}})))
+                .mount(&server)
+                .await;
+            let mut f = fixture(Some("ROUTINE DEMO\n"), Some(("T1", "ROUTINE DEMO\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some("ROUTINE DEMO\n write 1\n")),
+                Truth::Iris,
+            )
+            .await;
+            assert_eq!(
+                r,
+                SaveOutcome::Refused("ERROR #5865: not checked out".into())
+            );
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T1"));
+        }
+    }
+}
