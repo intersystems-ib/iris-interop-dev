@@ -73,6 +73,7 @@ const REMEDIES: &[(&str, &str)] = &[
     ("COMPARE_DOC_UNREADABLE", "the document could not be read from one of the two namespaces, so the copies were NOT compared — this is neither 'they differ' nor 'they match'; the payload names which side and what IRIS said, so read that document there with iris_doc(mode=get) to see the failure directly, then re-run"),
     ("COMPARE_SIDE_UNREADABLE", "one of the two namespaces could not be listed, so nothing was compared and the pair is NOT reported as matching; the payload names which side — check that namespace exists with check_config and that this user can read it, then re-run"),
     ("COMPILE_ERROR", "the source was written but IRIS refused to compile it; the message and compile_console carry the ObjectScript errors — fix those rather than retrying the same source"),
+    ("DOC_CONFLICT", "under CCR a put is checked against the version this session read, and IRIS holds another one; iris_doc(mode=get) it, apply the change to that version, then put it again"),
     ("COMPILE_TIME_CODE_BLOCKED", "the write carries a body that runs at compile time; read the generator, then either drop CodeMode=objectgenerator or unset IRIS_BLOCK_CODEGEN for code you have audited"),
     ("CONFIG_ITEM_INVALID", "a config item names a business type IRIS cannot run; the payload names the item — fix its class or remove it from the production, then recompile"),
     ("CONTAINER_NOT_FOUND", "no running container matched that name; the payload lists the ones that are up — pass one of those, or start the container first"),

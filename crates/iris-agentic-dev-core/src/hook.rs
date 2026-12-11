@@ -12,6 +12,7 @@
 //! counting them shows that.
 
 use crate::iris::connection::IrisConnection;
+use crate::tools::doc::DocumentWrite;
 use std::path::{Path, PathBuf};
 
 /// What the hook has to say.
@@ -111,11 +112,26 @@ pub async fn upload_and_compile(
     // A 2xx can still carry a refusal in the envelope, the same shape as a locked document on
     // delete. Reading only the status would let the compile below report on the OLD copy, which is
     // the original defect wearing a different hat.
+    //
+    // #417: and not only in `status.errors`. A server-side source-control hook that refuses the
+    // save (OnBeforeSave) arrives as HTTP 200 with `status.errors` EMPTY and the refusal in
+    // `result.status` (measured on IRIS 2026.1), the #566 shape: reading `status.errors` alone
+    // compiled the old copy and answered "no errors" for an edit IRIS never stored.
     let put_body: serde_json::Value = put_resp.json().await.unwrap_or_default();
-    if let Some(errs) = put_body["status"]["errors"].as_array() {
-        if !errs.is_empty() {
-            let msg = errs[0]["error"].as_str().unwrap_or("no reason given");
-            return could_not_tell(format!("IRIS would not store the source: {msg}"));
+    match crate::tools::doc::classify_document_write(&put_body) {
+        DocumentWrite::Stored => {}
+        DocumentWrite::Refused(msg) => {
+            return could_not_tell(format!(
+                "IRIS would not store the source: {msg}. With source control in the namespace, the \
+                 document may have to be checked out first (iris_source_control action=checkout)"
+            ))
+        }
+        DocumentWrite::Unreported => {
+            return could_not_tell(
+                "IRIS answered the upload with no outcome at all (no error, no result status), so \
+                 whether it stored the source is unknown"
+                    .to_string(),
+            )
         }
     }
 

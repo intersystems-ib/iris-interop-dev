@@ -297,14 +297,22 @@ pub async fn put_checked(
              document is unknown"
         ));
     }
-    if let Some(errs) = body["status"]["errors"].as_array() {
-        if let Some(first) = errs.first() {
-            let msg = first["error"].as_str().unwrap_or("no reason given");
-            return PutOutcome::Refused(msg.to_string());
-        }
-    }
-    PutOutcome::Saved {
-        ts: body["result"]["ts"].as_str().map(str::to_string),
+    // A refusal can arrive as HTTP 200 with `status.errors` empty and the reason in
+    // `result.status`: a source-control hook's OnBeforeSave does exactly that (measured on IRIS
+    // 2026.1). The classifier iris_doc uses reads both channels (#566).
+    match crate::tools::doc::classify_document_write(&body) {
+        crate::tools::doc::DocumentWrite::Stored => PutOutcome::Saved {
+            ts: body["result"]["ts"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        },
+        crate::tools::doc::DocumentWrite::Refused(msg) => PutOutcome::Refused(msg),
+        crate::tools::doc::DocumentWrite::Unreported => PutOutcome::Failed(
+            "IRIS answered the upload with no outcome at all (no error, no result status), so \
+             whether it stored the document is unknown"
+                .to_string(),
+        ),
     }
 }
 
@@ -376,6 +384,16 @@ pub async fn save_synced(
                 Ok(Some(r)) => (Some(r.ts), Some(r.text)),
                 _ => (ts, None),
             };
+            // Belt and braces: a save that happened moves the version. If IRIS still holds the
+            // version this edit started from, nothing was stored, whatever the answer said, and
+            // the read-back text is the OLD one: taking it for a hook's rewrite would put it over
+            // the edit.
+            if base_ts.is_some() && stored_ts == base_ts {
+                return SaveOutcome::Failed(format!(
+                    "IRIS reported {doc} saved, but still holds the version this edit started \
+                     from: treat the edit as not saved"
+                ));
+            }
             let mut rewritten = false;
             let mut sha = text_sha(local_text);
             if truth == Truth::Iris {
@@ -886,7 +904,7 @@ mod tests {
 
         fn doc_body(ts: &str, lines: &[&str]) -> serde_json::Value {
             serde_json::json!({"status": {"errors": []}, "console": [],
-                "result": {"name": DOC, "ts": ts, "content": lines}})
+                "result": {"name": DOC, "ts": ts, "content": lines, "status": ""}})
         }
 
         async fn serve_get(server: &MockServer, ts: &str, lines: &[&str]) {
@@ -1130,6 +1148,73 @@ mod tests {
                 f.store.get(DOC).unwrap().ts.as_deref(),
                 Some("T5"),
                 "the next one is checked"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_source_control_hook_refusal_leaves_the_file_and_the_record_alone() {
+            // As IRIS 2026.1 answered a refusing OnBeforeSave: HTTP 200, `status.errors` empty.
+            let server = MockServer::start().await;
+            let refusal = "ERROR #5001: probe hook: DEMO.MAC is not checked out";
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": [], "summary": ""}, "console": ["", refusal],
+                    "result": {"name": DOC, "ts": "", "content": "", "status": refusal}})))
+                .mount(&server)
+                .await;
+            serve_get(&server, "T1", &["ROUTINE DEMO"]).await;
+            let mine = "ROUTINE DEMO\n write \"mine\"\n";
+            let mut f = fixture(Some(mine), Some(("T1", "ROUTINE DEMO\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+                Truth::Iris,
+            )
+            .await;
+            assert_eq!(r, SaveOutcome::Refused(refusal.into()));
+            assert_eq!(
+                std::fs::read_to_string(&f.file).unwrap(),
+                mine,
+                "the edit is never overwritten"
+            );
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T1"));
+        }
+
+        #[tokio::test]
+        async fn a_save_that_did_not_move_the_version_is_not_taken_for_a_rewrite() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"status": {"errors": []}, "result": {"status": "", "ts": ""}}),
+                ))
+                .mount(&server)
+                .await;
+            // IRIS still holds the version the edit started from.
+            serve_get(&server, "T1", &["ROUTINE DEMO"]).await;
+            let mine = "ROUTINE DEMO\n write \"mine\"\n";
+            let mut f = fixture(Some(mine), Some(("T1", "ROUTINE DEMO\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+                Truth::Iris,
+            )
+            .await;
+            assert!(
+                matches!(r, SaveOutcome::Failed(ref m) if m.contains("not saved")),
+                "{r:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&f.file).unwrap(),
+                mine,
+                "the edit is never overwritten"
             );
         }
 
