@@ -131,7 +131,8 @@ fn every_capped_search_asks_for_the_probe_row() {
         ),
         (
             "iris_symbols_local",
-            "scan_workspace(&workspace, &p.query, probe_limit(limit))",
+            // #480 added `kinds` to the call.
+            "scan_workspace_kinds(&workspace, &p.query, probe_limit(limit), &p.kinds)",
         ),
     ] {
         assert!(
