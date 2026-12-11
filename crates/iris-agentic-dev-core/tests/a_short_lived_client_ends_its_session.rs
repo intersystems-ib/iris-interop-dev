@@ -8,13 +8,18 @@
 //! edits took all 64 units. #43 made a long-lived client reuse ONE session; these are the clients
 //! that do not live long enough to reuse it.
 //!
-//! What has to be true is about REQUESTS: the last one a short-lived client sends is
-//! `IRISLogout=end`, and it carries the cookie of the session the earlier requests opened. A
-//! logout without that cookie ends nothing, which is why each test asserts the cookie and not just
-//! the URL.
+//! What has to be true is about REQUESTS: the last one a short-lived client sends is the logout
+//! (`IRISLogout=end&CacheLogout=end`: Caché ignores the first, iris-legacy-kit#14), and it carries
+//! the cookie of the session the earlier requests opened. A logout without that cookie ends
+//! nothing, which is why each test asserts the cookie and not just the URL.
+//!
+//! The startup probe is not short-lived: its session becomes the server's (iris-legacy-kit#14), so
+//! it hands the session over instead of ending it, unless the server already holds one.
 
 use iris_agentic_dev_core::hook::{upload_compile_and_end_session, HookVerdict};
 use iris_agentic_dev_core::iris::connection::{DiscoverySource, IrisConnection};
+use iris_agentic_dev_core::iris::csp_session;
+use reqwest::cookie::CookieStore;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -63,6 +68,13 @@ fn is_logout(r: &Request) -> bool {
             .any(|(k, v)| k == "IRISLogout" && v == "end")
 }
 
+/// Caché ends a session only on `CacheLogout=end` (iris-legacy-kit#14).
+fn ends_it_on_cache_too(r: &Request) -> bool {
+    r.url
+        .query_pairs()
+        .any(|(k, v)| k == "CacheLogout" && v == "end")
+}
+
 fn cookie(r: &Request) -> String {
     r.headers
         .get("cookie")
@@ -84,6 +96,10 @@ fn assert_ends_its_session(rs: &[Request]) {
     assert!(
         is_logout(last),
         "the last request must end the session (IRISLogout=end); requests: {seen:?}"
+    );
+    assert!(
+        ends_it_on_cache_too(last),
+        "the logout must end the session on Caché too (CacheLogout=end); requests: {seen:?}"
     );
     assert!(
         cookie(last).contains("abc123"),
@@ -153,11 +169,9 @@ async fn the_hook_ends_its_session_when_the_upload_is_refused() {
     assert_ends_its_session(&rs);
 }
 
-/// The startup probe asks two questions (the Atelier root, then SystemMode) on one session, and
-/// ends it: the client it used is dropped when the probe returns.
-#[tokio::test]
-async fn the_probe_shares_one_session_and_ends_it() {
-    let server = MockServer::start().await;
+/// IRIS's answers to the probe's two questions (the Atelier root, then SystemMode); the root opens
+/// the session `abc123`.
+async fn mount_probe_answers(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/atelier/"))
         .and(|r: &Request| !is_logout(r))
@@ -166,7 +180,7 @@ async fn the_probe_shares_one_session_and_ends_it() {
             "console": [],
             "result": {"content": {"version": "IRIS for UNIX 2027.1", "api": 8}}
         })))
-        .mount(&server)
+        .mount(server)
         .await;
     Mock::given(method("POST"))
         .and(path_regex(r"^/api/atelier/v8/%25SYS/action/query$"))
@@ -175,9 +189,46 @@ async fn the_probe_shares_one_session_and_ends_it() {
             "console": [],
             "result": {"content": [{"Value": "DEVELOPMENT"}]}
         })))
+        .mount(server)
+        .await;
+    mount_logout(server).await;
+}
+
+/// wiremock reuses ports across tests, and the stores are process-wide: start from no session on
+/// this server, cookie or record, in the shared store and in this identity's. Other tests open
+/// theirs at `/` as well as at `/api/atelier/`.
+fn no_session_recorded(server: &MockServer) {
+    let root = format!("{}/api/atelier/", server.uri());
+    let url = reqwest::Url::parse(&root).unwrap();
+    let name = SESSION.split('=').next().unwrap();
+    for store in [
+        csp_session::shared_store(),
+        csp_session::store_for(&server.uri(), "_SYSTEM"),
+    ] {
+        for path in ["/", "/api/atelier/"] {
+            let gone =
+                reqwest::header::HeaderValue::from_str(&format!("{name}=; path={path}; Max-Age=0"))
+                    .unwrap();
+            store.set_cookies(&mut std::iter::once(&gone), &url);
+        }
+    }
+    csp_session::forget_everywhere(&root);
+}
+
+/// iris-legacy-kit#14: the probe asks its two questions on one session and hands it to the server,
+/// which rides on it and ends it once, at exit. The probe used to end it and the server's first
+/// call opened another: two sessions per server start, and on Caché, which ignored the logout,
+/// both stayed for the web application's timeout.
+#[tokio::test]
+async fn the_probe_hands_its_session_to_the_server() {
+    let server = MockServer::start().await;
+    mount_probe_answers(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/atelier/v8/USER/docnames/CLS"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_envelope()))
         .mount(&server)
         .await;
-    mount_logout(&server).await;
+    no_session_recorded(&server);
 
     let mut c = conn(&server);
     c.probe().await;
@@ -197,7 +248,108 @@ async fn the_probe_shares_one_session_and_ends_it() {
         cookie(query).contains("abc123"),
         "the probe's second request must reuse the session the first opened: {seen:?}"
     );
-    assert_ends_its_session(&rs);
+    assert!(
+        !rs.iter().any(is_logout),
+        "the probe must not end the session the server goes on with: {seen:?}"
+    );
+
+    // The server's client (the shared store) rides on the probe's session.
+    let client = IrisConnection::http_client().expect("client");
+    client
+        .get(format!("{}/api/atelier/v8/USER/docnames/CLS", server.uri()))
+        .basic_auth("_SYSTEM", Some("SYS"))
+        .send()
+        .await
+        .expect("the call");
+    let rs = server.received_requests().await.expect("recording on");
+    let call = rs.last().expect("the call was recorded");
+    assert!(
+        cookie(call).contains("abc123"),
+        "the server's first call must ride on the probe's session, not open a second: {:?}",
+        describe(&rs)
+    );
+    // ...and so do the interop and admin handlers (this identity's store).
+    let root = format!("{}/api/atelier/", server.uri());
+    let identity = csp_session::store_for(&c.base_url, &c.username);
+    let sent = identity
+        .cookies(&reqwest::Url::parse(&root).unwrap())
+        .map(|h| h.to_str().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    assert!(sent.contains("abc123"), "identity store sends {sent:?}");
+
+    // At exit the session is ended once, though two stores hold it.
+    tokio::task::spawn_blocking(|| csp_session::logout_blocking(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let rs = server.received_requests().await.expect("recording on");
+    let logouts: Vec<&Request> = rs
+        .iter()
+        .filter(|r| is_logout(r) && cookie(r).contains("abc123"))
+        .collect();
+    assert_eq!(
+        logouts.len(),
+        1,
+        "one logout for the one session: {:?}",
+        describe(&rs)
+    );
+    assert!(ends_it_on_cache_too(logouts[0]), "{:?}", describe(&rs));
+    assert!(
+        !identity.has_session_for(&root) && !csp_session::shared_store().has_session_for(&root),
+        "both stores forget the session once it is ended"
+    );
+    no_session_recorded(&server);
+}
+
+/// A re-probe (after a config reload) finds the server holding a session already: it keeps that
+/// one and ends its own, so the reload adds no session.
+#[tokio::test]
+async fn a_re_probe_ends_its_own_session_and_keeps_the_servers() {
+    let server = MockServer::start().await;
+    mount_probe_answers(&server).await;
+    no_session_recorded(&server);
+    let root = format!("{}/api/atelier/", server.uri());
+    let root_url = reqwest::Url::parse(&root).unwrap();
+    let c0 = conn(&server);
+    let held = reqwest::header::HeaderValue::from_static(
+        "CSPSESSIONID-SP-52773-UP-api-atelier-=held1; path=/api/atelier/; httpOnly;",
+    );
+    for store in [
+        csp_session::shared_store(),
+        csp_session::store_for(&c0.base_url, &c0.username),
+    ] {
+        store.set_cookies(&mut std::iter::once(&held), &root_url);
+    }
+
+    let mut c = conn(&server);
+    c.probe().await;
+
+    let rs = server.received_requests().await.expect("recording on");
+    let seen = describe(&rs);
+    let logouts: Vec<&Request> = rs.iter().filter(|r| is_logout(r)).collect();
+    assert_eq!(logouts.len(), 1, "the probe ends its own session: {seen:?}");
+    assert!(
+        cookie(logouts[0]).contains("abc123") && !cookie(logouts[0]).contains("held1"),
+        "with the probe's cookie, not the server's: {seen:?}"
+    );
+    assert!(ends_it_on_cache_too(logouts[0]), "{seen:?}");
+    for store in [
+        csp_session::shared_store(),
+        csp_session::store_for(&c.base_url, &c.username),
+    ] {
+        assert!(
+            store.has_session_for(&root),
+            "the server's session is still recorded"
+        );
+        let sent = store
+            .cookies(&root_url)
+            .map(|h| h.to_str().unwrap_or_default().to_string())
+            .unwrap_or_default();
+        assert!(
+            sent.contains("held1") && !sent.contains("abc123"),
+            "the server goes on with its own session: {sent:?}"
+        );
+    }
+    no_session_recorded(&server);
 }
 
 // ── the server's own calls ride on its session ───────────────────────────────────────────────

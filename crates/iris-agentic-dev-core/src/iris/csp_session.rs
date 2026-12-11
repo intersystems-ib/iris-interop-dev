@@ -14,13 +14,17 @@
 //! is the store of the clients built without a connection ([`IrisConnection::http_client`]).
 //!
 //! Each store records the path of every `CSPSESSIONID*` cookie IRIS sets, and [`logout_blocking`]
-//! sends `?IRISLogout=end` to each when the process ends. IRIS ends the session the cookie names
+//! sends [`LOGOUT_QUERY`] to each when the process ends. IRIS ends the session the cookie names
 //! and answers 401 with no body, so the reply is not checked. Ported from upstream iris-agentic-dev
 //! e068a8d (its #132), keyed per identity as upstream later did (its 171 S7).
 //!
+//! The startup probe hands its session to the stores the connection's later calls use
+//! ([`CspSessionStore::hand_over`]), so a server holds one session from its first request to its
+//! exit (iris-legacy-kit#14).
+//!
 //! [`IrisConnection::http_client`]: crate::iris::connection::IrisConnection::http_client
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -30,12 +34,24 @@ use reqwest::Url;
 
 const SESSION_COOKIE_PREFIX: &str = "CSPSESSIONID";
 
+/// The query that ends the CSP session its request's cookie names, on IRIS and on Caché.
+///
+/// IRIS reads `IRISLogout`. Caché reads only `CacheLogout`: it answers `IRISLogout=end` with a 200
+/// and the session stays until the web application's timeout (iris-legacy-kit#14, where each MCP
+/// server start left two sessions on Caché 2018.1, and Caché charges a unit per connection past 25
+/// for one user). Measured 2026-12-10 with a session's cookie and no credentials, then a request
+/// with the cookie alone (401 = ended): IRIS 2026.1 and IRIS 2018.1 end it on either parameter and
+/// on both; Caché 2018.1.13 on `CacheLogout` and on both, never on `IRISLogout` alone.
+pub const LOGOUT_QUERY: &str = "IRISLogout=end&CacheLogout=end";
+
 /// A `reqwest` cookie jar that also records where each CSP session lives.
 #[derive(Default)]
 pub struct CspSessionStore {
     jar: Jar,
-    /// `origin + cookie path` of each session, e.g. `http://localhost:52773/api/atelier/`.
-    sessions: Mutex<BTreeSet<String>>,
+    /// `origin + cookie path` of each session, e.g. `http://localhost:52773/api/atelier/`, with
+    /// the last `Set-Cookie` that named it and the URL it came from, so that [`Self::hand_over`]
+    /// can give the session to another store.
+    sessions: Mutex<BTreeMap<String, (HeaderValue, Url)>>,
 }
 
 impl CspSessionStore {
@@ -43,13 +59,63 @@ impl CspSessionStore {
         Self::default()
     }
 
-    /// One `?IRISLogout=end` URL per CSP session this store has seen and not yet ended.
+    /// One logout URL ([`LOGOUT_QUERY`]) per CSP session this store has seen and not yet ended.
     pub fn logout_urls(&self) -> Vec<String> {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|base| format!("{base}?{LOGOUT_QUERY}"))
+            .collect()
+    }
+
+    /// Whether this store holds a session that `url` falls under.
+    pub fn has_session_for(&self, url: &str) -> bool {
+        let Some(target) = origin_and_path(url) else {
+            return false;
+        };
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|base| target.starts_with(base.as_str()))
+    }
+
+    /// Give `to` every session this store holds, cookie and record alike: a request through `to`
+    /// then rides on the session instead of opening one, and `to` ends it at exit. Returns how
+    /// many sessions were handed over.
+    pub fn hand_over(&self, to: &CspSessionStore) -> usize {
+        let sessions: Vec<(HeaderValue, Url)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for (header, url) in &sessions {
+            to.set_cookies(&mut std::iter::once(header), url);
+        }
+        sessions.len()
+    }
+
+    /// Each session's logout URL with the `name=value` of the cookie that names it: what
+    /// identifies one session across the stores it was handed to.
+    fn logouts(&self) -> Vec<Logout> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|base| format!("{base}?IRISLogout=end"))
+            .map(|(base, (header, _))| {
+                let id = header
+                    .to_str()
+                    .unwrap_or_default()
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                (format!("{base}?{LOGOUT_QUERY}"), id)
+            })
             .collect()
     }
 
@@ -62,7 +128,7 @@ impl CspSessionStore {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|base| !target.starts_with(base.as_str()));
+            .retain(|base, _| !target.starts_with(base.as_str()));
     }
 
     fn record(&self, header: &HeaderValue, url: &Url) {
@@ -95,7 +161,10 @@ impl CspSessionStore {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(format!("{}{path}", url.origin().ascii_serialization()));
+            .insert(
+                format!("{}{path}", url.origin().ascii_serialization()),
+                (header.clone(), url.clone()),
+            );
     }
 }
 
@@ -150,8 +219,11 @@ pub fn store_for(base_url: &str, username: &str) -> Arc<CspSessionStore> {
         .clone()
 }
 
-/// Every store that has seen a session, with its logout URLs.
-fn stores_with_sessions() -> Vec<(Arc<CspSessionStore>, Vec<String>)> {
+/// A logout URL and the `name=value` of the session cookie it ends.
+type Logout = (String, String);
+
+/// Every store that has seen a session, with its logouts ([`CspSessionStore::logouts`]).
+fn stores_with_sessions() -> Vec<(Arc<CspSessionStore>, Vec<Logout>)> {
     let identities: Vec<Arc<CspSessionStore>> = IDENTITIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -161,7 +233,7 @@ fn stores_with_sessions() -> Vec<(Arc<CspSessionStore>, Vec<String>)> {
     std::iter::once(SHARED.clone())
         .chain(identities)
         .map(|s| {
-            let urls = s.logout_urls();
+            let urls = s.logouts();
             (s, urls)
         })
         .filter(|(_, urls)| !urls.is_empty())
@@ -179,6 +251,9 @@ pub fn forget_everywhere(url: &str) {
         store.forget(url);
     }
 }
+
+/// The client one logout goes through, and the stores that forget the session once it is sent.
+type Holders = (reqwest::Client, Vec<Arc<CspSessionStore>>);
 
 /// End every CSP session any store has seen. Waits at most `timeout` in all; a session it cannot
 /// end still times out on its own.
@@ -200,7 +275,10 @@ pub fn logout_blocking(timeout: Duration) {
             return;
         };
         rt.block_on(async {
-            let mut sends = tokio::task::JoinSet::new();
+            // A session the probe handed to two stores (the shared one and its identity's) is
+            // ended once: keyed by URL and the cookie IRIS set for it, every store that holds it
+            // forgets it when the one logout is sent.
+            let mut by_session: BTreeMap<Logout, Holders> = BTreeMap::new();
             for (store, urls) in stores {
                 // A session ends only when the logout carries its cookie, so each store logs out
                 // through a client that holds it.
@@ -211,16 +289,22 @@ pub fn logout_blocking(timeout: Duration) {
                 else {
                     continue;
                 };
-                for url in urls {
-                    let client = client.clone();
-                    let store = store.clone();
-                    sends.spawn(async move {
-                        match client.get(&url).timeout(timeout).send().await {
-                            Ok(_) => store.forget(&url),
-                            Err(e) => tracing::debug!("CSP logout {url} failed: {e}"),
-                        }
-                    });
+                for key in urls {
+                    by_session
+                        .entry(key)
+                        .or_insert_with(|| (client.clone(), Vec::new()))
+                        .1
+                        .push(store.clone());
                 }
+            }
+            let mut sends = tokio::task::JoinSet::new();
+            for ((url, _), (client, holders)) in by_session {
+                sends.spawn(async move {
+                    match client.get(&url).timeout(timeout).send().await {
+                        Ok(_) => holders.iter().for_each(|s| s.forget(&url)),
+                        Err(e) => tracing::debug!("CSP logout {url} failed: {e}"),
+                    }
+                });
             }
             while sends.join_next().await.is_some() {}
         });
@@ -248,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             s.logout_urls(),
-            vec!["http://localhost:52773/api/atelier/?IRISLogout=end"]
+            vec!["http://localhost:52773/api/atelier/?IRISLogout=end&CacheLogout=end"]
         );
     }
 
@@ -274,7 +358,7 @@ mod tests {
         );
         assert_eq!(
             s.logout_urls(),
-            vec!["http://h:1/api/atelier/v1/USER/doc/?IRISLogout=end"]
+            vec!["http://h:1/api/atelier/v1/USER/doc/?IRISLogout=end&CacheLogout=end"]
         );
     }
 
@@ -287,8 +371,110 @@ mod tests {
             "http://h:1/api/atelier/",
         );
         set_cookie(&s, "CSPSESSIONID=b; path=/api/oms/", "http://h:1/api/oms/x");
-        s.forget("http://h:1/api/atelier/?IRISLogout=end");
-        assert_eq!(s.logout_urls(), vec!["http://h:1/api/oms/?IRISLogout=end"]);
+        s.forget("http://h:1/api/atelier/?IRISLogout=end&CacheLogout=end");
+        assert_eq!(
+            s.logout_urls(),
+            vec!["http://h:1/api/oms/?IRISLogout=end&CacheLogout=end"]
+        );
+    }
+
+    /// iris-legacy-kit#14: Caché ignores `IRISLogout` and IRIS once may ignore `CacheLogout`, so the
+    /// logout names both. Each half is asserted on its own: dropping either one keeps the other's
+    /// product logging out and leaves this product's sessions for the timeout.
+    #[test]
+    fn the_logout_ends_the_session_on_iris_and_on_cache() {
+        let s = CspSessionStore::new();
+        set_cookie(
+            &s,
+            "CSPSESSIONID=a; path=/api/atelier/",
+            "http://h:1/api/atelier/",
+        );
+        let urls = s.logout_urls();
+        let url = Url::parse(&urls[0]).unwrap();
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert!(
+            pairs.contains(&("IRISLogout".into(), "end".into())),
+            "IRIS: {urls:?}"
+        );
+        assert!(
+            pairs.contains(&("CacheLogout".into(), "end".into())),
+            "Caché: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn has_session_for_a_url_under_the_session_path() {
+        let s = CspSessionStore::new();
+        assert!(
+            !s.has_session_for("http://h:1/api/atelier/"),
+            "control: empty"
+        );
+        set_cookie(
+            &s,
+            "CSPSESSIONID=a; path=/api/atelier/",
+            "http://h:1/api/atelier/",
+        );
+        assert!(s.has_session_for("http://h:1/api/atelier/"));
+        assert!(s.has_session_for("http://h:1/api/atelier/v2/USER/doc/A.cls"));
+        assert!(
+            !s.has_session_for("http://h:1/api/oms/"),
+            "another application"
+        );
+        assert!(
+            !s.has_session_for("http://h:2/api/atelier/"),
+            "another server"
+        );
+    }
+
+    /// The probe's session goes to the store the server's calls use: the cookie is sent from there,
+    /// and the session is logged out from there.
+    #[test]
+    fn a_handed_over_session_is_sent_and_logged_out_by_its_new_store() {
+        let probe = CspSessionStore::new();
+        let server = CspSessionStore::new();
+        set_cookie(
+            &probe,
+            "CSPSESSIONID-SP-52773-UP-api-atelier-=p1; path=/api/atelier/; httpOnly;",
+            "http://h:1/api/atelier/",
+        );
+        let call = Url::parse("http://h:1/api/atelier/v2/USER/action/query").unwrap();
+        assert!(
+            server.cookies(&call).is_none(),
+            "control: nothing to send yet"
+        );
+
+        assert_eq!(probe.hand_over(&server), 1);
+
+        let sent = server
+            .cookies(&call)
+            .expect("the server's store sends the cookie");
+        assert!(sent.to_str().unwrap().contains("p1"), "{sent:?}");
+        assert_eq!(
+            server.logout_urls(),
+            vec!["http://h:1/api/atelier/?IRISLogout=end&CacheLogout=end"]
+        );
+        assert_eq!(
+            server.logouts(),
+            probe.logouts(),
+            "one session, the same in both"
+        );
+    }
+
+    /// The exit logout keys a session by the cookie IRIS set for it, whatever else the jar holds.
+    #[test]
+    fn a_session_is_identified_by_its_own_cookie() {
+        let a = CspSessionStore::new();
+        let b = CspSessionStore::new();
+        let url = "http://h:1/api/atelier/";
+        set_cookie(&a, "CSPWSERVERID=w; path=/;", url);
+        set_cookie(&a, "CSPSESSIONID=s; path=/api/atelier/; httpOnly;", url);
+        set_cookie(&b, "CSPSESSIONID=s; path=/api/atelier/", url);
+        let want = vec![(
+            "http://h:1/api/atelier/?IRISLogout=end&CacheLogout=end".to_string(),
+            "CSPSESSIONID=s".to_string(),
+        )];
+        assert_eq!(a.logouts(), want);
+        assert_eq!(b.logouts(), want);
     }
 
     #[test]

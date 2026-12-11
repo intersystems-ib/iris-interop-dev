@@ -1231,18 +1231,17 @@ fn e2e_info_jobs_returns_list() {
         "iris_info",
         serde_json::json!({"what": "jobs", "namespace": "USER"}),
     );
-    assert!(
-        result["success"] == true || result["error_code"].is_string(),
-        "iris_info jobs must return structured response: {}",
+    // I-8: Atelier serves jobs under %SYS only; asked under USER it answered 404 on every version.
+    assert_eq!(
+        result["success"], true,
+        "iris_info jobs must read the instance's jobs: {}",
         result
     );
-    if result["success"] == true {
-        assert!(
-            result["jobs"].is_array(),
-            "jobs mode must return jobs array: {}",
-            result
-        );
-    }
+    assert!(
+        result["jobs"].is_array(),
+        "jobs mode must return jobs array: {}",
+        result
+    );
 }
 
 #[test]
@@ -1252,12 +1251,10 @@ fn e2e_info_modified_returns_list() {
         "iris_info",
         serde_json::json!({"what": "modified", "namespace": "USER"}),
     );
-    // modified may return 405 on some IRIS versions — either structured success or error
-    assert!(
-        result["success"] == true || result["error_code"].is_string(),
-        "iris_info modified must return structured response: {}",
-        result
-    );
+    // I-8: `GET modified/0` answered 405 on every version; the tool now refuses by name, and
+    // never with an empty list.
+    assert_eq!(result["error_code"], "NOT_IMPLEMENTED", "{}", result);
+    assert!(result.get("documents").is_none(), "{}", result);
 }
 
 // ── iris_doc HEAD ─────────────────────────────────────────────────────────────
@@ -2741,20 +2738,22 @@ fn e2e_info_jobs_entries_have_expected_fields() {
 #[test]
 fn e2e_info_csp_apps_structured_response() {
     require_iris!();
-    // csp_apps returns 404 on some Atelier v8 endpoints — documented issue I-7
+    // I-8: `<ns>/cspapps` answered 404 on every version; `%SYS/cspapps/<ns>` lists the
+    // namespace's web applications, and every IRIS has /csp/user in USER.
     let result = call_tool(
         "iris_info",
         serde_json::json!({"what":"csp_apps","namespace":"USER"}),
     );
-    // Accept success or error — must not crash
+    assert_eq!(result["success"], true, "csp_apps must be read: {}", result);
+    let apps: Vec<String> = result["csp_apps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("csp_apps must be a list: {result}"))
+        .iter()
+        .filter_map(|a| a.as_str().map(str::to_lowercase))
+        .collect();
     assert!(
-        result.is_object(),
-        "csp_apps must return object: {}",
-        result
-    );
-    assert!(
-        result["success"] == true || result["error_code"].is_string(),
-        "csp_apps must be structured: {}",
+        apps.iter().any(|a| a == "/csp/user"),
+        "USER's web applications include /csp/user: {}",
         result
     );
 }

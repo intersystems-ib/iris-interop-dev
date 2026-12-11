@@ -81,12 +81,28 @@ pub async fn handle_iris_info(
             };
             iris.versioned_ns_url(ns, &format!("/docnames/{}", cat))
         }
-        "modified" => iris.versioned_ns_url(ns, "/modified/0"),
+        // I-8 (iris-legacy-kit, Caché 2018.1 work): this was `GET /<ns>/modified/0`, which every
+        // version answers 405. Atelier's `modified` is a POST that compares database hashes the
+        // caller already holds, and this tool has no such input: refused, never an empty list.
+        "modified" => {
+            return err_json(
+                "NOT_IMPLEMENTED",
+                "what='modified' is not available: Atelier reports changed documents only \
+                 against database hashes the caller supplies, and this tool takes none. Nothing \
+                 was read, so this is not a report that nothing changed. List the documents with \
+                 what='documents', or read one with iris_doc(mode=\"head\") for its timestamp.",
+            )
+        }
         "namespace" => iris.versioned_ns_url(ns, ""), // namespace metadata endpoint
         "metadata" => iris.atelier_url("/"),          // root endpoint returns server metadata
-        "jobs" => iris.versioned_ns_url(ns, "/jobs"),
-        "csp_apps" => iris.versioned_ns_url(ns, "/cspapps"),
-        "csp_debug" => iris.versioned_ns_url(ns, "/cspdebugid"),
+        // I-8: Atelier serves these three under %SYS only; under any other namespace every
+        // version answers 404 (measured 2026-12-10 on IRIS 2026.1, IRIS 2018.1 and Caché 2018.1).
+        // Jobs are the instance's; web applications are those of `ns`.
+        "jobs" => iris.versioned_ns_url("%SYS", "/jobs"),
+        "csp_apps" => {
+            iris.versioned_ns_url("%SYS", &format!("/cspapps/{}", urlencoding::encode(ns)))
+        }
+        "csp_debug" => iris.versioned_ns_url("%SYS", "/cspdebugid"),
         "sa_schema" => {
             let name = p.name.as_deref().unwrap_or("");
             iris.versioned_ns_url(ns, &format!("/saschema/{}", urlencoding::encode(name)))
@@ -140,6 +156,26 @@ pub async fn handle_iris_info(
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     let mut result_json = serde_json::json!({"success": true, "what": p.what, "namespace": namespace, "result": body["result"]});
 
+    // The lists the e2e checks read by name: the instance's jobs, the namespace's web apps.
+    if p.what == "jobs" || p.what == "csp_apps" {
+        match result_json["result"]["content"].as_array().cloned() {
+            Some(content) => result_json[p.what.as_str()] = serde_json::Value::Array(content),
+            None => {
+                return err_json(
+                    "MALFORMED_RESULT",
+                    &format!(
+                        "iris_info what='{}': IRIS answered 200 without a list in \
+                         result.content, so nothing can be reported (not an empty list).",
+                        p.what
+                    ),
+                )
+            }
+        }
+        if p.what == "jobs" {
+            result_json["scope"] = serde_json::json!("instance");
+        }
+    }
+
     // Progressive disclosure (027): for what=documents, truncate the document list.
     // The document names are in result["content"] — flatten to a top-level "documents" key.
     if p.what == "documents" {
@@ -173,6 +209,31 @@ pub fn macro_endpoint(action: &str) -> &'static str {
         "definition" => "/action/getmacrodefinition",
         _ => "/action/getmacroexpansion",
     }
+}
+
+/// The body of a macro request.
+///
+/// `arguments` is ONE string, the argument list as written in a call: `"(rec,2)"`. Sent as a JSON
+/// array, IRIS answers 200 with an empty expansion, and `[]` empties even an argumentless macro's
+/// expansion, so every call that sent `args` read as "IRIS resolved nothing". Measured 2026-12-10
+/// with `$$$ADDSC(a,b)` and `$$$OK` from %occStatus: the array gave `[]` and the string the
+/// expansion on IRIS 2026.1 (API 8), IRIS 2018.1 (API 2) and Caché 2018.1.13 (API 4) alike. With
+/// no `args` the key is left out, which expands an argumentless macro on all three.
+pub fn macro_request_body(
+    docname: &str,
+    macro_name: &str,
+    includes: &[String],
+    args: &[String],
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "docname": docname,
+        "macroname": macro_name,
+        "includes": includes,
+    });
+    if !args.is_empty() {
+        body["arguments"] = serde_json::Value::String(format!("({})", args.join(",")));
+    }
+    body
 }
 
 /// True when the macro endpoint actually resolved something. Every field it can return is
@@ -425,12 +486,7 @@ pub async fn handle_iris_macro(
             let resp = match client
                 .post(&url)
                 .basic_auth(&iris.username, Some(&iris.password))
-                .json(&serde_json::json!({
-                    "docname": docname,
-                    "macroname": macro_name,
-                    "includes": includes,
-                    "arguments": p.args,
-                }))
+                .json(&macro_request_body(docname, macro_name, &includes, &p.args))
                 .send()
                 .await
             {
@@ -2030,8 +2086,9 @@ mod macro_action_tests {
     }
 
     use super::{
-        docname_class_stem, macro_answer_is_resolved, macro_endpoint, merge_includes,
-        normalize_include, parse_include_code, parse_include_code_row, unresolved_macro_note,
+        docname_class_stem, macro_answer_is_resolved, macro_endpoint, macro_request_body,
+        merge_includes, normalize_include, parse_include_code, parse_include_code_row,
+        unresolved_macro_note,
     };
 
     /// The defect: every action posted to `/action/getmacro`, which does not exist. It
@@ -2065,6 +2122,30 @@ mod macro_action_tests {
         assert_eq!(macro_endpoint("definition"), "/action/getmacrodefinition");
         assert_eq!(macro_endpoint("signature"), "/action/getmacrosignature");
         assert_eq!(macro_endpoint("expand"), "/action/getmacroexpansion");
+    }
+
+    /// I-7 (iris-legacy-kit, Caché 2018.1 work): IRIS expands with `arguments` as the call's
+    /// argument string, and answers an array with an empty expansion.
+    #[test]
+    fn macro_arguments_go_as_the_call_s_argument_string() {
+        let b = macro_request_body(
+            "X.mac",
+            "Qty",
+            &["X".to_string()],
+            &["rec".to_string(), "2".to_string()],
+        );
+        assert_eq!(b["arguments"], serde_json::json!("(rec,2)"), "{b}");
+        assert_eq!(b["macroname"], "Qty");
+        assert_eq!(b["includes"], serde_json::json!(["X"]));
+        let one = macro_request_body("X.mac", "Qty", &[], &["rec".to_string()]);
+        assert_eq!(one["arguments"], serde_json::json!("(rec)"), "{one}");
+    }
+
+    /// `[]` emptied even `$$$OK`'s expansion: with no args, no `arguments` key at all.
+    #[test]
+    fn an_argumentless_call_sends_no_arguments() {
+        let b = macro_request_body("X.mac", "OK", &["%occStatus".to_string()], &[]);
+        assert!(b.get("arguments").is_none(), "{b}");
     }
 
     /// IRIS answers with the field PRESENT but empty when it resolved nothing. Measured
