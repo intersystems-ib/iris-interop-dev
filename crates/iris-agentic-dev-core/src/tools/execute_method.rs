@@ -500,6 +500,16 @@ pub fn answered_payload(
     if let Some(status) = status_block(r) {
         payload["status"] = status;
     }
+    // #467: an object reference does not outlive the call. `value` is only its class name, and a
+    // follow-up call cannot reach the object, so a %New here and a %Save in the next call saves
+    // nothing.
+    if r.kind == "oref" {
+        payload["hint"] = serde_json::json!(
+            "The method returned an object, which existed only for this call: `value` is its class \
+             name, and the object is gone now. To work with it, create, change and %Save it in one \
+             iris_execute block."
+        );
+    }
     payload
 }
 
@@ -1291,6 +1301,22 @@ mod tests {
             status_text: status_text.into(),
             ..Default::default()
         }
+    }
+
+    /// #467: an object result says the object is gone; a plain value carries no such hint.
+    #[test]
+    fn an_object_result_says_it_did_not_outlive_the_call() {
+        let oref = InvokeResult {
+            kind: "oref".into(),
+            return_type: "Demo.Item".into(),
+            value: "Demo.Item".into(),
+            ..Default::default()
+        };
+        let p = answered_payload("Demo.Item", "%New", "APP", &oref, 0);
+        let hint = p["hint"].as_str().expect("a hint for an object result");
+        assert!(hint.contains("one iris_execute block"), "{hint}");
+        let p = answered_payload("Pkg.C", "M", "APP", &status_result(None, ""), 0);
+        assert!(p.get("hint").is_none(), "no hint for a plain value: {p}");
     }
 
     /// Measured on IRIS 2026.1: a two-element chain built with `$system.Status.AppendStatus`,

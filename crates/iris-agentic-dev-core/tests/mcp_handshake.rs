@@ -1337,15 +1337,28 @@ fn the_combined_profile_serves_both_lists_and_refuses_a_global_write_at_dispatch
         r#"{"name":"iris_global","arguments":{"action":"SET","global_name":"Demo","subscripts":[1],"value":"x"}}"#,
     );
     let refused = read_jsonrpc(&mut reader);
+    // #452: a refusal is an isError envelope, like every other refusal of this server, not a
+    // JSON-RPC -32602 a client shows as a malformed request.
     assert!(
-        refused.get("result").is_none(),
-        "a global write RAN under interop,routines: {refused}"
+        refused.get("error").is_none(),
+        "a refusal must not be a protocol error: {refused}"
     );
     assert_eq!(
-        refused["error"]["data"]["error_code"], "ACTION_NOT_IN_TOOLSET",
+        refused["result"]["isError"], true,
+        "a global write RAN under interop,routines: {refused}"
+    );
+    let body: serde_json::Value = serde_json::from_str(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text content: {refused}")),
+    )
+    .expect("the envelope is JSON");
+    assert_eq!(
+        body["error_code"], "ACTION_NOT_IN_TOOLSET",
         "the refusal must name the toolset decision, not a connection failure: {refused}"
     );
-    assert_eq!(refused["error"]["data"]["toolset"], "interop,routines");
+    assert_eq!(body["toolset"], "interop,routines");
+    assert_eq!(body["success"], false);
 
     // The control: a READ reaches the tool. With no connection it fails there, as IRIS_UNREACHABLE
     // or similar — anything but the toolset refusal, or the check above would pass on a server
@@ -1357,8 +1370,9 @@ fn the_combined_profile_serves_both_lists_and_refuses_a_global_write_at_dispatch
         r#"{"name":"iris_global","arguments":{"action":"get","global_name":"Demo","subscripts":[1]}}"#,
     );
     let read = read_jsonrpc(&mut reader);
-    assert_ne!(
-        read["error"]["data"]["error_code"], "ACTION_NOT_IN_TOOLSET",
+    // The refusal now travels as an envelope (#452), so look for its code anywhere in the frame.
+    assert!(
+        !read.to_string().contains("ACTION_NOT_IN_TOOLSET"),
         "a global READ was refused as if it were a write: {read}"
     );
 

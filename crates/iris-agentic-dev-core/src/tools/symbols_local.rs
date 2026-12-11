@@ -49,12 +49,15 @@ pub struct SymbolsLocalResult {
 // ── Glob matching ────────────────────────────────────────────────────────────
 
 /// Returns true if `name` matches the glob `query`.
-/// `*` is the only wildcard; matching is case-sensitive.
+/// `*` is the only wildcard; matching ignores case, as IRIS class and routine names do (#479).
 /// An empty query never matches.
 pub fn glob_match(query: &str, name: &str) -> bool {
     if query.is_empty() {
         return false;
     }
+    let query = query.to_ascii_uppercase();
+    let name = name.to_ascii_uppercase();
+    let (query, name) = (query.as_str(), name.as_str());
     // No wildcards → exact match.
     if !query.contains('*') {
         return query == name;
@@ -152,8 +155,29 @@ pub fn extract_cls_symbols(
         None => return (symbols, warnings),
     };
 
-    if !glob_match(query, &class_name) {
+    // #479: `Pkg.Class.Member*` names members of a class: the class part must match the class,
+    // and only the members whose names match the rest are reported.
+    let whole = glob_match(query, &class_name);
+    let member_glob = query
+        .rsplit_once('.')
+        .filter(|(cq, mq)| !mq.is_empty() && glob_match(cq, &class_name))
+        .map(|(_, mq)| mq.to_string());
+    if !whole && member_glob.is_none() {
         return (symbols, warnings);
+    }
+    if !whole {
+        let (all, warns) = extract_cls_symbols(source, rel_path, &class_name);
+        let mq = member_glob.unwrap_or_default();
+        let members = all
+            .into_iter()
+            .filter(|s| s.kind != "class")
+            .filter(|s| {
+                s.name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, member)| glob_match(&mq, member))
+            })
+            .collect();
+        return (members, warns);
     }
 
     // Emit class symbol.
@@ -632,12 +656,16 @@ pub fn extract_routine_symbols(
         });
     }
 
-    // Extract routine name from the file path (stem of filename).
-    let routine_name = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
+    // #481: the routine's name is its `ROUTINE NAME` header, which is what IRIS uses; the file
+    // stem is only the fallback (it drops the package of a dotted routine saved as NAME.mac, and a
+    // file named differently from its routine reported the wrong name).
+    let routine_name = routine_header_name(source).unwrap_or_else(|| {
+        Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    });
 
     if !glob_match(query, &routine_name) {
         return (symbols, warnings);
@@ -743,9 +771,46 @@ fn extract_tag_name(node: tree_sitter::Node, source: &[u8]) -> String {
     clean.to_string()
 }
 
+/// #481: the name in a routine's `ROUTINE NAME [Type=…]` header, from its first non-blank line.
+pub fn routine_header_name(source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let rest = first
+        .get(..8)
+        .filter(|h| h.eq_ignore_ascii_case("ROUTINE "))
+        .map(|_| &first[8..])?;
+    let name = rest
+        .split(|c: char| c.is_whitespace() || c == '[')
+        .next()?
+        .trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// #480: the kinds `iris_symbols_local` reports, which `kinds` may name.
+pub const SYMBOL_KINDS: &[&str] = &[
+    "class",
+    "method",
+    "property",
+    "parameter",
+    "xdata",
+    "label",
+    "macro",
+];
+
 // ── Workspace scan ───────────────────────────────────────────────────────────
 
 pub fn scan_workspace(workspace: &Path, query: &str, limit: usize) -> SymbolsLocalResult {
+    scan_workspace_kinds(workspace, query, limit, &[])
+}
+
+/// [`scan_workspace`] keeping only symbols of `kinds` (all when empty). The filter applies before
+/// the limit, so `limit` counts symbols of those kinds (#480).
+pub fn scan_workspace_kinds(
+    workspace: &Path,
+    query: &str,
+    limit: usize,
+    kinds: &[String],
+) -> SymbolsLocalResult {
     let mut symbols = Vec::new();
     let mut warnings = Vec::new();
     // class_name → list of file paths that define it (for duplicate detection)
@@ -756,6 +821,7 @@ pub fn scan_workspace(workspace: &Path, query: &str, limit: usize) -> SymbolsLoc
         workspace,
         query,
         limit,
+        kinds,
         &mut symbols,
         &mut warnings,
         &mut class_files,
@@ -786,6 +852,7 @@ fn scan_dir(
     dir: &Path,
     query: &str,
     limit: usize,
+    kinds: &[String],
     symbols: &mut Vec<Symbol>,
     warnings: &mut Vec<ParseWarning>,
     class_files: &mut HashMap<String, Vec<String>>,
@@ -818,6 +885,7 @@ fn scan_dir(
                 &path,
                 query,
                 limit,
+                kinds,
                 symbols,
                 warnings,
                 class_files,
@@ -880,6 +948,7 @@ fn scan_dir(
                 }
             }
 
+            keep_kinds(&mut file_syms, kinds);
             // Respect limit.
             let remaining = limit.saturating_sub(symbols.len());
             file_syms.truncate(remaining);
@@ -889,11 +958,18 @@ fn scan_dir(
             // .mac or .inc
             let (mut file_syms, mut file_warns) =
                 extract_routine_symbols(&source, &rel_path, query);
+            keep_kinds(&mut file_syms, kinds);
             let remaining = limit.saturating_sub(symbols.len());
             file_syms.truncate(remaining);
             symbols.append(&mut file_syms);
             warnings.append(&mut file_warns);
         }
+    }
+}
+
+fn keep_kinds(symbols: &mut Vec<Symbol>, kinds: &[String]) {
+    if !kinds.is_empty() {
+        symbols.retain(|s| kinds.iter().any(|k| k.eq_ignore_ascii_case(&s.kind)));
     }
 }
 
@@ -1343,16 +1419,72 @@ XData Conf [ XMLNamespace = "http://example.com/x" ]
             vec![("MAXROWS".to_string(), 2usize)],
             "the #define is on line 2: {syms:?}"
         );
-        // `Util:Start`, not `Demo.Util:Start` — and that is PRE-EXISTING behaviour this change does
-        // not touch: `routine_name` comes from `Path::file_stem()`, so the package is dropped even
-        // though line 1 of the source says `ROUTINE Demo.Util`. Filed separately rather than
-        // changed here, because renaming symbols is a contract change and this PR is about lines.
-        // The exact assertion is what surfaced it; the `1 <= l <= 5` range it replaced hid it.
+        // #481: `Demo.Util:Start`, from the `ROUTINE Demo.Util` header. It was `Util:Start`, from the
+        // file stem, which dropped the package; this assertion is what surfaced that.
         assert_eq!(
             by_kind("label"),
-            vec![("Util:Start".to_string(), 4usize)],
+            vec![("Demo.Util:Start".to_string(), 4usize)],
             "the Start label is on line 4: {syms:?}"
         );
+    }
+
+    /// #481: the header names the routine; a file without one falls back to its stem.
+    #[test]
+    fn a_routine_is_named_by_its_header() {
+        assert_eq!(
+            routine_header_name(b"ROUTINE Demo.Util [Type=MAC]\nStart\n").as_deref(),
+            Some("Demo.Util")
+        );
+        assert_eq!(
+            routine_header_name(b"\n\nroutine ABC\n").as_deref(),
+            Some("ABC")
+        );
+        assert_eq!(routine_header_name(b"Start\n quit\n"), None);
+        let (syms, _) = extract_routine_symbols(b"Start\n quit\n", "src/LEGACY.mac", "*");
+        assert!(
+            syms.iter().any(|s| s.name == "LEGACY:Start"),
+            "the stem when there is no header: {syms:?}"
+        );
+        let (syms, _) =
+            extract_routine_symbols(b"ROUTINE Other\nStart\n quit\n", "src/LEGACY.mac", "Oth*");
+        assert!(syms.iter().any(|s| s.name == "Other:Start"), "{syms:?}");
+    }
+
+    /// #480: `kinds` filters before the limit, so the limit counts symbols of those kinds.
+    #[test]
+    fn kinds_filter_before_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("A.cls"),
+            "Class A.B Extends %RegisteredObject\n{\nMethod M1()\n{\n quit\n}\nMethod M2()\n{\n quit\n}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Z.mac"),
+            "ROUTINE Z\nL1\n quit\nL2\n quit\n",
+        )
+        .unwrap();
+        let all = scan_workspace_kinds(dir.path(), "*", 2, &[]);
+        assert_eq!(all.symbols.len(), 2, "control: the limit applies");
+        let labels = scan_workspace_kinds(dir.path(), "*", 2, &["label".to_string()]);
+        let kinds: Vec<&str> = labels.symbols.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["label", "label"], "{:?}", labels.symbols);
+    }
+
+    /// #479: case is ignored, and `Class.Member*` selects that class's members only.
+    #[test]
+    fn member_queries_and_case() {
+        let src = b"Class Demo.Order Extends %RegisteredObject\n{\nMethod GetTotal() As %Integer\n{\n quit 1\n}\nMethod SetTotal(t)\n{\n quit\n}\nProperty Total As %Integer;\n}\n";
+        let (syms, _) = extract_cls_symbols(src, "Demo/Order.cls", "demo.order");
+        assert!(
+            syms.iter().any(|s| s.kind == "class"),
+            "case ignored: {syms:?}"
+        );
+        let (syms, _) = extract_cls_symbols(src, "Demo/Order.cls", "Demo.Order.Get*");
+        let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Demo.Order.GetTotal"], "{syms:?}");
+        let (syms, _) = extract_cls_symbols(src, "Demo/Order.cls", "Demo.Other.Get*");
+        assert!(syms.is_empty(), "another class's members: {syms:?}");
     }
 }
 
