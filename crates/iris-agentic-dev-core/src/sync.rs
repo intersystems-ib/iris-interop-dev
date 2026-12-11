@@ -127,16 +127,56 @@ impl SyncStore {
             .join(doc)
     }
 
+    /// Where local edits go when IRIS's version replaced them in the file (IRIS as the truth):
+    /// `<store dir>/iris-legacy-conflicts/yours/<doc>`.
+    pub fn set_aside_path(&self, doc: &str) -> PathBuf {
+        self.conflict_path("yours").join(doc)
+    }
+
     /// Write the server's text of `doc` to its [`Self::conflict_path`].
     pub fn write_conflict_copy(&self, doc: &str, text: &str) -> Result<PathBuf, String> {
-        let p = self.conflict_path(doc);
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        }
-        std::fs::write(&p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-        Ok(p)
+        write_beside(self.conflict_path(doc), text)
     }
+
+    /// Write local edits of `doc` to its [`Self::set_aside_path`].
+    pub fn write_set_aside(&self, doc: &str, text: &str) -> Result<PathBuf, String> {
+        write_beside(self.set_aside_path(doc), text)
+    }
+}
+
+fn write_beside(p: PathBuf, text: &str) -> Result<PathBuf, String> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+    Ok(p)
+}
+
+/// IRIS as the truth, and IRIS changed under local edits: IRIS's version goes into the file and
+/// the local edits beside the store, to be re-applied. Keeping the edits in the file and taking
+/// IRIS's version as the base would let the next save put them over the other change, merged or
+/// not; this way nobody's change is lost, and a colleague's cannot be overwritten by accident.
+fn set_aside(
+    store: &mut SyncStore,
+    doc: &str,
+    file: &Path,
+    rel_path: &str,
+    local_text: &str,
+    server: &RemoteDoc,
+) -> Result<PathBuf, String> {
+    let yours = store.write_set_aside(doc, local_text)?;
+    std::fs::write(file, &server.text)
+        .map_err(|e| format!("cannot write IRIS's version to {}: {e}", file.display()))?;
+    store.set(
+        doc,
+        DocRecord {
+            ts: Some(server.ts.clone()),
+            sha256: text_sha(&server.text),
+            path: rel_path.to_string(),
+        },
+    );
+    Ok(yours)
 }
 
 /// Document names are case-insensitive in IRIS; the extension is lower-cased too.
@@ -342,10 +382,13 @@ pub enum SaveOutcome {
     /// Stored. `rewritten`: IRIS stored a different text (a source-control hook changed it) and
     /// the local file now holds IRIS's version.
     Saved { rewritten: bool },
-    /// IRIS changed since the version this edit was based on. Nothing was stored; the server's text
-    /// is at `server_copy`, and the record now names the server's version, so a merged save goes
-    /// through.
+    /// Files as the truth: IRIS changed since this copy last uploaded it. Nothing was stored; the
+    /// edit stays in the file, the server's text is at `server_copy`, and the record names the
+    /// server's version, so saving again (the user's decision) overwrites it.
     Conflict { server_copy: PathBuf },
+    /// IRIS as the truth: IRIS changed since the version this edit started from. Nothing was
+    /// stored; the file now holds IRIS's version and the edit is at `yours`, to be re-applied.
+    SetAside { yours: PathBuf },
     /// IRIS answered and would not store it.
     Refused(String),
     /// The outcome is unknown.
@@ -433,12 +476,18 @@ pub async fn save_synced(
                     Err(e) => return SaveOutcome::Failed(e),
                 },
             };
+            if truth == Truth::Iris {
+                return match set_aside(store, doc, file, rel_path, local_text, &server) {
+                    Ok(yours) => SaveOutcome::SetAside { yours },
+                    Err(e) => SaveOutcome::Failed(e),
+                };
+            }
             let server_copy = match store.write_conflict_copy(doc, &server.text) {
                 Ok(p) => p,
                 Err(e) => return SaveOutcome::Failed(e),
             };
             // The local edits are not in IRIS; keep their hash out of the record, so a refresh
-            // never overwrites them, and take the server's timestamp as the base of the merge.
+            // never overwrites them, and take the server's timestamp as the base of the next save.
             let sha = record
                 .as_ref()
                 .map(|r| r.sha256.clone())
@@ -465,9 +514,9 @@ pub enum PreEdit {
     Proceed,
     /// The local file now holds IRIS's current version; the edit must be redone on it.
     Refreshed { why: String },
-    /// Both changed: the local edits are not in IRIS, and IRIS changed too. The server's text is at
-    /// `server_copy`; merge, then save.
-    Conflict { server_copy: PathBuf },
+    /// Both changed: the local edits are not in IRIS, and IRIS changed too. The file now holds
+    /// IRIS's version and the local edits are at `yours`, to be re-applied.
+    SetAside { yours: PathBuf },
     /// Nothing could be established; the edit should not start on this copy.
     Unknown(String),
 }
@@ -548,13 +597,10 @@ pub async fn refresh_before_edit(
                 .as_ref()
                 .is_some_and(|r| !r.sha256.is_empty() && r.sha256 != text_sha(local));
             if unsynced {
-                let server_copy = match store.write_conflict_copy(doc, &server.text) {
-                    Ok(p) => p,
-                    Err(e) => return PreEdit::Unknown(e),
-                };
-                let keep = record.map(|r| r.sha256).unwrap_or_default();
-                record_it(store, keep);
-                PreEdit::Conflict { server_copy }
+                match set_aside(store, doc, file, rel_path, local, &server) {
+                    Ok(yours) => PreEdit::SetAside { yours },
+                    Err(e) => PreEdit::Unknown(e),
+                }
             } else {
                 record_it(store, text_sha(&server.text));
                 write_server(format!(
@@ -579,8 +625,11 @@ pub struct SyncReport {
     pub written: Vec<String>,
     /// Local copies replaced by a newer IRIS version (they had no local edits).
     pub updated: Vec<String>,
-    /// Changed in IRIS while the local copy has edits: IRIS's version is beside the store.
-    pub conflicts: Vec<String>,
+    /// The local file differed from IRIS's version (edits not in IRIS, or a file this store never
+    /// wrote): the file now holds IRIS's version, and the local text is beside the store
+    /// (`iris-legacy-conflicts/yours/`). With `check_only`, a file this store never wrote counts
+    /// here: whether it differs is known only on a real sync.
+    pub set_aside: Vec<String>,
     /// Recorded here and no longer listed in IRIS. Reported only: nothing is deleted.
     pub deleted_in_iris: Vec<String>,
     /// Listed, but IRIS has no source to give (a deployed routine answers 404). Skipped.
@@ -710,8 +759,8 @@ impl SyncScope {
 }
 
 /// Bring the local copies under `root/dir` in step with IRIS, for the documents in scope. Only the
-/// documents whose IRIS timestamp moved are read. A copy with local edits is never overwritten:
-/// IRIS's version goes beside the store. With `check_only`, nothing is read or written beyond the
+/// documents whose IRIS timestamp moved are read. Local text is never lost: a copy that differs
+/// from IRIS gets IRIS's version, and its text goes beside the store. With `check_only`, nothing is read or written beyond the
 /// listings, and the report says what a sync would do.
 pub async fn sync_dir(
     iris: &IrisConnection,
@@ -759,7 +808,8 @@ pub async fn sync_dir(
         if check_only {
             match (&local, local_edited) {
                 (None, _) => report.written.push(d.name.clone()),
-                (Some(_), true) => report.conflicts.push(d.name.clone()),
+                (Some(_), true) => report.set_aside.push(d.name.clone()),
+                (Some(_), false) if record.is_none() => report.set_aside.push(d.name.clone()),
                 (Some(_), false) => report.updated.push(d.name.clone()),
             }
             continue;
@@ -793,12 +843,11 @@ pub async fn sync_dir(
                 record_server(store, text_sha(&l));
                 report.unchanged += 1;
             }
-            Some(_) if local_edited || record.is_none() => {
-                // Local edits, or a file this store never wrote: keep it, put IRIS's beside it.
-                store.write_conflict_copy(&d.name, &server.text)?;
-                let keep = record.map(|r| r.sha256).unwrap_or_default();
-                record_server(store, keep);
-                report.conflicts.push(d.name.clone());
+            // Local edits, or a file this store never wrote (the first sync over an existing copy):
+            // IRIS is the truth, so its version goes into the file, and the local text beside it.
+            Some(l) if local_edited || record.is_none() => {
+                set_aside(store, &d.name, &abs, &rel, &l, &server)?;
+                report.set_aside.push(d.name.clone());
             }
             Some(_) => {
                 std::fs::write(&abs, &server.text)
@@ -995,7 +1044,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn local_edits_and_a_change_in_iris_are_a_conflict_not_an_overwrite() {
+        async fn local_edits_and_a_change_in_iris_set_the_edits_aside() {
             let server = MockServer::start().await;
             serve_get(
                 &server,
@@ -1014,26 +1063,24 @@ mod tests {
                 local(&f.file, Some(mine)),
             )
             .await;
-            let PreEdit::Conflict { server_copy } = r else {
+            let PreEdit::SetAside { yours } = r else {
                 panic!("{r:?}")
             };
-            assert!(std::fs::read_to_string(&server_copy)
-                .unwrap()
-                .contains("theirs"));
+            assert_eq!(
+                std::fs::read_to_string(&yours).unwrap(),
+                mine,
+                "the local edits are kept"
+            );
             assert!(
-                std::fs::read_to_string(&f.file).unwrap().contains("mine"),
-                "local edits kept"
+                std::fs::read_to_string(&f.file).unwrap().contains("theirs"),
+                "the file is IRIS's"
             );
             let rec = f.store.get(DOC).unwrap();
-            assert_eq!(
-                rec.ts.as_deref(),
-                Some("T2"),
-                "the merge is based on IRIS's version"
-            );
+            assert_eq!(rec.ts.as_deref(), Some("T2"));
             assert_eq!(
                 rec.sha256,
-                text_sha(synced),
-                "and the local edits still read as unsynced"
+                text_sha("ROUTINE DEMO\n write \"theirs\"\n quit\n"),
+                "the record is the file now: nothing unmerged can be saved over IRIS"
             );
         }
 
@@ -1092,7 +1139,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_save_over_a_newer_version_is_a_conflict() {
+        async fn a_save_over_a_newer_version_sets_the_edit_aside_when_iris_is_the_truth() {
             let server = MockServer::start().await;
             Mock::given(method("PUT"))
                 .and(path(P))
@@ -1113,13 +1160,53 @@ mod tests {
                 Truth::Iris,
             )
             .await;
+            let SaveOutcome::SetAside { yours } = r else {
+                panic!("{r:?}")
+            };
+            assert_eq!(std::fs::read_to_string(yours).unwrap(), mine);
+            assert!(std::fs::read_to_string(&f.file).unwrap().contains("theirs"));
+            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T9"));
+        }
+
+        #[tokio::test]
+        async fn a_save_over_a_newer_version_keeps_the_edit_and_shows_theirs_when_files_are_the_truth(
+        ) {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path(P))
+                .respond_with(
+                    ResponseTemplate::new(409)
+                        .set_body_json(doc_body("T9", &["ROUTINE DEMO", " write \"theirs\""])),
+                )
+                .mount(&server)
+                .await;
+            let mine = "ROUTINE DEMO\n write \"mine\"\n";
+            let mut f = fixture(Some(mine), Some(("T1", "ROUTINE DEMO\n")));
+            let r = save_synced(
+                &conn(&server),
+                &reqwest::Client::new(),
+                &mut f.store,
+                DOC,
+                local(&f.file, Some(mine)),
+                Truth::Files,
+            )
+            .await;
             let SaveOutcome::Conflict { server_copy } = r else {
                 panic!("{r:?}")
             };
             assert!(std::fs::read_to_string(server_copy)
                 .unwrap()
                 .contains("theirs"));
-            assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T9"));
+            assert_eq!(
+                std::fs::read_to_string(&f.file).unwrap(),
+                mine,
+                "the file is the truth"
+            );
+            assert_eq!(
+                f.store.get(DOC).unwrap().ts.as_deref(),
+                Some("T9"),
+                "saving again is the user's decision to overwrite"
+            );
         }
 
         #[tokio::test]
@@ -1412,7 +1499,7 @@ mod tests {
             );
             assert_eq!(r.written, vec!["App.Item.cls"]);
             assert_eq!(r.updated, vec!["CLEAN.mac"]);
-            assert_eq!(r.conflicts, vec!["EDITED.mac"]);
+            assert_eq!(r.set_aside, vec!["EDITED.mac"]);
             assert_eq!(r.deleted_in_iris, vec!["GONE.mac"]);
             assert!(std::fs::read_to_string(root.join("src/App/Item.cls"))
                 .unwrap()
@@ -1423,12 +1510,15 @@ mod tests {
             assert!(
                 std::fs::read_to_string(root.join("src/EDITED.mac"))
                     .unwrap()
-                    .contains("mine"),
-                "local edits are never overwritten"
+                    .contains("theirs"),
+                "IRIS is the truth: its version is in the file"
             );
-            assert!(std::fs::read_to_string(store.conflict_path("EDITED.mac"))
-                .unwrap()
-                .contains("theirs"));
+            assert!(
+                std::fs::read_to_string(store.set_aside_path("EDITED.mac"))
+                    .unwrap()
+                    .contains("mine"),
+                "and the local edits are never lost"
+            );
         }
     }
 }

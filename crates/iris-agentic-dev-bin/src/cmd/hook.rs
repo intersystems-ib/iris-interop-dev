@@ -313,11 +313,22 @@ impl PostEditCommand {
                     SaveOutcome::Conflict { server_copy } => {
                         iris.end_session(&client).await;
                         block(format!(
-                            "{doc} was NOT saved: IRIS holds a newer version than the one this edit \
-                             started from (someone saved it in the meantime). Your edit is still in \
-                             {file_path}; IRIS's version is in {}. Merge your change into IRIS's \
-                             version in {file_path}, then save it again.{note}",
+                            "{doc} was NOT saved: someone changed it in IRIS since this copy last \
+                             uploaded it. Your edit is still in {file_path}; IRIS's version is in \
+                             {}. Compare the two with the user: if your edit wins, save the file \
+                             again (that overwrites IRIS's version); if IRIS's wins, copy it over \
+                             the file.{note}",
                             server_copy.display()
+                        ))
+                    }
+                    SaveOutcome::SetAside { yours } => {
+                        iris.end_session(&client).await;
+                        block(format!(
+                            "{doc} was NOT saved: someone saved it in IRIS after this edit started. \
+                             IRIS is the truth, so {file_path} now holds IRIS's version, and your \
+                             edit is in {}. Read the file again, re-apply your change to it, and \
+                             save.{note}",
+                            yours.display()
                         ))
                     }
                     SaveOutcome::Refused(msg) => {
@@ -506,11 +517,13 @@ impl PreEditCommand {
         match outcome {
             PreEdit::Proceed => Ok(()),
             PreEdit::Refreshed { why } => block(why),
-            PreEdit::Conflict { server_copy } => block(format!(
-                "{doc} changed in IRIS, and this copy has edits that are not in IRIS. IRIS's \
-                 version is in {}; merge it into {} (keeping your edits), then edit again.",
-                server_copy.display(),
-                file.display()
+            PreEdit::SetAside { yours } => block(format!(
+                "{doc} changed in IRIS while this copy had edits that are not in IRIS. IRIS is the \
+                 truth, so {} now holds IRIS's version, and the local edits are in {}. Read the \
+                 file again; re-apply those edits if they are still wanted (ask the user if \
+                 unsure), then edit.",
+                file.display(),
+                yours.display()
             )),
             PreEdit::Unknown(why) => block(why),
         }
