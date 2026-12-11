@@ -192,7 +192,7 @@ pub async fn probe_atelier(
     // (localhost scan, docker probe) reuse a shared client via probe_atelier_with_client.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
         // recorded, reused by the clients that share it, and ended at exit.
         .cookie_provider(crate::iris::csp_session::shared_store())
@@ -323,7 +323,7 @@ pub async fn discover_iris(explicit: Option<IrisConnection>) -> IrisDiscovery {
 
     let scan_client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(100))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
         // recorded, reused by the clients that share it, and ended at exit.
         .cookie_provider(crate::iris::csp_session::shared_store())
@@ -515,7 +515,7 @@ async fn probe_atelier_for_container(
 ) -> DiscoveryResult {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(2000))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
         // recorded, reused by the clients that share it, and ended at exit.
         .cookie_provider(crate::iris::csp_session::shared_store())
@@ -661,7 +661,7 @@ async fn discover_via_docker() -> Option<IrisConnection> {
     // Bug 24: create a single shared HTTP client for all docker probes.
     let probe_client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
         // recorded, reused by the clients that share it, and ended at exit.
         .cookie_provider(crate::iris::csp_session::shared_store())

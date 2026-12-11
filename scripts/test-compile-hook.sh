@@ -83,6 +83,7 @@ rm -rf "$tmp"
 tmp=$(mktemp -d)
 cat >"$tmp/bin" <<'STUB'
 #!/usr/bin/env bash
+[[ "$*" == "hook --help" ]] && exit 0
 echo "argv: $*"
 echo "stdin: $(cat)"
 echo "a compile error, on stderr" >&2
@@ -99,6 +100,7 @@ check "hand-off: stderr survives" 2 "on stderr" "$rc" "$out"
 #     must come back 0.
 cat >"$tmp/ok" <<'STUB'
 #!/usr/bin/env bash
+[[ "$*" == "hook --help" ]] && exit 0
 cat >/dev/null
 echo '{"hookSpecificOutput":{"additionalContext":"Compiled Demo.Thing.cls in APP — no errors."}}'
 exit 0
@@ -106,6 +108,17 @@ STUB
 chmod +x "$tmp/ok"
 out=$(printf '%s' "$PAYLOAD" | IRIS_INTEROP_DEV_BIN="$tmp/ok" bash "$HOOK" 2>&1); rc=$?
 check "control: a clean run comes back 0, not 2" 0 "additionalContext" "$rc" "$out"
+
+# 4. #553: a binary older than the `hook` subcommand. It used to be exec'd, answer "unknown command
+#    'hook'" and exit 1 on every edit; it now takes the missing-binary way out, saying why.
+cat >"$tmp/old" <<'STUB'
+#!/usr/bin/env bash
+echo "iris-interop-dev: unknown command 'hook'" >&2
+exit 1
+STUB
+chmod +x "$tmp/old"
+out=$(printf '%s' "$PAYLOAD" | IRIS_INTEROP_DEV_BIN="$tmp/old" bash "$HOOK" 2>&1); rc=$?
+check "too old: exits 0 and says it needs 0.26.0" 0 "0.26.0 or later" "$rc" "$out"
 rm -rf "$tmp"
 
 if [[ "$fails" -gt 0 ]]; then

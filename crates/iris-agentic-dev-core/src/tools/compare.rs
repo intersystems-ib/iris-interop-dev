@@ -309,11 +309,35 @@ pub fn payload(ns_a: &str, ns_b: &str, c: &Comparison) -> serde_json::Value {
 pub enum DocVerdict {
     /// Byte-identical source.
     Same,
-    /// Different source, with the line counts of each side.
-    Differ { lines_a: usize, lines_b: usize },
+    /// Different source, with the line counts of each side and a unified diff (#484), capped at
+    /// [`DIFF_LINE_CAP`] lines.
+    Differ {
+        lines_a: usize,
+        lines_b: usize,
+        diff: String,
+        diff_truncated: bool,
+    },
     /// At least one side could not be read. NEVER reported as a difference — that is the upstream
     /// defect this module exists partly to avoid.
     Unreadable { side: &'static str, why: String },
+}
+
+/// #484: the most lines of unified diff one answer carries.
+pub const DIFF_LINE_CAP: usize = 200;
+
+/// #484: the unified diff from side a to side b, 3 lines of context, and whether it was cut at
+/// [`DIFF_LINE_CAP`] lines.
+pub fn unified_diff(a: &str, b: &str, label_a: &str, label_b: &str) -> (String, bool) {
+    let text = similar::TextDiff::from_lines(a, b)
+        .unified_diff()
+        .context_radius(3)
+        .header(label_a, label_b)
+        .to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= DIFF_LINE_CAP {
+        return (text, false);
+    }
+    (lines[..DIFF_LINE_CAP].join("\n") + "\n", true)
 }
 
 /// Compare one document's source from both sides.
@@ -325,9 +349,12 @@ pub fn document_verdict(a: Result<&str, String>, b: Result<&str, String>) -> Doc
             if sa == sb {
                 DocVerdict::Same
             } else {
+                let (diff, diff_truncated) = unified_diff(sa, sb, "a", "b");
                 DocVerdict::Differ {
                     lines_a: sa.lines().count(),
                     lines_b: sb.lines().count(),
+                    diff,
+                    diff_truncated,
                 }
             }
         }
@@ -359,11 +386,19 @@ pub fn document_payload(name: &str, ns_a: &str, ns_b: &str, v: &DocVerdict) -> s
             "namespace_a": ns_a, "namespace_b": ns_b,
             "same": true, "compared_on": "source",
         }),
-        DocVerdict::Differ { lines_a, lines_b } => serde_json::json!({
+        DocVerdict::Differ {
+            lines_a,
+            lines_b,
+            diff,
+            diff_truncated,
+        } => serde_json::json!({
             "success": true, "document": name,
             "namespace_a": ns_a, "namespace_b": ns_b,
             "same": false, "compared_on": "source",
             "lines_a": lines_a, "lines_b": lines_b,
+            // `---` is namespace_a, `+++` namespace_b.
+            "diff": diff,
+            "diff_truncated": diff_truncated,
         }),
     }
 }
@@ -655,19 +690,37 @@ mod tests {
     }
 
     #[test]
-    fn different_source_reports_both_line_counts() {
+    fn different_source_reports_both_line_counts_and_the_diff() {
         let v = document_verdict(Ok("Class A\n{\n}"), Ok("Class A\n{\nMethod M() {}\n}"));
-        assert_eq!(
-            v,
-            DocVerdict::Differ {
-                lines_a: 3,
-                lines_b: 4
-            }
-        );
+        let DocVerdict::Differ {
+            lines_a,
+            lines_b,
+            ref diff,
+            diff_truncated,
+        } = v
+        else {
+            panic!("a difference: {v:?}");
+        };
+        assert_eq!((lines_a, lines_b), (3, 4));
+        // #484: the changed line, as a unified diff from a to b.
+        assert!(diff.contains("+Method M() {}"), "{diff}");
+        assert!(diff.contains("--- a") && diff.contains("+++ b"), "{diff}");
+        assert!(!diff_truncated);
         let p = document_payload("A.cls", "DEV", "TEST", &v);
         assert_eq!(p["same"], false);
         assert_eq!(p["lines_a"], 3);
         assert_eq!(p["lines_b"], 4);
+        assert_eq!(p["diff_truncated"], false);
+    }
+
+    /// #484: a long diff is cut at the cap and says so.
+    #[test]
+    fn a_long_diff_is_capped_and_says_so() {
+        let a: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let b: String = (0..500).map(|i| format!("LINE {i}\n")).collect();
+        let (diff, truncated) = unified_diff(&a, &b, "a", "b");
+        assert!(truncated);
+        assert_eq!(diff.lines().count(), DIFF_LINE_CAP);
     }
 
     /// The upstream defect, made impossible: a document that could not be read is NOT a document

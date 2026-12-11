@@ -980,6 +980,23 @@ pub fn no_tests_found_guidance(
     (hint, did_you_mean)
 }
 
+/// #509: `check_config`'s warning for a connection found by a blind scan. When
+/// OBJECTSCRIPT_WORKSPACE is set, it names that folder as the place for the file, instead of
+/// advising to set the variable.
+pub fn fallback_warning(objectscript_workspace: Option<&str>) -> String {
+    match objectscript_workspace {
+        Some(ws) => format!(
+            "No .iris-agentic-dev.toml found in OBJECTSCRIPT_WORKSPACE ({ws}). Connection \
+             established via fallback discovery (Docker/port scan). Create \
+             .iris-agentic-dev.toml in that directory to pin the target instance."
+        ),
+        None => "No .iris-agentic-dev.toml config file found. Connection established via \
+                 fallback discovery (Docker/port scan). Set OBJECTSCRIPT_WORKSPACE or create \
+                 a .iris-agentic-dev.toml in your project root to pin the target instance."
+            .to_string(),
+    }
+}
+
 /// #457: the refusal for an `iris_compile` target shaped like a path (it holds `/` or `\\`) that
 /// names no file, with the path and the directory it was checked from. `None` for a document name,
 /// a wildcard, or a path that exists.
@@ -8789,7 +8806,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Compare ONE document's source across two namespaces on the connected instance. Returns same: true/false with both line counts when they differ. Read-only. A document that could not be read from either side is COMPARE_DOC_UNREADABLE naming the side — never reported as a difference and never as a match, because 'I could not read it' is neither. document takes the Atelier suffix, e.g. 'Hospital.BO.Db.cls'. Use compare_namespace first to find WHICH documents differ, then this to see that one differs at source level rather than only by compiled hash."
+        description = "Compare ONE document's source across two namespaces on the connected instance. Returns same: true/false; when they differ, both line counts and `diff`, a unified diff from namespace_a (---) to namespace_b (+++), capped at 200 lines (diff_truncated). Read-only. A document that could not be read from either side is COMPARE_DOC_UNREADABLE naming the side — never reported as a difference and never as a match, because 'I could not read it' is neither. document takes the Atelier suffix, e.g. 'Hospital.BO.Db.cls'. Use compare_namespace first to find WHICH documents differ, then this to see that one differs at source level rather than only by compiled hash."
     )]
     async fn compare_document(
         &self,
@@ -9345,7 +9362,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, iris_version, write_tools_enabled, write_gate_latched."
+        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, objectscript_workspace (the OBJECTSCRIPT_WORKSPACE this server sees, or null), iris_version, write_tools_enabled, write_gate_latched."
     )]
     async fn check_config(
         &self,
@@ -9515,13 +9532,18 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             response["config_file_ignored"] = serde_json::Value::String(p);
         }
 
+        // #509: whether OBJECTSCRIPT_WORKSPACE reached this server, so the warning below does not
+        // tell a caller to set a variable that is already set.
+        let objectscript_workspace = std::env::var("OBJECTSCRIPT_WORKSPACE")
+            .ok()
+            .filter(|w| !w.trim().is_empty());
+        response["objectscript_workspace"] = match &objectscript_workspace {
+            Some(w) => serde_json::Value::String(w.clone()),
+            None => serde_json::Value::Null,
+        };
         if conn.config_file.is_none() && !is_explicit && conn.iris.is_some() {
-            response["fallback_warning"] = serde_json::Value::String(
-                "No .iris-agentic-dev.toml config file found. Connection established via \
-                 fallback discovery (Docker/port scan). Set OBJECTSCRIPT_WORKSPACE or create \
-                 a .iris-agentic-dev.toml in your project root to pin the target instance."
-                    .to_string(),
-            );
+            response["fallback_warning"] =
+                serde_json::Value::String(fallback_warning(objectscript_workspace.as_deref()));
         }
 
         ok_json(response)
@@ -16263,6 +16285,16 @@ mod no_runnable_tests_tests {
         let cands = vec!["Wk47.Tests.SmokeTest".to_string()];
         let (_, dym) = no_tests_found_guidance("Wk47.Tests", "APP", &cands, false);
         assert_eq!(dym, vec!["Wk47.Tests.SmokeTest".to_string()]);
+    }
+
+    /// #509: with the variable set, the warning names its folder and does not ask to set it.
+    #[test]
+    fn the_fallback_warning_names_a_workspace_that_is_set() {
+        let set = super::fallback_warning(Some("/srv/app"));
+        assert!(set.contains("/srv/app"), "{set}");
+        assert!(!set.contains("Set OBJECTSCRIPT_WORKSPACE"), "{set}");
+        let unset = super::fallback_warning(None);
+        assert!(unset.contains("Set OBJECTSCRIPT_WORKSPACE"), "{unset}");
     }
 
     /// #457: a path-shaped target that names no file is refused; a name, a wildcard and a file

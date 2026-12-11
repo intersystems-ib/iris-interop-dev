@@ -17,6 +17,16 @@ pub enum ElicitationAction {
     ScmExecute,
 }
 
+impl ElicitationAction {
+    /// #551: the tool call that redeems a grant of this kind, for a refusal that names it.
+    pub fn redeemed_by(&self) -> &'static str {
+        match self {
+            Self::Put => "iris_doc (mode=put, elicitation_id, elicitation_answer)",
+            Self::ScmExecute => "iris_source_control (elicitation_id, answer)",
+        }
+    }
+}
+
 /// Serde-friendly mirror of [`PendingElicitation`] without the non-serializable [`Instant`].
 /// Used for serialization, deserialization, and persistence of elicitation state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -525,9 +535,9 @@ mod tests {
 //
 // A sibling store, deliberately NOT a variant of `ElicitationAction` on the store above.
 //
-// `PendingElicitation.action` records which tool minted a grant and is read at NO call site —
-// written at five, matched at none (#551). So an id minted by `iris_doc(mode=put)` is redeemable
-// at `iris_source_control(action=execute)` today, and the reverse. Adding a `GlobalKill` variant
+// `PendingElicitation.action` records which tool minted a grant. Until #551 it was read at NO call
+// site — written at five, matched at none — so an id minted by `iris_doc(mode=put)` was redeemable
+// at `iris_source_control(action=execute)`, and the reverse. Both redeem sites now check it. Adding a `GlobalKill` variant
 // to that enum would make a grant to DELETE A GLOBAL redeemable as a document write, where
 // `content` is `None` and becomes `unwrap_or("")` — an empty document written over the named one.
 //

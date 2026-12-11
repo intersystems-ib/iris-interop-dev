@@ -48,5 +48,13 @@ if [[ -z "$BIN" ]]; then
     exit 0
 fi
 
+# #553: a binary that is there but older than the `hook` subcommand (before 0.26.0) answered
+# "unknown command 'hook'" and exit 1 on every edit, including files the hook ignores. It is the
+# same installation problem as a missing binary, so it takes the same graceful way out.
+if ! "$BIN" hook --help >/dev/null 2>&1; then
+    echo "compile-hook: $BIN has no 'hook post-edit' (it needs iris-interop-dev 0.26.0 or later); the edit was NOT compile-checked." >&2
+    exit 0
+fi
+
 # stdin is the hook payload; the subcommand owns the event, the extension gate and the exit code.
 exec "$BIN" hook post-edit
