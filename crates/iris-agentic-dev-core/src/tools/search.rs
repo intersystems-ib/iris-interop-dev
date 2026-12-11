@@ -15,8 +15,9 @@ pub struct SearchParams {
     pub case_sensitive: bool,
     /// Filter to document category: CLS, MAC, INT, INC, or ALL (default)
     pub category: Option<String>,
+    // #473.
     /// The most matches to return (1 to 10000, default 200). Atelier stops at its `max` and says
-    /// so only in its console; the answer carries `limit_reached` when the cap was hit (#473).
+    /// so only in its console; the answer carries `limit_reached` when the cap was hit.
     #[serde(default, alias = "limit")]
     pub max_results: Option<u32>,
     /// REQUIRED wildcard document scope, e.g. ["MyPkg.*.cls"] or ["HS.FHIR.**.cls"].

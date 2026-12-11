@@ -2155,8 +2155,9 @@ pub struct SymbolsLocalParams {
     pub workspace_path: Option<String>,
     #[serde(default = "default_symbols_local_limit")]
     pub limit: usize,
+    // #480.
     /// Only these kinds: class, method, property, parameter, xdata, label, macro. Applied before
-    /// `limit` (#480).
+    /// `limit`.
     #[serde(default)]
     pub kinds: Vec<String>,
 }
@@ -2881,8 +2882,9 @@ pub struct QueryParams {
     // never the field that was sent, and carries no error_code to branch on.
     #[serde(alias = "sql", alias = "statement", default)]
     pub query: String,
+    // #472.
     /// mode=count only: count every row of this SQL table (e.g. Sample.Person) instead of passing
-    /// a query (#472).
+    /// a query.
     #[serde(default)]
     pub table: Option<String>,
     /// Query parameters as strings (e.g. ["Alice", "42"])
