@@ -210,7 +210,13 @@ pub async fn discover_iris(explicit: Option<IrisConnection>) -> IrisDiscovery {
     }
 
     // 2. Env vars
-    if let Ok(host) = std::env::var("IRIS_HOST") {
+    // #517: a blank IRIS_HOST is unset. A plugin manifest's `${IRIS_HOST}` expands to "" when the
+    // variable is not defined, and taking that as a host skipped the rest of discovery and spent
+    // the probe timeout on a host with no name.
+    if let Some(host) = std::env::var("IRIS_HOST")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+    {
         let port = std::env::var("IRIS_WEB_PORT")
             .ok()
             .and_then(|p| p.parse::<u16>().ok())

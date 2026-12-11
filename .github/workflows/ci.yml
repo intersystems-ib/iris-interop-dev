@@ -86,10 +86,9 @@ jobs:
       # (#87, #92); their live canaries are opt-in behind IRIS_DEV_LIVE_GITHUB and run in
       # the advisory step below. This gate makes no outbound request.
       #
-      # Running it locally: use `env -u IRIS_HOST -u IRIS_CONTAINER cargo test ...`. Do NOT
-      # use `IRIS_HOST= ` — src/iris/discovery.rs:149 treats a set-but-empty host as real
-      # and spends 5s probing it. With IRIS_HOST exported, test_e2e and test_scm will talk
-      # to your live instance and write to it.
+      # Running it locally: use `env -u IRIS_HOST -u IRIS_CONTAINER cargo test ...`. A blank
+      # `IRIS_HOST=` is read as unset since #517, so discovery goes on to the scans. With
+      # IRIS_HOST exported, test_e2e and test_scm will talk to your live instance and write to it.
       #
       # WHY THE TARGET LIST IS BUILT ON ITS OWN LINE, AND MUST STAY THERE:
       # `cargo test ... $(scripts/ci-test-targets.sh) ...` looks equivalent and is not.

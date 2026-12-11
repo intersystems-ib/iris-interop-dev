@@ -6631,9 +6631,10 @@ impl IrisTools {
 
         // force_writable: attempt to enable namespace via docker exec if available
         if p.force_writable {
+            // #460: the namespace as an ObjectScript expression, never inside hand-written quotes.
             let code = format!(
-                "do ##class(%Library.EnsembleMgr).EnableNamespace(\"{}\",1)",
-                namespace
+                "do ##class(%Library.EnsembleMgr).EnableNamespace({},1)",
+                crate::objectscript::os_str_expr(&namespace)
             );
             let _ = iris.execute(&code, &namespace).await;
         }
@@ -10599,7 +10600,7 @@ Methods:
     }
 
     #[tool(
-        description = "Discover IRIS namespace contents. what=documents lists all docs, what=modified is refused (Atelier needs database hashes this tool does not take), what=namespace returns config, what=metadata returns IRIS version, what=jobs lists the instance's active jobs, what=csp_apps lists the namespace's web applications, what=csp_debug returns debug ID, what=sa_schema returns SQL Analytics schema."
+        description = "Discover IRIS namespace contents. what=documents lists the namespace's documents (doc_type ALL, CLS, RTN, MAC, INT, INC, CSP or OTH; IrisDevTmp.* scratch classes hidden unless include_scratch), what=modified is refused (Atelier needs database hashes this tool does not take), what=namespace returns config, what=metadata returns IRIS version, what=jobs lists the instance's active jobs, what=csp_apps lists the namespace's web applications, what=csp_debug returns debug ID, what=sa_schema returns the Studio Assist schema of an XData namespace URL (name=http://...)."
     )]
     async fn iris_info(
         &self,

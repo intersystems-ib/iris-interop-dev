@@ -51,18 +51,121 @@ pub(crate) const INFO_WHAT: &[&str] = &[
 pub struct InfoParams {
     /// What to fetch: documents, modified, namespace, metadata, jobs, csp_apps, csp_debug, sa_schema
     pub what: String,
-    /// Document type filter for what=documents: CLS, MAC, INT, INC, CSP, ALL
+    /// Document type filter for what=documents: ALL (default, every type), CLS, RTN (every
+    /// routine type), MAC, INT, INC, CSP, OTH
     pub doc_type: Option<String>,
-    /// Schema/cube name for what=sa_schema
+    /// what=sa_schema: the XData namespace URL of the Studio Assist schema, e.g.
+    /// `http://www.intersystems.com/deepsee/subjectarea` (not a cube name)
     pub name: Option<String>,
     /// IRIS namespace. OMIT this field to use the connection's configured namespace
     /// (IRIS_NAMESPACE) — only pass a value to deliberately target a different namespace.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// If true, bypass the log store and return all results inline regardless of count.
+    /// If true, bypass the log store and return the results inline. For what=documents the list
+    /// is still capped at IRIS_INFO_MAX_DOCUMENTS (default 500), with truncated/total_count.
     #[serde(default)]
     pub inline: bool,
+    /// what=documents: also list this server's scratch classes (IrisDevTmp.*), hidden by default.
+    #[serde(default)]
+    pub include_scratch: bool,
 }
+
+/// #476: the `/docnames` route of a `doc_type`. Atelier's categories are CLS, RTN, CSP and OTH,
+/// with `*` for all; routine types are a second segment. `ALL` used to mean classes only, and
+/// MAC/INT/INC went to `/docnames/MAC`, which answers 400 (measured on IRIS 2026.1, IRIS 2018.1
+/// and Caché 2018.1).
+pub fn docnames_route(doc_type: &str) -> String {
+    match doc_type.to_ascii_uppercase().as_str() {
+        "" | "ALL" | "*" => "*".to_string(),
+        t @ ("MAC" | "INT" | "INC") => format!("RTN/{}", t.to_ascii_lowercase()),
+        t => t.to_string(),
+    }
+}
+
+/// #476: the most document names `inline=true` returns, so a namespace's whole listing (83,546
+/// names, ~20 MB, measured upstream) never goes out in one answer.
+pub fn document_ceiling() -> usize {
+    std::env::var("IRIS_INFO_MAX_DOCUMENTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(500)
+}
+
+/// #476: one `documents` list, taken OUT of `result.content` (it used to go out twice, and the
+/// copy left in `result.content` defeated the truncation on every call), with this server's own
+/// scratch classes hidden unless asked for, and `inline` capped at [`document_ceiling`].
+pub fn shape_documents(
+    result_json: &mut serde_json::Value,
+    include_scratch: bool,
+    inline: bool,
+    ceiling: usize,
+) {
+    let Some(content) = result_json["result"]
+        .as_object_mut()
+        .and_then(|r| r.remove("content"))
+        .and_then(|c| c.as_array().cloned())
+    else {
+        return;
+    };
+    let is_scratch = |d: &serde_json::Value| {
+        d.as_str()
+            .or_else(|| d.get("name").and_then(|n| n.as_str()))
+            .is_some_and(|n| n.starts_with("IrisDevTmp."))
+    };
+    let (docs, scratch): (Vec<_>, Vec<_>) = content
+        .into_iter()
+        .partition(|d| include_scratch || !is_scratch(d));
+    if !scratch.is_empty() {
+        result_json["scratch_hidden"] = serde_json::json!(scratch.len());
+    }
+    let total = docs.len();
+    result_json["total_count"] = serde_json::json!(total);
+    if inline && total > ceiling {
+        result_json["documents"] = serde_json::Value::Array(docs[..ceiling].to_vec());
+        result_json["truncated"] = serde_json::json!(true);
+        result_json["hint"] = serde_json::json!(format!(
+            "{total} documents; inline=true returns at most {ceiling} \
+             (IRIS_INFO_MAX_DOCUMENTS). Narrow with doc_type, or omit inline to get a log_id for \
+             the full list."
+        ));
+    } else {
+        result_json["documents"] = serde_json::Value::Array(docs);
+    }
+}
+
+/// #477: what is wrong with an `sa_schema` name, if anything. Atelier's `/saschema/` takes the
+/// XData namespace URL of a Studio Assist schema; a cube name was the usual mistake.
+pub fn sa_schema_name_problem(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return None;
+    }
+    Some(format!(
+        "what='sa_schema' takes the XData namespace URL of a Studio Assist schema (http:// or \
+         https://), not {}. To list the cubes, run `do ##class(%DeepSee.Utils).%GetCubeList(.c) \
+         zwrite c` with iris_execute.",
+        if name.is_empty() {
+            "an empty name".to_string()
+        } else {
+            format!("'{name}'")
+        }
+    ))
+}
+
+/// #477: the path segment of an `sa_schema` URL. Each part is percent-encoded and the slashes
+/// stay raw; encoding the whole URL (slashes as `%2F`) answered 404 for every input (measured
+/// upstream, ecd61f3).
+pub fn sa_schema_path(url: &str) -> String {
+    url.trim()
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// #477: how long `sa_schema` waits while IRIS answers 202 (it is building the grammar).
+const SA_SCHEMA_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn handle_iris_info(
     iris: &IrisConnection,
@@ -75,11 +178,8 @@ pub async fn handle_iris_info(
     let url = match p.what.as_str() {
         "documents" => {
             // Bug 14: use versioned_ns_url so future API versions are used automatically.
-            let cat = match p.doc_type.as_deref().unwrap_or("ALL") {
-                "ALL" => "CLS".to_string(),
-                t => t.to_uppercase(),
-            };
-            iris.versioned_ns_url(ns, &format!("/docnames/{}", cat))
+            let route = docnames_route(p.doc_type.as_deref().unwrap_or("ALL"));
+            iris.versioned_ns_url(ns, &format!("/docnames/{route}"))
         }
         // I-8 (iris-legacy-kit, Caché 2018.1 work): this was `GET /<ns>/modified/0`, which every
         // version answers 405. Atelier's `modified` is a POST that compares database hashes the
@@ -105,7 +205,10 @@ pub async fn handle_iris_info(
         "csp_debug" => iris.versioned_ns_url("%SYS", "/cspdebugid"),
         "sa_schema" => {
             let name = p.name.as_deref().unwrap_or("");
-            iris.versioned_ns_url(ns, &format!("/saschema/{}", urlencoding::encode(name)))
+            if let Some(problem) = sa_schema_name_problem(name) {
+                return err_json("INVALID_PARAMS", &problem);
+            }
+            iris.versioned_ns_url(ns, &format!("/saschema/{}", sa_schema_path(name)))
         }
         other => {
             return err_json(
@@ -115,16 +218,35 @@ pub async fn handle_iris_info(
         }
     };
 
-    let resp = match client
-        .get(&url)
-        .basic_auth(&iris.username, Some(&iris.password))
-        .send()
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return crate::tools::envelope::transport_fail("handle_iris_info", &e.to_string())
+    // #477: while IRIS builds an sa_schema grammar it answers 202; ask again every 500 ms.
+    let started = std::time::Instant::now();
+    let resp = loop {
+        let resp = match client
+            .get(&url)
+            .basic_auth(&iris.username, Some(&iris.password))
+            .send()
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return crate::tools::envelope::transport_fail("handle_iris_info", &e.to_string())
+            }
+        };
+        if p.what != "sa_schema" || resp.status() != reqwest::StatusCode::ACCEPTED {
+            break resp;
         }
+        if started.elapsed() >= SA_SCHEMA_WAIT {
+            return err_json(
+                "SA_SCHEMA_PENDING",
+                &format!(
+                    "IRIS is still building the schema for '{}' after {} s (HTTP 202 each \
+                     time). Nothing was read; ask again in a little while.",
+                    p.name.as_deref().unwrap_or(""),
+                    SA_SCHEMA_WAIT.as_secs()
+                ),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     };
 
     if !resp.status().is_success() {
@@ -177,16 +299,28 @@ pub async fn handle_iris_info(
     }
 
     // Progressive disclosure (027): for what=documents, truncate the document list.
-    // The document names are in result["content"] — flatten to a top-level "documents" key.
+    // The document names are in result["content"] — moved to a top-level "documents" key (#476).
     if p.what == "documents" {
-        if let Some(content) = result_json["result"]["content"].as_array().cloned() {
-            result_json["documents"] = serde_json::Value::Array(content);
+        if result_json["result"]["content"].as_array().is_none() {
+            return err_json(
+                "MALFORMED_RESULT",
+                "iris_info what='documents': IRIS answered 200 without a list in result.content, \
+                 so nothing can be reported (not an empty namespace).",
+            );
+        }
+        shape_documents(
+            &mut result_json,
+            p.include_scratch,
+            p.inline,
+            document_ceiling(),
+        );
+        if !p.inline {
             let threshold = log_store::read_inline_threshold("IRIS_INLINE_INFO", 30);
             log_store::apply_truncation(
                 &mut result_json,
                 "documents",
                 threshold,
-                p.inline,
+                false,
                 &log_store,
                 "iris_info",
             );
@@ -646,25 +780,23 @@ async fn studio_debugger_has(
     client: &reqwest::Client,
     namespace: &str,
     method: &str,
-) -> bool {
+) -> Option<bool> {
     let sql = "SELECT COUNT(*) AS N FROM %Dictionary.CompiledMethod \
                WHERE parent = '%Studio.Debugger' AND Name = ?";
     match iris
         .query(sql, vec![serde_json::json!(method)], namespace, client)
         .await
     {
-        Ok(resp) => {
-            resp["result"]["content"][0]["N"]
-                .as_i64()
-                .or_else(|| {
-                    resp["result"]["content"][0]["N"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                })
-                .unwrap_or(0)
-                > 0
-        }
-        Err(_) => false,
+        // #524: a missing row or a failed query is "could not tell", never "absent".
+        Ok(resp) => resp["result"]["content"][0]["N"]
+            .as_i64()
+            .or_else(|| {
+                resp["result"]["content"][0]["N"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+            })
+            .map(|n| n > 0),
+        Err(_) => None,
     }
 }
 
@@ -945,17 +1077,24 @@ pub async fn handle_iris_debug(
                 )
                 .await
             {
-                Ok(resp) => {
+                // #524: a reply without the count is not a count of zero.
+                Ok(resp) => match resp["result"]["content"][0]["N"].as_i64().or_else(|| {
                     resp["result"]["content"][0]["N"]
-                        .as_i64()
-                        .or_else(|| {
-                            resp["result"]["content"][0]["N"]
-                                .as_str()
-                                .and_then(|s| s.parse().ok())
-                        })
-                        .unwrap_or(0)
-                        > 0
-                }
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                }) {
+                    Some(n) => n > 0,
+                    None => {
+                        return crate::tools::envelope::fail(
+                            "MALFORMED_RESULT",
+                            &format!(
+                                "iris_debug: whether class {} exists could not be read (the \
+                                 count came back without a row), so the frame was not mapped.",
+                                frame.class
+                            ),
+                        )
+                    }
+                },
                 Err(e) => {
                     return crate::tools::envelope::transport_fail("iris_debug", &e.to_string())
                 }
@@ -1051,7 +1190,17 @@ pub async fn handle_iris_debug(
             // 235U). Calling it put "<METHOD DOES NOT EXIST> ... MapToINT" inside the
             // `mapping` field of a success:true payload — the same shape as #123.
             // Probe first and fail closed.
-            if !studio_debugger_has(iris, client, &namespace, "MapToINT").await {
+            let has_map = studio_debugger_has(iris, client, &namespace, "MapToINT").await;
+            if has_map.is_none() {
+                return crate::tools::envelope::fail_with(
+                    "IRIS_EXECUTE_ERROR",
+                    "Whether %Studio.Debugger.MapToINT exists could not be read (the dictionary \
+                     query failed or returned no row), so no map was built. This is not a \
+                     statement about the IRIS version.",
+                    serde_json::json!({"class": cls, "namespace": namespace}),
+                );
+            }
+            if has_map == Some(false) {
                 return crate::tools::envelope::fail_with(
                     "UNSUPPORTED_IRIS_VERSION",
                     "%Studio.Debugger.MapToINT is not present on this IRIS, so a .INT-to-.CLS map cannot be built.",
@@ -1614,7 +1763,7 @@ if rs.%Next() {{
             obj["row_count_error"] = why;
         }
         obj
-    } else {
+    } else if output.lines().any(|l| l.trim() == "DDL_TABLE") {
         // DDL-created table — infer global names by IRIS naming convention.
         //
         // #248 adds `stream_global` for class-projected tables, where IRIS states it. It is
@@ -1643,6 +1792,19 @@ if rs.%Next() {{
             obj["row_count_error"] = why;
         }
         obj
+    } else {
+        // #475: neither marker. An error, an empty reply or a reply cut short used to land in the
+        // DDL branch, which then invented global names for a table it had not identified.
+        let seen: String = output.trim().chars().take(300).collect();
+        return crate::tools::envelope::fail_with(
+            "MALFORMED_RESULT",
+            &format!(
+                "iris_table_info: the lookup for '{}' ended without saying whether a class \
+                 projects it (no CLASS or DDL_TABLE line), so no globals are reported.",
+                p.table
+            ),
+            serde_json::json!({"table": p.table, "namespace": namespace, "output": seen}),
+        );
     };
 
     let mut payload = serde_json::json!({
@@ -2122,6 +2284,77 @@ mod macro_action_tests {
         assert_eq!(macro_endpoint("definition"), "/action/getmacrodefinition");
         assert_eq!(macro_endpoint("signature"), "/action/getmacrosignature");
         assert_eq!(macro_endpoint("expand"), "/action/getmacroexpansion");
+    }
+
+    /// #477: each part encoded, the slashes raw; a name that is not a URL is refused.
+    #[test]
+    fn an_sa_schema_url_keeps_its_slashes() {
+        use super::{sa_schema_name_problem, sa_schema_path};
+        assert_eq!(
+            sa_schema_path("http://www.intersystems.com/deepsee/subjectarea"),
+            "http%3A//www.intersystems.com/deepsee/subjectarea"
+        );
+        assert_eq!(sa_schema_path("https://h/a b"), "https%3A//h/a%20b");
+        assert!(sa_schema_name_problem("http://x/y").is_none());
+        assert!(sa_schema_name_problem("HTTPS://x/y").is_none());
+        let why = sa_schema_name_problem("HoleFoods").expect("a cube name is refused");
+        assert!(why.contains("%GetCubeList"), "{why}");
+        assert!(sa_schema_name_problem("").is_some());
+    }
+
+    /// #476: the routes Atelier serves. Measured: `/docnames/MAC` is 400 on every version.
+    #[test]
+    fn document_types_go_to_routes_atelier_serves() {
+        use super::docnames_route;
+        assert_eq!(docnames_route("ALL"), "*");
+        assert_eq!(docnames_route("all"), "*");
+        assert_eq!(docnames_route("CLS"), "CLS");
+        assert_eq!(docnames_route("RTN"), "RTN");
+        assert_eq!(docnames_route("mac"), "RTN/mac");
+        assert_eq!(docnames_route("INT"), "RTN/int");
+        assert_eq!(docnames_route("INC"), "RTN/inc");
+        assert_eq!(docnames_route("CSP"), "CSP");
+    }
+
+    /// #476: the list goes out once, scratch classes are hidden unless asked for, and inline=true
+    /// is capped.
+    #[test]
+    fn the_document_list_goes_out_once_and_bounded() {
+        use super::shape_documents;
+        let body = |n: usize| {
+            let mut c: Vec<serde_json::Value> = (0..n)
+                .map(|i| serde_json::json!({"name": format!("A.C{i}.cls")}))
+                .collect();
+            c.push(serde_json::json!({"name": "IrisDevTmp.Run1.cls"}));
+            serde_json::json!({"success": true, "result": {"content": c}})
+        };
+        let mut v = body(3);
+        shape_documents(&mut v, false, false, 500);
+        assert!(v["result"].get("content").is_none(), "sent twice: {v}");
+        assert_eq!(v["documents"].as_array().unwrap().len(), 3, "{v}");
+        assert_eq!(v["scratch_hidden"], 1, "{v}");
+        assert_eq!(v["total_count"], 3, "{v}");
+
+        let mut v = body(3);
+        shape_documents(&mut v, true, false, 500);
+        assert_eq!(
+            v["documents"].as_array().unwrap().len(),
+            4,
+            "include_scratch: {v}"
+        );
+
+        let mut v = body(10);
+        shape_documents(&mut v, false, true, 4);
+        assert_eq!(v["documents"].as_array().unwrap().len(), 4, "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+        assert_eq!(v["total_count"], 10, "{v}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap()
+                .contains("IRIS_INFO_MAX_DOCUMENTS"),
+            "{v}"
+        );
     }
 
     /// I-7 (iris-legacy-kit, Caché 2018.1 work): IRIS expands with `arguments` as the call's

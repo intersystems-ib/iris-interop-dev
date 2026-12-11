@@ -18,15 +18,7 @@
   "mcpServers": {
     "iris-interop-dev": {
       "command": "iris-interop-dev",
-      "args": ["mcp"],
-      "env": {
-        "IRIS_HOST": "${IRIS_HOST}",
-        "IRIS_WEB_PORT": "${IRIS_WEB_PORT}",
-        "IRIS_NAMESPACE": "${IRIS_NAMESPACE}",
-        "IRIS_USERNAME": "${IRIS_USERNAME}",
-        "IRIS_PASSWORD": "${IRIS_PASSWORD}",
-        "IRIS_WEB_PREFIX": "${IRIS_WEB_PREFIX}"
-      }
+      "args": ["mcp"]
     }
   },
   "hooks": {

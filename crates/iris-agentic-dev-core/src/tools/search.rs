@@ -15,6 +15,10 @@ pub struct SearchParams {
     pub case_sensitive: bool,
     /// Filter to document category: CLS, MAC, INT, INC, or ALL (default)
     pub category: Option<String>,
+    /// The most matches to return (1 to 10000, default 200). Atelier stops at its `max` and says
+    /// so only in its console; the answer carries `limit_reached` when the cap was hit (#473).
+    #[serde(default, alias = "limit")]
+    pub max_results: Option<u32>,
     /// REQUIRED wildcard document scope, e.g. ["MyPkg.*.cls"] or ["HS.FHIR.**.cls"].
     /// Atelier search is a sequential grep — an empty scope greps the whole namespace
     /// and times out server-side, so at least one scope must be provided.
@@ -34,6 +38,15 @@ fn ok_json(v: serde_json::Value) -> Result<rmcp::model::CallToolResult, rmcp::Er
         rmcp::model::ContentBlock::text(v.to_string()),
     ]))
 }
+
+/// #473: the default and the bounds of `max_results`. Atelier's own default is 200, applied
+/// silently.
+pub const DEFAULT_MAX_RESULTS: u32 = 200;
+pub const MAX_MAX_RESULTS: u32 = 10_000;
+
+/// #473: the categories Atelier's search knows. The value went into the query string raw, so a
+/// caller could append parameters (`CLS&sys=true`).
+pub const SEARCH_CATEGORIES: &[&str] = &["ALL", "CLS", "MAC", "INT", "INC"];
 
 /// Resolve the Atelier `files` scope for a search.
 ///
@@ -100,7 +113,27 @@ pub async fn handle_iris_search(
     log_store: Arc<Mutex<log_store::LogStore>>,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
-    let category = p.category.as_deref().unwrap_or("ALL");
+    let category_owned = p.category.as_deref().unwrap_or("ALL").to_ascii_uppercase();
+    let category = category_owned.as_str();
+    if !SEARCH_CATEGORIES.contains(&category) {
+        return crate::tools::envelope::fail_with(
+            "INVALID_PARAM",
+            &format!(
+                "iris_search: category must be one of {}, not '{}'.",
+                SEARCH_CATEGORIES.join(", "),
+                p.category.as_deref().unwrap_or("")
+            ),
+            serde_json::json!({"query": p.query}),
+        );
+    }
+    let max = p.max_results.unwrap_or(DEFAULT_MAX_RESULTS);
+    if !(1..=MAX_MAX_RESULTS).contains(&max) {
+        return crate::tools::envelope::fail_with(
+            "INVALID_PARAM",
+            &format!("iris_search: max_results must be from 1 to {MAX_MAX_RESULTS}, not {max}."),
+            serde_json::json!({"query": p.query}),
+        );
+    }
     // A scope is mandatory. Without one Atelier would grep the whole namespace and
     // time out server-side, returning nothing — an empty result that reads as
     // "term not found" when the term is simply out of a (nonexistent) scope.
@@ -118,7 +151,7 @@ pub async fn handle_iris_search(
     };
     // I-6: Atelier does not apply a regex to the text of a line; see `regex_search`.
     if p.regex {
-        return regex_search(iris, client, &namespace, category, &p, &log_store).await;
+        return regex_search(iris, client, &namespace, category, max, &p, &log_store).await;
     }
     // Atelier `/action/search` treats a *missing* `case` param as case-SENSITIVE,
     // so omitting it (the old behaviour when `case_sensitive=false`) silently made
@@ -126,12 +159,13 @@ pub async fn handle_iris_search(
     // `case=0` = insensitive (the tool default), `case=1` = sensitive.
     let case_flag = if p.case_sensitive { 1 } else { 0 };
     let query_string = format!(
-        "query={}&regex={}&sys=false&category={}&files={}&case={}",
+        "query={}&regex={}&sys=false&category={}&files={}&case={}&max={}",
         urlencoding::encode(&p.query),
         p.regex,
         category,
         urlencoding::encode(&files),
         case_flag,
+        max,
     );
 
     let sync_url = iris.versioned_ns_url(&namespace, &format!("/action/search?{}", query_string));
@@ -189,11 +223,11 @@ pub async fn handle_iris_search(
             };
             // If we got a workId, it's async — fall through to polling
             if body["result"]["workId"].is_null() {
-                return parse_search_results(body, &p.query, p.inline, &log_store);
+                return parse_search_results(body, &p.query, p.inline, max, &log_store);
             }
             let work_id = body["result"]["workId"].as_str().unwrap_or("").to_string();
             poll_async_search(
-                iris, client, &work_id, &namespace, &p.query, p.inline, &log_store,
+                iris, client, &work_id, &namespace, &p.query, p.inline, max, &log_store,
             )
             .await
         }
@@ -211,6 +245,7 @@ pub async fn handle_iris_search(
                 "files": files,
                 // Always explicit — a missing `case` defaults to case-sensitive server-side.
                 "case": case_flag,
+                "max": max,
             });
             let resp = client
                 .post(&post_url)
@@ -263,11 +298,11 @@ pub async fn handle_iris_search(
             };
             if let Some(work_id) = body["result"]["workId"].as_str() {
                 poll_async_search(
-                    iris, client, work_id, &namespace, &p.query, p.inline, &log_store,
+                    iris, client, work_id, &namespace, &p.query, p.inline, max, &log_store,
                 )
                 .await
             } else {
-                parse_search_results(body, &p.query, p.inline, &log_store)
+                parse_search_results(body, &p.query, p.inline, max, &log_store)
             }
         }
     }
@@ -308,6 +343,8 @@ async fn search_request_failed(
     crate::tools::envelope::http_status_fail("iris_search", status, url)
 }
 
+// The query and its two output knobs travel with the work id; one more than the lint's 7.
+#[allow(clippy::too_many_arguments)]
 async fn poll_async_search(
     iris: &IrisConnection,
     client: &reqwest::Client,
@@ -315,6 +352,7 @@ async fn poll_async_search(
     namespace: &str,
     query: &str,
     inline: bool,
+    max: u32,
     log_store: &Arc<Mutex<log_store::LogStore>>,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     let poll_url = iris.versioned_ns_url(
@@ -361,7 +399,7 @@ async fn poll_async_search(
                     }
                 };
                 if body["result"]["workId"].is_null() {
-                    return parse_search_results(body, query, inline, log_store);
+                    return parse_search_results(body, query, inline, max, log_store);
                 }
                 // Still pending — keep polling
             }
@@ -374,6 +412,19 @@ async fn poll_async_search(
             }
             Err(_) => continue,
         }
+    }
+}
+
+/// #473: say when the answer may be cut short. Atelier stops at `max` matches and reports it only
+/// in its console, so a full page means there may be more.
+fn mark_limit(resp: &mut serde_json::Value, total: usize, max: u32) {
+    let reached = total >= max as usize;
+    resp["limit_reached"] = serde_json::json!(reached);
+    if reached {
+        resp["warning"] = serde_json::json!(format!(
+            "{total} matches: the cap (max_results={max}) was reached, so there may be more. \
+             Raise max_results (up to {MAX_MAX_RESULTS}) or narrow `documents`."
+        ));
     }
 }
 
@@ -421,21 +472,23 @@ fn scope_regex(pattern: &str) -> regex::Regex {
 
 /// I-6 (iris-legacy-kit, Caché 2018.1 work): a regex search, evaluated by this server.
 ///
-/// Atelier's `/action/search` with `regex` set does not match a regex against the text of a
-/// line: `ISS.E` found nothing in a routine holding `ISSUE(ITEM,QTY)`, and neither did
-/// `.*ISS.E.*`, while the plain `ISSUE` found it. Measured 2026-12-10 on IRIS 2026.1 (API 8),
-/// IRIS 2018.1 (API 2) and Caché 2018.1.13 (API 4), with `files` and with `documents`, `regex=1`
-/// and `regex=true`. The tool answered `success: true, total_found: 0`.
+/// The tool sent `regex=true`, which Atelier reads as off, so `ISS.E` was searched as literal text
+/// and found nothing in a routine holding `ISSUE(ITEM,QTY)`: `success: true, total_found: 0`. Atelier
+/// does apply a regex with `regex=1`, to the WHOLE line: `.*(?:ISS.E).*` finds the line on IRIS
+/// 2026.1 and IRIS 2018.1, `ISS.E` does not (measured 2026-12-11, correcting 0.31.0's note, which
+/// had tried each half on its own). Caché 2018.1 was not measured that way.
 ///
-/// So the regex never goes to IRIS. The scope is listed (`/docnames`, narrowed by the pattern's
-/// literal prefix), each document is read, and the regex is applied to each line here. Every step
-/// that cannot be done is a refusal, never a smaller result: an unreadable listing or document,
-/// and a scope wider than [`REGEX_DOCUMENT_CAP`] documents.
+/// This server evaluates the regex itself, which is what was verified on Caché 2018.1.13 as well:
+/// the scope is listed (`/docnames`, narrowed by the pattern's literal prefix), each document is
+/// read, and the regex is applied to each line here. Every step that cannot be done is a refusal,
+/// never a smaller result: an unreadable listing or document, and a scope wider than
+/// [`REGEX_DOCUMENT_CAP`] documents.
 async fn regex_search(
     iris: &IrisConnection,
     client: &reqwest::Client,
     namespace: &str,
     category: &str,
+    max: u32,
     p: &SearchParams,
     log_store: &Arc<Mutex<log_store::LogStore>>,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
@@ -577,6 +630,9 @@ async fn regex_search(
             );
         };
         for (i, line) in lines.iter().enumerate() {
+            if results.len() >= max as usize {
+                break;
+            }
             let text = line.as_str().unwrap_or_default();
             if re.is_match(text) {
                 results.push(serde_json::json!({
@@ -607,8 +663,9 @@ async fn regex_search(
         // The denominator: a zero means these documents were read and none matched.
         "documents_searched": docs.len() - without_source.len(),
         "documents_without_source": without_source,
-        "evaluated_by": "iris-interop-dev (Atelier does not apply a regex to line text)",
+        "evaluated_by": "iris-interop-dev",
     });
+    mark_limit(&mut resp, total, max);
     let threshold = log_store::read_inline_threshold("IRIS_INLINE_SEARCH", 30);
     log_store::apply_truncation(
         &mut resp,
@@ -625,6 +682,7 @@ fn parse_search_results(
     body: serde_json::Value,
     query: &str,
     inline: bool,
+    max: u32,
     log_store: &Arc<Mutex<log_store::LogStore>>,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     let results = flatten_results(&body);
@@ -636,6 +694,7 @@ fn parse_search_results(
         "results": results,
         "total_found": total,
     });
+    mark_limit(&mut resp, total, max);
 
     // Progressive disclosure (027): truncate results when count exceeds threshold.
     let threshold = log_store::read_inline_threshold("IRIS_INLINE_SEARCH", 30);
@@ -728,6 +787,7 @@ mod tests {
             );
             assert_eq!(v["results"][0]["document"], "DEMOSTK.mac", "{v}");
             assert_eq!(v["results"][0]["line"], 2, "{v}");
+            assert_eq!(v["limit_reached"], false, "{v}");
         }
 
         #[tokio::test]
@@ -846,6 +906,66 @@ mod tests {
             )
             .await;
             assert_eq!(v["error_code"], "INVALID_PARAM", "{v}");
+        }
+
+        /// #473: an unknown category is refused (it went into the query string raw), and so is a
+        /// cap outside 1..10000.
+        #[tokio::test]
+        async fn a_category_or_cap_out_of_range_is_refused() {
+            let server = MockServer::start().await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "x", "category": "CLS&sys=true", "documents": ["A*.cls"]}),
+            )
+            .await;
+            assert_eq!(v["error_code"], "INVALID_PARAM", "{v}");
+            for bad in [0, 10_001] {
+                let v = search(
+                    &server,
+                    serde_json::json!({"query": "x", "max_results": bad, "documents": ["A*.cls"]}),
+                )
+                .await;
+                assert_eq!(v["error_code"], "INVALID_PARAM", "max_results={bad}: {v}");
+            }
+        }
+
+        /// #473: the cap reaches Atelier as `max`, and a full page says it may be cut short.
+        #[tokio::test]
+        async fn the_cap_goes_to_atelier_and_a_full_page_says_so() {
+            let server = MockServer::start().await;
+            let hit =
+                |d: &str| serde_json::json!({"doc": d, "matches": [{"text": "x", "line": 1}]});
+            Mock::given(method("GET"))
+                .and(path_regex(r"/action/search$"))
+                .and(wiremock::matchers::query_param("max", "2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "console": [],
+                    "result": [hit("A.cls"), hit("B.cls")]
+                })))
+                .mount(&server)
+                .await;
+            let v = search(
+                &server,
+                serde_json::json!({"query": "x", "max_results": 2, "documents": ["*.cls"]}),
+            )
+            .await;
+            assert_eq!(v["total_found"], 2, "{v}");
+            assert_eq!(v["limit_reached"], true, "{v}");
+            assert!(
+                v["warning"].as_str().unwrap().contains("max_results=2"),
+                "{v}"
+            );
+
+            let v = search(
+                &server,
+                serde_json::json!({"query": "ISS.E", "regex": true, "limit": 5, "documents": ["DEMO*.mac"]}),
+            )
+            .await;
+            // The regex path takes the same cap, under its alias too.
+            assert_eq!(
+                v["error_code"], "LISTING_UNAVAILABLE",
+                "nothing mounted: {v}"
+            );
         }
 
         #[test]

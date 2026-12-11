@@ -126,11 +126,13 @@ fn mcp_server_starts_and_responds_to_initialize() {
     stdin.write_all(init_notif.as_bytes()).unwrap();
     stdin.flush().unwrap();
 
-    // Generous bound — this asserts "responds promptly", not a perf gate (that's the
-    // dedicated startup_latency test). Cold start of the debug binary can exceed 500ms.
+    // #600: this asserts that the server ANSWERS, not how fast. One cold spawn of the debug binary
+    // under a loaded runner went past the old 2000 ms bound and failed a change that touched no
+    // startup path. The speed claim belongs to the dedicated startup_latency test; this bound only
+    // stops a hung server from hanging the suite.
     assert!(
-        elapsed < Duration::from_millis(2000),
-        "initialize took {}ms, expected <2000ms",
+        elapsed < Duration::from_secs(30),
+        "initialize took {}ms, expected an answer within 30 s",
         elapsed.as_millis()
     );
     assert!(

@@ -263,13 +263,10 @@ async fn xecute(
     iris.execute_via_generator(code, namespace, client).await
 }
 
-/// Escape a string for safe interpolation into an ObjectScript double-quoted literal.
-/// Uses ObjectScript conventions: " → "", \n → $Char(10), \r → $Char(13).
-pub(crate) fn os_quote(s: &str) -> String {
-    s.replace('"', "\"\"")
-        .replace('\n', "$Char(10)")
-        .replace('\r', "$Char(13)")
-}
+/// #461: every value spliced into a generated snippet goes through `os_str_expr`, which writes
+/// a control character as `$CHAR(n)` OUTSIDE the literal. `os_quote` wrote `$Char(10)` inside the
+/// quotes, where it is the eight characters `$Char(10)`, not a newline.
+use crate::objectscript::os_str_expr;
 
 /// The sentinel that marks this server's own record in a `UserAction` / `AfterUserAction` response.
 ///
@@ -799,6 +796,9 @@ pub async fn handle_iris_source_control(
                     "Source control status is indeterminate for this document",
                 );
             };
+            // iris-legacy-kit, SCM-2: the class says why a document is uncontrolled — no source
+            // control at all, or a provider that does not control this document.
+            let scm_class = parse_scm_class(&raw);
             ok_json(serde_json::json!({
                 "success": true,
                 "controlled": status.controlled,
@@ -806,6 +806,8 @@ pub async fn handle_iris_source_control(
                 "locked": status.locked,
                 "checked_out_by_me": status.checked_out_by_me,
                 "owner": status.owner,
+                "source_control": if scm_class.as_deref() == Some("") { serde_json::json!("none") } else { serde_json::Value::Null },
+                "source_control_class": scm_class.filter(|c| !c.is_empty()),
             }))
         }
 
@@ -824,8 +826,22 @@ pub async fn handle_iris_source_control(
                     );
                 }
             };
+            let scm_class = parse_scm_class(&raw);
             let items = match parse_menu_output(&raw) {
                 MenuRead::Items(items) => items,
+                MenuRead::NoSourceControl => {
+                    return ok_json(serde_json::json!({
+                        "success": true,
+                        "document": doc,
+                        "source_control": "none",
+                        "source_control_class": null,
+                        "actions": [],
+                        "note": format!(
+                            "No source-control class is configured for namespace {ns}: documents \
+                             are saved directly, with no check-out and no source-control actions."
+                        ),
+                    }))
+                }
                 MenuRead::Unavailable => {
                     return err_json(
                         "SCM_UNAVAILABLE",
@@ -851,7 +867,12 @@ pub async fn handle_iris_source_control(
                     actions.push(serde_json::json!({"id": name, "label": name, "enabled": true}));
                 }
             }
-            ok_json(serde_json::json!({"success": true, "document": doc, "actions": actions}))
+            ok_json(serde_json::json!({
+                "success": true,
+                "document": doc,
+                "source_control_class": scm_class.filter(|c| !c.is_empty()),
+                "actions": actions,
+            }))
         }
 
         "checkout" => {
@@ -1067,21 +1088,21 @@ pub async fn handle_iris_source_control(
 /// The `SCMSTATUS` sentinel lets the caller distinguish a real result from a transport/error
 /// line (the executor may append `ERROR($ZERROR): …` on subsequent lines).
 fn status_check_code(doc: &str, username: &str, password: &str) -> String {
-    let doc_q = os_quote(doc);
-    let user_q = os_quote(username);
-    let pass_q = os_quote(password);
+    let doc_q = os_str_expr(doc);
+    let user_q = os_str_expr(username);
+    let pass_q = os_str_expr(password);
     // Each risky step is wrapped in TRY/CATCH so a runtime error (SourceControlCreate failing,
     // GetStatus <PROTECT>, an SCM provider that has no MenuItems query, …) can never abort the
     // job before the SCMSTATUS sentinel is written. Without this, any partial failure produced
     // "no status signal returned" instead of a usable (possibly indeterminate) status.
     format!(
-        "set isErr=0,isInSC=0,editable=0,isCheckedOut=0,owner=\"\" \
+        "{probe}set isErr=0,isInSC=0,editable=0,isCheckedOut=0,owner=\"\" \
          set hasCheckOut=0,hasUndoCheckout=0,hasAddToSC=0 \
-         try {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.created,.flags,.outuser) }} catch {{ set isErr=1 }} \
-         try {{ set sc=##class(%Studio.SourceControl.Interface).GetStatus(\"{doc_q}\",.isInSC,.editable,.isCheckedOut,.owner) if $system.Status.IsError(sc) {{ set isErr=1 }} }} catch {{ set isErr=1 }} \
+         try {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate({user_q},{pass_q},.created,.flags,.outuser) }} catch {{ set isErr=1 }} \
+         try {{ set sc=##class(%Studio.SourceControl.Interface).GetStatus({doc_q},.isInSC,.editable,.isCheckedOut,.owner) if $system.Status.IsError(sc) {{ set isErr=1 }} }} catch {{ set isErr=1 }} \
          try {{ \
            set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-           set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+           set sc=rset.Execute(\"%SourceMenu\",{doc_q},\"\") \
            while rset.Next() {{ \
              set itemName=rset.GetData(1),itemEnabled=rset.GetData(2) \
              if itemEnabled&&(itemName=\"%CheckOut\") {{ set hasCheckOut=1 }} \
@@ -1089,7 +1110,8 @@ fn status_check_code(doc: &str, username: &str, password: &str) -> String {
              if itemEnabled&&(itemName=\"%AddToSourceControl\") {{ set hasAddToSC=1 }} \
            }} \
          }} catch {{ set isErr=1 }} \
-         write \"SCMSTATUS|\"_isErr_\"|\"_isInSC_\"|\"_editable_\"|\"_hasCheckOut_\"|\"_hasUndoCheckout_\"|\"_hasAddToSC_\"|\"_owner"
+         write \"SCMSTATUS|\"_isErr_\"|\"_isInSC_\"|\"_editable_\"|\"_hasCheckOut_\"|\"_hasUndoCheckout_\"|\"_hasAddToSC_\"|\"_owner",
+        probe = scm_class_probe(),
     )
 }
 
@@ -1248,13 +1270,40 @@ fn parse_checked_out_by(raw: &str) -> Option<(String, Option<String>)> {
     Some((owner, ts))
 }
 
+/// The line that names the namespace's source-control class: `SCMCLASS|<class>`, empty for none.
+///
+/// iris-legacy-kit, SCM-2: with no class configured, `SourceControlCreate` makes no session, and
+/// the menu answered "No source-control session could be started … the menu is UNKNOWN" for a
+/// namespace that simply has no source control, while `status` said `controlled: false`. The class
+/// is the fact that tells the two apart. `SourceControlClassGet` reads
+/// `^%SYS("SourceControlClass",$namespace)`; the global is the fallback for a version without the
+/// method. Measured on IRIS 2026.1 and IRIS 2018.1.2: both empty with no class configured.
+pub const SCM_CLASS_LINE: &str = "SCMCLASS|";
+
+fn scm_class_probe() -> String {
+    format!(
+        "set scmClass=\"\" try {{ set scmClass=##class(%Studio.SourceControl.Interface).SourceControlClassGet() }} \
+         catch {{ set scmClass=$get(^%SYS(\"SourceControlClass\",$namespace)) }} \
+         write \"{SCM_CLASS_LINE}\"_scmClass,! "
+    )
+}
+
+/// The class named by a `SCMCLASS|` line, when the output carries one: `Some("")` means IRIS
+/// answered that no class is configured, `None` that the probe never reported.
+pub fn parse_scm_class(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix(SCM_CLASS_LINE))
+        .map(|c| c.trim().to_string())
+}
+
 /// Prefix that initializes a SCM session via SourceControlCreate and binds obj=%SourceControl.
 /// All SCM methods are instance methods — they require an active %SourceControl object.
 fn scm_init_prefix(username: &str, password: &str) -> String {
-    let user_q = os_quote(username);
-    let pass_q = os_quote(password);
+    let user_q = os_str_expr(username);
+    let pass_q = os_str_expr(password);
     format!(
-        "set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.created,.flags,.outuser) \
+        "set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate({user_q},{pass_q},.created,.flags,.outuser) \
          set obj=$get(%SourceControl) \
          if '$IsObject(obj) {{ write \"SCM_UNAVAILABLE\" quit }} "
     )
@@ -1276,11 +1325,11 @@ pub(crate) fn user_action_code(
     let prefix = scm_init_prefix(username, password);
     format!(
         "{prefix}set action=0 set target=\"\" set msg=\"\" set reload=0 \
-         set sc=obj.UserAction(0,\"%SourceMenu,{}\",\"{}\",\"\",.action,.target,.msg,.reload) \
+         set sc=obj.UserAction(0,\"%SourceMenu,\"_{},{},\"\",.action,.target,.msg,.reload) \
          set r={{}} set r.kind=\"action\" set r.code=action set r.msg=msg set r.target=target \
          write \"{SCM_RECORD}\"_r.%ToJSON()",
-        os_quote(action_id),
-        os_quote(doc),
+        os_str_expr(action_id),
+        os_str_expr(doc),
     )
 }
 
@@ -1311,17 +1360,17 @@ pub(crate) fn after_user_action_code(
         "yes" => "1",
         "no" => "0",
         typed => {
-            answer_owned = format!("\"{}\"", os_quote(typed));
+            answer_owned = os_str_expr(typed);
             &answer_owned
         }
     };
-    let action_id_q = os_quote(action_id);
-    let doc_q = os_quote(doc);
+    let action_id_q = os_str_expr(action_id);
+    let doc_q = os_str_expr(doc);
     format!(
         "{prefix}\
          set action=0 set target=\"\" set msg=\"\" set reload=0 \
-         set sc=obj.UserAction(0,\"%SourceMenu,{action_id_q}\",\"{doc_q}\",\"\",.action,.target,.msg,.reload) \
-         set sc=obj.AfterUserAction(0,\"%SourceMenu,{action_id_q}\",\"{doc_q}\",{answer_os},\"\") \
+         set sc=obj.UserAction(0,\"%SourceMenu,\"_{action_id_q},{doc_q},\"\",.action,.target,.msg,.reload) \
+         set sc=obj.AfterUserAction(0,\"%SourceMenu,\"_{action_id_q},{doc_q},{answer_os},\"\") \
          set r={{}} set r.kind=\"after\" set r.ok=$select(sc=1:1,1:0) \
          set r.err=$system.Status.GetErrorText(sc) \
          write \"{SCM_RECORD}\"_r.%ToJSON()"
@@ -1343,12 +1392,19 @@ pub struct MenuItem {
 pub enum MenuRead {
     /// The snippet ran to its completion marker. May legitimately be empty.
     Items(Vec<MenuItem>),
+    /// IRIS answered that no source-control class is configured for the namespace: a fact about
+    /// the namespace, not a failure (iris-legacy-kit, SCM-2).
+    NoSourceControl,
     /// No source-control session could start (the snippet's bare `SCM_UNAVAILABLE`).
     Unavailable,
     /// The read did not complete — an `ERROR…` line, a failed `MenuItems` query inside IRIS, or
     /// no completion marker at all. Carries the reason.
     Failed(String),
 }
+
+/// What `menu_all_items_code` writes, and nothing else, when the namespace has no source-control
+/// class.
+pub const SCM_NONE: &str = "SCMNONE|";
 
 /// The completion marker `menu_all_items_code` writes last: `SCMMENU|<isErr>|<message>`. Only
 /// output carrying it can be an answer, because `execute_via_generator` returns `Ok("")` for a
@@ -1358,6 +1414,11 @@ pub const SCM_MENU_END: &str = "SCMMENU|";
 /// Classify the captured output of `menu_all_items_code`.
 pub fn parse_menu_output(raw: &str) -> MenuRead {
     let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    // Both lines, never the bare word: `SCM_NONE` is written only after the class probe answered
+    // with an empty class.
+    if lines.contains(&SCM_NONE) && parse_scm_class(raw).as_deref() == Some("") {
+        return MenuRead::NoSourceControl;
+    }
     if lines.contains(&"SCM_UNAVAILABLE") {
         return MenuRead::Unavailable;
     }
@@ -1408,8 +1469,12 @@ pub fn parse_menu_output(raw: &str) -> MenuRead {
 }
 
 fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
-    let prefix = scm_init_prefix(username, password);
-    let doc_q = os_quote(doc);
+    let prefix = format!(
+        "{}if scmClass=\"\" {{ write \"{SCM_NONE}\",! quit }} {}",
+        scm_class_probe(),
+        scm_init_prefix(username, password)
+    );
+    let doc_q = os_str_expr(doc);
     // TRY/CATCH plus the discarded `%Status` of `Execute` are what make the completion marker
     // honest: a MenuItems query that fails inside IRIS used to produce zero rows and nothing else.
     format!(
@@ -1417,7 +1482,7 @@ fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
          set isErr=0,errMsg=\"\" \
          try {{ \
            set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-           set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+           set sc=rset.Execute(\"%SourceMenu\",{doc_q},\"\") \
            if $system.Status.IsError(sc) {{ set isErr=1,errMsg=$system.Status.GetErrorText(sc) }} \
            while 'isErr&&rset.Next() {{ write rset.GetData(1)_\"|\"_rset.GetData(2),! }} \
          }} catch ex {{ set isErr=1,errMsg=ex.DisplayString() }} \
@@ -1547,11 +1612,20 @@ mod tests {
                          this only covers executed lines; see this test's doc comment.\n{out}\n{code}"
                     );
                 }
-                // No source control here, so `scm_init_prefix` answers and quits.
-                assert!(
-                    out.contains("SCM_UNAVAILABLE"),
-                    "{name} did not reach the no-provider branch, so what it did is unknown:\n{out}"
-                );
+                // No source control here. The menu reads the class first and says so (SCM-2); the
+                // others start a session through `scm_init_prefix`, which answers and quits.
+                if name == "menu_all_items_code" {
+                    assert!(
+                        matches!(parse_menu_output(&out), MenuRead::NoSourceControl),
+                        "{name} did not report the namespace's missing class, so what it did is \
+                         unknown:\n{out}"
+                    );
+                } else {
+                    assert!(
+                        out.contains("SCM_UNAVAILABLE"),
+                        "{name} did not reach the no-provider branch, so what it did is unknown:\n{out}"
+                    );
+                }
             }
 
             // The probe writes a REAL record on this instance. Generator -> transport -> parser.
@@ -1895,36 +1969,21 @@ mod tests {
         );
     }
 
-    // ── os_quote ──────────────────────────────────────────────────────────────
+    // ── #461: values are spliced as ObjectScript expressions ─────────────────
     #[test]
-    fn test_os_quote_double_quotes() {
-        assert_eq!(os_quote(r#"say "hi""#), r#"say ""hi"""#);
-    }
-    #[test]
-    fn test_os_quote_newline() {
-        assert_eq!(os_quote("a\nb"), "a$Char(10)b");
-    }
-    #[test]
-    fn test_os_quote_cr() {
-        assert_eq!(os_quote("a\rb"), "a$Char(13)b");
-    }
-    #[test]
-    fn test_os_quote_plain() {
-        assert_eq!(os_quote("hello"), "hello");
-    }
-    #[test]
-    fn test_os_quote_empty() {
-        assert_eq!(os_quote(""), "");
-    }
-    #[test]
-    fn test_os_quote_mixed_quote_and_newline() {
-        // String with both double-quote and newline
-        assert_eq!(os_quote("say \"hi\"\nbye"), "say \"\"hi\"\"$Char(10)bye");
-    }
-    #[test]
-    fn test_os_quote_cr_and_newline() {
-        // String with carriage return AND newline
-        assert_eq!(os_quote("line\r\nend"), "line$Char(13)$Char(10)end");
+    fn a_control_character_is_spliced_outside_the_literal() {
+        let code = status_check_code("A\nB.cls", "u\"x", "p\rw");
+        assert!(code.contains(r#""A"_$CHAR(10)_"B.cls""#), "{code}");
+        assert!(code.contains(r#""u""x""#), "{code}");
+        assert!(code.contains(r#""p"_$CHAR(13)_"w""#), "{code}");
+        assert!(!code.contains("$Char(10)"), "{code}");
+        let code = user_action_code("%CheckOut", "A.cls", "u", "p");
+        assert!(
+            code.contains(r#"obj.UserAction(0,"%SourceMenu,"_"%CheckOut","A.cls","#),
+            "{code}"
+        );
+        let code = after_user_action_code("%CheckOut", "A.cls", "line\none", "u", "p");
+        assert!(code.contains(r#""line"_$CHAR(10)_"one""#), "{code}");
     }
 
     // ── #418 §1: the answer is a labelled RECORD, found wherever the hook put it ──
@@ -2263,9 +2322,10 @@ mod tests {
     #[test]
     fn test_user_action_code_escapes_newline_in_doc() {
         let code = user_action_code("CheckOut", "Doc\nwith\nnewlines.cls", "user", "pass");
+        // #461: outside the literal, where it is a newline (inside it, `$Char(10)` was text).
         assert!(
-            code.contains("$Char(10)"),
-            "newline must become $Char(10): {}",
+            code.contains(r#""Doc"_$CHAR(10)_"with"_$CHAR(10)_"newlines.cls""#),
+            "newline must become $CHAR(10) outside the literal: {}",
             code
         );
     }
