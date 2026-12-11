@@ -296,6 +296,9 @@ pub struct FindSubclassImplementationsParams {
     pub limit: Option<usize>,
 }
 
+/// The ObjectScript that expands `base_classes` to every class below them. #446: a child is one
+/// whose `Super` list NAMES the base. `Super LIKE '%base%'` alone also took siblings (`Foo` matched
+/// `FooBar`); it is kept only as the SQL prefilter.
 fn build_expand_hierarchy_code(base_classes: &[String]) -> String {
     let bases_list = base_classes
         .iter()
@@ -308,9 +311,10 @@ Set queue={bases}
 Set result=queue
 While $LISTLENGTH(queue)>0 {{
     Set base=$LISTGET(queue,1),queue=$LIST(queue,2,*)
-    Set rs2=##class(%SQL.Statement).%ExecDirect(,"SELECT Name FROM %Dictionary.CompiledClass WHERE Super LIKE ?","%"_base_"%")
+    Set rs2=##class(%SQL.Statement).%ExecDirect(,"SELECT Name, Super FROM %Dictionary.CompiledClass WHERE Super LIKE ?","%"_base_"%")
     While rs2.%Next() {{
         Set child=rs2.Name
+        Continue:'$LISTFIND($LISTFROMSTRING($ZSTRIP(rs2.Super,"*W"),","),base)
         If '$LISTFIND(result,child) {{ Set result=result_$LISTBUILD(child),queue=queue_$LISTBUILD(child) }}
     }}
 }}
@@ -383,15 +387,20 @@ pub async fn handle_find_subclass_implementations(
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("Set descList={}", desc_list));
-    lines.push(format!(r#"Set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT TOP {} m.parent, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent ORDER BY m.parent",{})"#, limit, method_esc));
+    // #446: the limit counts the descendants that define the method, not the definers read. A
+    // `TOP n` here cut the definers BEFORE the hierarchy filter, so n definers outside the
+    // hierarchy left no room for the ones inside it.
+    lines.push(format!(r#"Set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT m.parent, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent ORDER BY m.parent",{})"#, method_esc));
     lines.push(r#"If rs.%SQLCODE<0 { Write "ERROR:"_rs.%Message,! Quit }"#.into());
     // #164: ONE row among 96 good ones — HS.HC.Audit.ConsolidationService, whose FormalSpec
     // is `pInput:%RegisteredObject="",…` — made the hand-built array unparseable and the
     // tool answered `success:true, implementation_count:0`. Escaping is IRIS's job.
-    lines.push("Set arr=[]".into());
-    lines.push("While rs.%Next() {".into());
+    lines.push("Set arr=[],n=0".into());
+    lines.push(format!("While (n<{limit})&&rs.%Next() {{"));
     lines.push(r#"  If $LISTFIND(descList,rs.parent) {"#.into());
-    lines.push(r#"    Do arr.%Push({"class":(rs.parent),"formal_spec":(rs.FormalSpec)})"#.into());
+    lines.push(
+        r#"    Do arr.%Push({"class":(rs.parent),"formal_spec":(rs.FormalSpec)}) Set n=n+1"#.into(),
+    );
     lines.push("  }".into());
     lines.push("}".into());
     lines.push(r#"Write arr.%ToJSON(),!"#.into());
