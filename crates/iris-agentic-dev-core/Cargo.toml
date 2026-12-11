@@ -21,6 +21,8 @@ toml.workspace = true
 semver.workspace = true
 anyhow.workspace = true
 regex.workspace = true
+# #484: compare_document's unified diff.
+similar = "2"
 thiserror.workspace = true
 tracing.workspace = true
 urlencoding = "2"

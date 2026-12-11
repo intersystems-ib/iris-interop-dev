@@ -8806,7 +8806,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Compare ONE document's source across two namespaces on the connected instance. Returns same: true/false with both line counts when they differ. Read-only. A document that could not be read from either side is COMPARE_DOC_UNREADABLE naming the side — never reported as a difference and never as a match, because 'I could not read it' is neither. document takes the Atelier suffix, e.g. 'Hospital.BO.Db.cls'. Use compare_namespace first to find WHICH documents differ, then this to see that one differs at source level rather than only by compiled hash."
+        description = "Compare ONE document's source across two namespaces on the connected instance. Returns same: true/false; when they differ, both line counts and `diff`, a unified diff from namespace_a (---) to namespace_b (+++), capped at 200 lines (diff_truncated). Read-only. A document that could not be read from either side is COMPARE_DOC_UNREADABLE naming the side — never reported as a difference and never as a match, because 'I could not read it' is neither. document takes the Atelier suffix, e.g. 'Hospital.BO.Db.cls'. Use compare_namespace first to find WHICH documents differ, then this to see that one differs at source level rather than only by compiled hash."
     )]
     async fn compare_document(
         &self,
