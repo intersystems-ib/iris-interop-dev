@@ -312,8 +312,9 @@ IRIS_TOOLSET=routines iris-interop-dev mcp
   is down) is `IRIS_UNAVAILABLE`, with the licence remedy in its hint.
 - **What was tested.** The `routines` profile: 70 of 72 functional cases pass on Caché 2018.1.13
   and IRIS 2018.1.2 (documents, compile, execute, `&sql`, globals, search, macros, `%UnitTest`,
-  debug, compare, source control). The two others: `iris_debug` `source_map` refuses with
-  `UNSUPPORTED_IRIS_VERSION` (`%Studio.Debugger.MapToINT` is not there; `map_int` works), and
+  debug, compare, source control). The two others are the same on current IRIS:
+  `iris_debug` `source_map` refuses with `UNSUPPORTED_IRIS_VERSION`, because
+  `%Studio.Debugger.MapToINT` is absent there as on IRIS 2026.1 and 2027.1 (`map_int` works), and
   `iris_source_control` `menu` answers `SCM_UNAVAILABLE` on a namespace with no source control.
   `%UnitTest.Manager` there refuses `/verbose`, so `iris_test` runs without it. The `interop`
   profile has not been tested on Ensemble 2018.1.
