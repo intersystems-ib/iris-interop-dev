@@ -85,6 +85,95 @@ fn default_mode() -> String {
     "get".to_string()
 }
 
+/// #454: what a model sends for a number or a flag, read as the number or the flag it means. A
+/// stringified number (`"12"`), an integer-valued float (`12.0`), a stringified boolean (`"true"`)
+/// and an explicit `null` failed in serde before the handler ran, as rmcp's bare -32602.
+pub mod lenient {
+    use serde::{Deserialize, Deserializer};
+
+    fn usize_of(v: &serde_json::Value) -> Result<Option<usize>, String> {
+        match v {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::Number(n) => n
+                .as_u64()
+                .or_else(|| {
+                    n.as_f64()
+                        .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+                .map(|u| Some(u as usize))
+                .ok_or_else(|| format!("{n} is not a non-negative whole number")),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| format!("{s:?} is not a non-negative whole number")),
+            other => Err(format!("{other} is not a number")),
+        }
+    }
+
+    pub fn de_opt_usize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        usize_of(&v).map_err(serde::de::Error::custom)
+    }
+
+    pub fn de_usize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        de_opt_usize(d).map(|o| o.unwrap_or(0))
+    }
+
+    pub fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Null => Ok(false),
+            serde_json::Value::Bool(b) => Ok(b),
+            serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Ok(true),
+            serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Ok(false),
+            other => Err(serde::de::Error::custom(format!(
+                "{other} is not true or false"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod lenient_param_tests {
+    use super::IrisDocParams;
+
+    /// #454: stringified numbers and flags, integer floats and nulls read as what they mean.
+    #[test]
+    fn stringified_numbers_and_flags_are_read() {
+        let p: IrisDocParams = serde_json::from_value(serde_json::json!({
+            "mode": "delete_lines", "name": "A.mac", "at": "12", "count": 3.0,
+            "max_bytes": "4000", "offset": null, "compile": "true", "strip_license": "False",
+            "expect": "x"
+        }))
+        .expect("lenient");
+        assert_eq!(p.at, Some(12));
+        assert_eq!(p.count, Some(3));
+        assert_eq!(p.max_bytes, Some(4000));
+        assert_eq!(p.offset, 0);
+        assert!(p.compile);
+        assert!(!p.strip_license);
+        let plain: IrisDocParams =
+            serde_json::from_value(serde_json::json!({"name": "A.mac", "at": 7, "compile": true}))
+                .expect("control: plain values still read");
+        assert_eq!(plain.at, Some(7));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_still_refused_by_name() {
+        let e = serde_json::from_value::<IrisDocParams>(
+            serde_json::json!({"name": "A.mac", "at": "twelve"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("twelve"), "{e}");
+        assert!(serde_json::from_value::<IrisDocParams>(
+            serde_json::json!({"name": "A", "at": -1})
+        )
+        .is_err());
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct IrisDocParams {
     /// Operation: get=fetch source, put=write, delete=remove, head=check existence. Defaults to "get".
@@ -108,7 +197,7 @@ pub struct IrisDocParams {
     pub elicitation_answer: Option<String>,
     /// If true and mode=put, compile the document after writing (default false).
     /// Saves a round-trip vs calling iris_doc(put) then iris_compile separately.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_bool")]
     pub compile: bool,
     /// The %UnitTest class to run once the write has COMPILED — same value iris_test takes as
     /// `pattern`. Requires compile=true; nothing is run if the compile failed, because a red test
@@ -124,10 +213,10 @@ pub struct IrisDocParams {
     // `Option`, not `usize`, and the distinction carries weight: with a bare `usize` an omitted
     // parameter and an explicit `max_bytes: 0` both arrive as 0, so the built-in default could not
     // tell "I did not ask" from "I asked for everything" and would silently truncate the second.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_opt_usize")]
     pub max_bytes: Option<usize>,
     /// For mode=get: byte offset to start returning from (use with max_bytes to paginate).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_usize")]
     pub offset: usize,
     /// For mode=get: 'full' (default) returns the document as stored. 'skeleton' returns the class
     /// header, Parameters, Properties, XData and method SIGNATURES with their `///` comments, but
@@ -137,7 +226,7 @@ pub struct IrisDocParams {
     pub shape: Option<String>,
     /// For mode=get: drop a leading `/* ... */` license/copyright block. Does not touch `///`
     /// documentation comments, which are the part of an unfamiliar class worth reading.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_bool")]
     pub strip_license: bool,
     // ── NOT a doc comment, deliberately. ──────────────────────────────────────────────────────
     // A `///` here becomes the advertised inputSchema description, shipped on every tools/list, and
@@ -157,17 +246,17 @@ pub struct IrisDocParams {
     // parse). It is read and ignored.
     /// Retired and ignored. Storage blocks are no longer stripped on write, so there is nothing to
     /// opt into; the class is written exactly as you sent it. Accepted for older callers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_bool")]
     pub allow_storage_regeneration: bool,
     /// mode=insert_lines / delete_lines: the 1-BASED line to act at. For insert, the new lines go
     /// BEFORE this line; `at` = one past the last line appends.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_opt_usize")]
     pub at: Option<usize>,
     /// mode=insert_lines: the lines to insert, without newlines.
     #[serde(default)]
     pub lines: Option<Vec<String>>,
     /// mode=delete_lines: how many lines to remove starting at `at`. Defaults to 1.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::de_opt_usize")]
     pub count: Option<usize>,
     /// mode=delete_lines (REQUIRED) / insert_lines (optional): the text you believe is currently at
     /// `at`. The edit is REFUSED if it does not match, because your line numbers came from an earlier

@@ -312,12 +312,44 @@ impl<S: JsonSchema> JsonSchema for Described<S> {
         S::schema_id()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        S::json_schema(generator)
+        let mut schema = S::json_schema(generator);
+        describe_namespace(&mut schema);
+        schema
     }
     fn inline_schema() -> bool {
         // The advertised inputSchema must be self-contained — a `$ref` into `$defs` is not
         // something every MCP client resolves.
         true
+    }
+}
+
+/// What every tool says about `namespace` when it is omitted.
+pub const NAMESPACE_DESCRIPTION: &str = "IRIS namespace. OMIT this field to use the connection's \
+     configured namespace (IRIS_NAMESPACE) — only pass a value to deliberately target a different \
+     namespace.";
+
+/// #442: the `…Params` structs behind `Described` keep a `serde(default = "default_ns")` for their
+/// internal callers, and schemars published it: eight interop tools advertised `namespace` with
+/// `"default": "USER"` and no description, while their handlers resolve an omitted namespace to the
+/// connection's. A model reading the schema sent `USER`, almost never the interop namespace.
+fn describe_namespace(schema: &mut schemars::Schema) {
+    let Some(ns) = schema
+        .as_object_mut()
+        .and_then(|o| o.get_mut("properties"))
+        .and_then(|p| p.as_object_mut())
+        .and_then(|p| p.get_mut("namespace"))
+        .and_then(|n| n.as_object_mut())
+    else {
+        return;
+    };
+    if ns.get("default").and_then(|d| d.as_str()) == Some("USER") {
+        ns.remove("default");
+    }
+    if !ns.contains_key("description") {
+        ns.insert(
+            "description".to_string(),
+            serde_json::Value::String(NAMESPACE_DESCRIPTION.to_string()),
+        );
     }
 }
 pub mod admin;
@@ -8522,8 +8554,37 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     )]
     async fn iris_doc(
         &self,
-        Parameters(p): Parameters<IrisDocParams>,
+        Parameters(raw): Parameters<Described<IrisDocParams>>,
     ) -> Result<CallToolResult, McpError> {
+        // #454: a value serde still cannot read gets this server's envelope, naming what was
+        // sent, instead of rmcp's bare -32602.
+        let p: IrisDocParams = match serde_json::from_value(raw.0.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return bad_params(
+                    "iris_doc",
+                    &raw.0,
+                    "name",
+                    &[
+                        "mode",
+                        "name",
+                        "names",
+                        "content",
+                        "namespace",
+                        "compile",
+                        "test",
+                        "max_bytes",
+                        "offset",
+                        "shape",
+                        "at",
+                        "lines",
+                        "count",
+                        "expect",
+                    ],
+                    &e.to_string(),
+                )
+            }
+        };
         let iris = self.get_iris_reloaded().await?;
         let namespace = interop::resolve_namespace(p.namespace.as_deref(), Some(&iris));
         tracing::info!(namespace = %namespace, "iris_doc");
@@ -22532,5 +22593,37 @@ mod reported_error_routing_tests {
                 "this string was built by the submitted code, not by our accumulation: {v}"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod namespace_schema_tests {
+    use super::Described;
+
+    /// #442: no advertised `namespace` defaults to USER, and every one says what omitting it does.
+    #[test]
+    fn no_described_tool_advertises_a_user_default() {
+        let mut generator = schemars::SchemaGenerator::default();
+        for schema in [
+            <Described<super::interop::CredentialListParams> as schemars::JsonSchema>::json_schema(
+                &mut generator,
+            ),
+            <Described<super::interop::LookupManageParams> as schemars::JsonSchema>::json_schema(
+                &mut generator,
+            ),
+            <Described<super::interop::ProductionItemParams> as schemars::JsonSchema>::json_schema(
+                &mut generator,
+            ),
+        ] {
+            let ns = &schema.as_value()["properties"]["namespace"];
+            assert!(ns.is_object(), "control: the property exists: {schema:?}");
+            assert!(ns.get("default").is_none(), "a USER default: {ns}");
+            assert!(
+                ns["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("OMIT")),
+                "{ns}"
+            );
+        }
     }
 }
