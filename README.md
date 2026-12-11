@@ -1,17 +1,27 @@
 # iris-interop-dev
 
 Connect Claude Code and other AI coding assistants directly to a live InterSystems IRIS
-instance. The AI can compile classes, run ObjectScript, execute SQL, run `%UnitTest` tests,
-drive Interoperability productions, and inspect class definitions — without leaving the chat.
+instance. The AI can compile classes and routines, run ObjectScript, execute SQL, run `%UnitTest`
+tests, read globals, drive Interoperability productions, and inspect class definitions — without
+leaving the chat.
 
-Works with IRIS installed natively on Windows or Linux, and with Docker. Requires IRIS 2023.1 or later.
+Works with IRIS installed natively on Windows or Linux, and with Docker. Supported versions:
 
-> **What this is.** `iris-interop-dev` is the **streamlined, interoperability-focused fork** of the
-> community [`intersystems-community/iris-agentic-dev`](https://github.com/intersystems-community/iris-agentic-dev)
-> MCP server. It exposes a **locked interop profile**, ships as a **single binary (no Python)**,
-> and uses a **distinct MCP server name (`iris-interop-dev`)** so it can be installed alongside the
-> original. **Tool names are identical**, so the [`intersystems-ib/iris-interop-skills`](https://github.com/intersystems-ib/iris-interop-skills)
-> plugin works with either server. It is the binary baked into the *"De Prompt a Producción"* workshop VM.
+| Instance | Status |
+|---|---|
+| IRIS 2023.1 or later | All profiles and tools |
+| IRIS 2018.1 and Caché 2018.1 | Since 0.31.0, over HTTP, with the `routines` profile: see [Caché 2018.1 and IRIS 2018.1](#caché-20181-and-iris-20181) |
+
+> **What this is.** `iris-interop-dev` is the **streamlined fork** of the community
+> [`intersystems-community/iris-agentic-dev`](https://github.com/intersystems-community/iris-agentic-dev)
+> MCP server, with **two locked profiles**: `interop` (the default) for Interoperability
+> productions, and `routines` for legacy ObjectScript (routines and globals); `interop,routines`
+> serves both on one server. It ships as a **single binary (no Python)**, and uses a **distinct MCP
+> server name (`iris-interop-dev`)** so it can be installed alongside the original. **Tool names are
+> identical**, so the [`intersystems-ib/iris-interop-skills`](https://github.com/intersystems-ib/iris-interop-skills)
+> plugin works with either server. It is the binary baked into the *"De Prompt a Producción"*
+> workshop VM, and the one the [`intersystems-ib/iris-legacy-kit`](https://github.com/intersystems-ib/iris-legacy-kit)
+> plugin pins and starts with the `routines` profile.
 
 ---
 
@@ -185,9 +195,12 @@ Whatever the client:
   `$PIECE`-delimited records in globals, cross-reference globals, LOCK/TSTART. Use it when the code
   you are working on has no production — it drops the production, routing-rule, lookup, credential
   and HL7 tools, which otherwise invite an agent to look for interop structure that is not there,
-  and it adds two read-only tools the interop profile excluded on scope: `iris_search` (which
-  routine references this global — a name search cannot answer that) and `iris_info` (what did I
-  just change). Execution, compilation, testing and introspection are the same in both profiles,
+  and it adds the globals tools (`iris_global`, `global_preview`, `global_kill`, #532) and two
+  read-only tools the interop profile excluded on scope: `iris_search` (which routine references
+  this global — a name search cannot answer that) and `iris_info` (the namespace's documents, jobs
+  and web applications; `modified` is refused since 0.31.0, because Atelier needs database hashes
+  for it). See [Tools (routines profile)](#tools-routines-profile). Execution, compilation, testing
+  and introspection are the same in both profiles,
   and so are the write gate and the read-only modes. `check_config` reports the active profile in
   its `toolset` field.
 - **`IRIS_TOOLSET=interop,routines` is for a namespace that has both** (#579): legacy routines and
@@ -232,6 +245,7 @@ longer connects with `SYS` in silence (#584). A `docker_only` file needs none.
 | 2024.1+ on Windows | IIS | 80 |
 | 2024.1+ on Linux | Apache | 80 |
 | Pre-2024.1 (any OS) | Private Web Server (PWS) | 52773 |
+| Caché 2018.1 | Private Web Server (PWS) | 57772 |
 
 #### Windows IIS: `/api` web application required
 
@@ -265,6 +279,45 @@ namespace = "MYAPP"
 
 Enterprise IRIS images (`intersystems/iris`, `intersystems/irishealth`) ship without a built-in web
 server — run the ISC Web Gateway container alongside IRIS and point `web_port` at it.
+
+### Caché 2018.1 and IRIS 2018.1
+
+Since 0.31.0 the server works against Caché 2018.1 (Atelier API 4) and IRIS 2018.1 (Atelier API 2)
+as a development instance, over HTTP. Configure them by `host` and `web_port`, **without
+`container`**:
+
+```toml
+host = "cache-dev.example"
+web_port = 57772     # Caché's private web server
+namespace = "USER"
+username = "dev"
+                     # password from IRIS_PASSWORD, kept out of the file
+```
+
+```bash
+IRIS_TOOLSET=routines iris-interop-dev mcp
+```
+
+- **HTTP only.** The docker transport runs `iris session`, which a Caché container does not have
+  (its terminal is `csession`). An IRIS 2018.1 container's terminal usually asks for a user name:
+  the server recognises the prompt and answers `DOCKER_LOGIN_REQUIRED` instead of sending code as
+  credentials, and `iris_test` falls back to HTTP. Some 2018.1 container images disable `_SYSTEM`;
+  use another user with `%All`.
+- **One licence connection per server.** Each server keeps one CSP session, from its startup probe
+  to its exit, and ends it with `IRISLogout=end&CacheLogout=end` (Caché ignores `IRISLogout`).
+  Caché counts one licence unit for up to 25 connections of one user from one address, so up to 25
+  servers or subagents of one user share one unit. Measured on Caché 2018.1.13: 20 parallel servers
+  held 1 unit and left no session after exit; on a 1-user and on a 2-user key, 20 parallel servers
+  of 20 calls each ran 400 of 400 calls. A 503 from the instance (out of licences, or the service
+  is down) is `IRIS_UNAVAILABLE`, with the licence remedy in its hint.
+- **What was tested.** The `routines` profile: 70 of 72 functional cases pass on Caché 2018.1.13
+  and IRIS 2018.1.2 (documents, compile, execute, `&sql`, globals, search, macros, `%UnitTest`,
+  debug, compare, source control). The two others are the same on current IRIS:
+  `iris_debug` `source_map` refuses with `UNSUPPORTED_IRIS_VERSION`, because
+  `%Studio.Debugger.MapToINT` is absent there as on IRIS 2026.1 and 2027.1 (`map_int` works), and
+  `iris_source_control` `menu` answers `SCM_UNAVAILABLE` on a namespace with no source control.
+  `%UnitTest.Manager` there refuses `/verbose`, so `iris_test` runs without it. The `interop`
+  profile has not been tested on Ensemble 2018.1.
 
 ### Connection discovery order
 
@@ -313,6 +366,20 @@ lifecycle), plus governance hooks, subagents and a post-build conformance review
 /plugin install iris-interop-skills@iris-interop-skills
 ```
 
+## The legacy kit
+
+For legacy ObjectScript, the **[`intersystems-ib/iris-legacy-kit`](https://github.com/intersystems-ib/iris-legacy-kit)**
+Claude Code plugin pins this binary and starts it with the `routines` profile (or
+`interop,routines`). It adds an edit loop over the repository's source files (upload and compile
+on each edit, static checks with ascot, legacy smells such as naked references or `LOCK` without
+a timeout), skills for routine and global idioms, characterization tests before a change, a
+global map, and a bootstrap for Docker or an existing development instance. Install it per project:
+
+```bash
+claude plugin marketplace add intersystems-ib/iris-legacy-kit --scope project
+claude plugin install iris-legacy@iris-legacy-kit --scope project
+```
+
 ---
 
 ## Tools (interop profile)
@@ -359,6 +426,27 @@ JDBC connection, write-gated, with the stored password never returned by any act
 
 ---
 
+## Tools (routines profile)
+
+`IRIS_TOOLSET=routines` serves the **Code & data** and **Introspection** tools above, except
+`stream_inspect` and `find_subclass_implementations`, and none of the Interoperability or External
+data tools. It adds:
+
+**Globals** — `iris_global` (`get` one node, `list` one level of subscripts, `walk` a bounded
+subtree, `set` one node's value), `global_preview` (list exactly which nodes a delete would remove,
+and issue a token for them) and `global_kill` (delete only the subtree a preview token names, after
+checking it has not changed since). Under `interop,routines`, `iris_global` is read-only and the
+other two are not served.
+
+**Search and discovery** — `iris_search` (full-text search with a required document scope, e.g.
+`["APP*.mac"]`: which routine references this global or label; with `regex: true` the server reads
+the documents and matches each line itself), `iris_info` (the namespace's documents, the instance's
+version and configuration, active jobs, web applications).
+
+`tools/list` on your own build is the authoritative list.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -369,6 +457,8 @@ JDBC connection, write-gated, with the stored password never returned by any act
 | `DOCKER_REQUIRED` on native IRIS | `IRIS_CONTAINER` set unnecessarily | Retry without `IRIS_CONTAINER` — the interop tools run over HTTP |
 | 403 on write operations | Insufficient permissions | Use a user with `%DB_USER` or `%All` role |
 | Connection delays on Windows | `localhost` DNS issue | Use `host = "127.0.0.1"` in `.iris-agentic-dev.toml` |
+| `IRIS_UNAVAILABLE` (HTTP 503) | Out of licence units, or the web application is down | Check the licence use in the Management Portal; on a user-counted key, older clients that never ended their sessions hold units until the `/api/atelier` session timeout |
+| `DOCKER_LOGIN_REQUIRED` | The container's terminal asks for a user name (IRIS 2018.1, most Caché instances) | Configure the instance over HTTP, without `container` |
 
 Verbose HTTP logging: `iris-interop-dev mcp --verbose 2>debug.log`.
 
