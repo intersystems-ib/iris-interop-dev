@@ -552,6 +552,221 @@ pub async fn refresh_before_edit(
     }
 }
 
+/// What a bulk sync did, or would do with `check_only`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SyncReport {
+    /// Documents listed in IRIS that the scope selected.
+    pub listed: usize,
+    /// New local copies written.
+    pub written: Vec<String>,
+    /// Local copies replaced by a newer IRIS version (they had no local edits).
+    pub updated: Vec<String>,
+    /// Changed in IRIS while the local copy has edits: IRIS's version is beside the store.
+    pub conflicts: Vec<String>,
+    /// Recorded here and no longer listed in IRIS. Reported only: nothing is deleted.
+    pub deleted_in_iris: Vec<String>,
+    pub unchanged: usize,
+    pub check_only: bool,
+}
+
+/// One listed document: name and IRIS timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub ts: String,
+}
+
+/// The listings that hold ObjectScript source. `/docnames/MAC` answers 400; routines are listed by
+/// type under RTN (measured on IRIS 2026.1, IRIS 2018.1 and Caché 2018.1).
+const LISTINGS: &[&str] = &["CLS", "RTN/mac", "RTN/inc", "RTN/int"];
+
+/// The namespace's own source documents: not system (`%`), not generated, updatable (`upd`, false
+/// for a document in a read-only library database).
+pub async fn list_documents(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+) -> Result<Vec<Listed>, String> {
+    let mut out = Vec::new();
+    for listing in LISTINGS {
+        let url = iris.versioned_ns_url(&iris.namespace, &format!("/docnames/{listing}"));
+        let resp = client
+            .get(&url)
+            .basic_auth(&iris.username, Some(&iris.password))
+            .send()
+            .await
+            .map_err(|e| format!("the {listing} listing did not reach IRIS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "the {listing} listing was refused: HTTP {}",
+                resp.status()
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("the {listing} listing is not readable JSON ({e})"))?;
+        let items = body["result"]["content"]
+            .as_array()
+            .ok_or_else(|| format!("the {listing} listing carried no list"))?;
+        for d in items {
+            let (Some(name), Some(ts)) = (d["name"].as_str(), d["ts"].as_str()) else {
+                continue;
+            };
+            if name.starts_with('%')
+                || d["gen"].as_bool() == Some(true)
+                || d["upd"].as_bool() == Some(false)
+            {
+                continue;
+            }
+            out.push(Listed {
+                name: name.to_string(),
+                ts: ts.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Where a document's copy goes when it has none yet: classes by package folder
+/// (`Pkg.Sub.Name.cls` -> `dir/Pkg/Sub/Name.cls`), routines flat (`dir/NAME.mac`).
+pub fn default_path(dir: &str, doc: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    match doc.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("cls") => {
+            format!("{dir}/{}.cls", stem.replace('.', "/"))
+        }
+        _ => format!("{dir}/{doc}"),
+    }
+}
+
+/// A scope pattern over document names: `*` any run, `?` one character, case ignored. No patterns
+/// selects everything.
+pub fn in_scope(patterns: &[String], name: &str) -> bool {
+    fn matches(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => matches(&p[1..], n) || (!n.is_empty() && matches(p, &n[1..])),
+            (Some(b'?'), Some(_)) => matches(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => matches(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    patterns.is_empty()
+        || patterns
+            .iter()
+            .any(|p| matches(p.as_bytes(), name.as_bytes()))
+}
+
+/// Bring the local copies under `root/dir` in step with IRIS, for the documents in scope. Only the
+/// documents whose IRIS timestamp moved are read. A copy with local edits is never overwritten:
+/// IRIS's version goes beside the store. With `check_only`, nothing is read or written beyond the
+/// listings, and the report says what a sync would do.
+pub async fn sync_dir(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    store: &mut SyncStore,
+    root: &Path,
+    dir: &str,
+    scope: &[String],
+    check_only: bool,
+) -> Result<SyncReport, String> {
+    let listed: Vec<Listed> = list_documents(iris, client)
+        .await?
+        .into_iter()
+        .filter(|d| in_scope(scope, &d.name))
+        .collect();
+    let mut report = SyncReport {
+        listed: listed.len(),
+        check_only,
+        ..Default::default()
+    };
+    for d in &listed {
+        let record = store.get(&d.name).cloned();
+        let rel = record
+            .as_ref()
+            .map(|r| r.path.clone())
+            .unwrap_or_else(|| default_path(dir, &d.name));
+        let abs = root.join(&rel);
+        let exists = abs.exists();
+        if exists && record.as_ref().and_then(|r| r.ts.as_deref()) == Some(d.ts.as_str()) {
+            report.unchanged += 1;
+            continue;
+        }
+        let local = if exists {
+            Some(
+                std::fs::read_to_string(&abs)
+                    .map_err(|e| format!("{} could not be read ({e})", abs.display()))?,
+            )
+        } else {
+            None
+        };
+        let local_edited = match (&record, &local) {
+            (Some(r), Some(l)) => !r.sha256.is_empty() && r.sha256 != text_sha(l),
+            _ => false,
+        };
+        if check_only {
+            match (&local, local_edited) {
+                (None, _) => report.written.push(d.name.clone()),
+                (Some(_), true) => report.conflicts.push(d.name.clone()),
+                (Some(_), false) => report.updated.push(d.name.clone()),
+            }
+            continue;
+        }
+        let server = fetch_doc(iris, client, &d.name)
+            .await?
+            .ok_or_else(|| format!("{} was listed, then reported absent", d.name))?;
+        let record_server = |store: &mut SyncStore, sha: String| {
+            store.set(
+                &d.name,
+                DocRecord {
+                    ts: Some(server.ts.clone()),
+                    sha256: sha,
+                    path: rel.clone(),
+                },
+            );
+        };
+        match local {
+            None => {
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                }
+                std::fs::write(&abs, &server.text)
+                    .map_err(|e| format!("cannot write {}: {e}", abs.display()))?;
+                record_server(store, text_sha(&server.text));
+                report.written.push(d.name.clone());
+            }
+            Some(l) if normalize(&l) == server.text => {
+                record_server(store, text_sha(&l));
+                report.unchanged += 1;
+            }
+            Some(_) if local_edited || record.is_none() => {
+                // Local edits, or a file this store never wrote: keep it, put IRIS's beside it.
+                store.write_conflict_copy(&d.name, &server.text)?;
+                let keep = record.map(|r| r.sha256).unwrap_or_default();
+                record_server(store, keep);
+                report.conflicts.push(d.name.clone());
+            }
+            Some(_) => {
+                std::fs::write(&abs, &server.text)
+                    .map_err(|e| format!("cannot write {}: {e}", abs.display()))?;
+                record_server(store, text_sha(&server.text));
+                report.updated.push(d.name.clone());
+            }
+        }
+    }
+    let listed_names: std::collections::BTreeSet<String> =
+        listed.iter().map(|d| doc_key(&d.name)).collect();
+    report.deleted_in_iris = store
+        .docs()
+        .filter(|(name, r)| {
+            r.ts.is_some() && in_scope(scope, name) && !listed_names.contains(name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +1123,176 @@ mod tests {
                 SaveOutcome::Refused("ERROR #5865: not checked out".into())
             );
             assert_eq!(f.store.get(DOC).unwrap().ts.as_deref(), Some("T1"));
+        }
+    }
+
+    #[test]
+    fn scope_and_default_paths() {
+        assert!(
+            in_scope(&[], "Any.Thing.cls"),
+            "no pattern selects everything"
+        );
+        let scope = vec!["DEMO*.mac".to_string(), "App.*.cls".to_string()];
+        assert!(in_scope(&scope, "demostk.MAC"));
+        assert!(in_scope(&scope, "App.Sub.Item.cls"));
+        assert!(!in_scope(&scope, "Other.cls"));
+        assert!(in_scope(&["A?C.int".to_string()], "ABC.int"));
+        assert_eq!(
+            default_path("src", "App.Sub.Item.cls"),
+            "src/App/Sub/Item.cls"
+        );
+        assert_eq!(default_path("src/", "DEMO.STK.mac"), "src/DEMO.STK.mac");
+    }
+
+    mod bulk {
+        use super::super::*;
+        use crate::iris::connection::DiscoverySource;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn listing(server: &MockServer, route: &str, items: serde_json::Value) {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/atelier/v1/USER/docnames/{route}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"status": {"errors": []}, "result": {"content": items}}),
+                ))
+                .mount(server)
+                .await;
+        }
+
+        async fn doc(server: &MockServer, name: &str, ts: &str, lines: &[&str]) {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/atelier/v1/USER/doc/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "result": {"name": name, "ts": ts, "content": lines}
+                })))
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_sync_writes_new_copies_refreshes_clean_ones_and_never_overwrites_edits() {
+            let server = MockServer::start().await;
+            listing(
+                &server,
+                "CLS",
+                serde_json::json!([
+                    {"name": "App.Item.cls", "ts": "T1", "upd": true, "gen": false},
+                    {"name": "%Lib.Sys.cls", "ts": "T1", "upd": true, "gen": false},
+                    {"name": "App.Gen.cls", "ts": "T1", "upd": true, "gen": true}
+                ]),
+            )
+            .await;
+            listing(
+                &server,
+                "RTN/mac",
+                serde_json::json!([
+                    {"name": "CLEAN.mac", "ts": "T2", "upd": true, "gen": false},
+                    {"name": "EDITED.mac", "ts": "T2", "upd": true, "gen": false},
+                    {"name": "LIB.mac", "ts": "T0", "upd": false, "gen": false}
+                ]),
+            )
+            .await;
+            listing(&server, "RTN/inc", serde_json::json!([])).await;
+            listing(&server, "RTN/int", serde_json::json!([])).await;
+            doc(&server, "App.Item.cls", "T1", &["Class App.Item {}"]).await;
+            doc(&server, "CLEAN.mac", "T2", &["ROUTINE CLEAN", " write 2"]).await;
+            doc(
+                &server,
+                "EDITED.mac",
+                "T2",
+                &["ROUTINE EDITED", " write \"theirs\""],
+            )
+            .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let old = "ROUTINE CLEAN\n write 1\n";
+            std::fs::write(root.join("src/CLEAN.mac"), old).unwrap();
+            std::fs::write(
+                root.join("src/EDITED.mac"),
+                "ROUTINE EDITED\n write \"mine\"\n",
+            )
+            .unwrap();
+            let mut store = SyncStore::load(&root.join(".claude/sync.json"), "h", "USER").unwrap();
+            for (name, synced) in [("CLEAN.mac", old), ("EDITED.mac", "ROUTINE EDITED\n")] {
+                store.set(
+                    name,
+                    DocRecord {
+                        ts: Some("T1".into()),
+                        sha256: text_sha(synced),
+                        path: format!("src/{name}"),
+                    },
+                );
+            }
+            store.set(
+                "GONE.mac",
+                DocRecord {
+                    ts: Some("T1".into()),
+                    sha256: String::new(),
+                    path: "src/GONE.mac".into(),
+                },
+            );
+
+            let iris = IrisConnection::new(
+                server.uri(),
+                "USER",
+                "_SYSTEM",
+                "SYS",
+                DiscoverySource::ExplicitFlag,
+            );
+            let check = sync_dir(
+                &iris,
+                &reqwest::Client::new(),
+                &mut store,
+                root,
+                "src",
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(check.written, vec!["App.Item.cls"], "{check:?}");
+            assert!(
+                !root.join("src/App/Item.cls").exists(),
+                "check writes nothing"
+            );
+
+            let r = sync_dir(
+                &iris,
+                &reqwest::Client::new(),
+                &mut store,
+                root,
+                "src",
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r.listed, 3,
+                "system, generated and read-only documents are out: {r:?}"
+            );
+            assert_eq!(r.written, vec!["App.Item.cls"]);
+            assert_eq!(r.updated, vec!["CLEAN.mac"]);
+            assert_eq!(r.conflicts, vec!["EDITED.mac"]);
+            assert_eq!(r.deleted_in_iris, vec!["GONE.mac"]);
+            assert!(std::fs::read_to_string(root.join("src/App/Item.cls"))
+                .unwrap()
+                .contains("App.Item"));
+            assert!(std::fs::read_to_string(root.join("src/CLEAN.mac"))
+                .unwrap()
+                .contains("write 2"));
+            assert!(
+                std::fs::read_to_string(root.join("src/EDITED.mac"))
+                    .unwrap()
+                    .contains("mine"),
+                "local edits are never overwritten"
+            );
+            assert!(std::fs::read_to_string(store.conflict_path("EDITED.mac"))
+                .unwrap()
+                .contains("theirs"));
         }
     }
 }

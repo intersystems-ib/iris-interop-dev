@@ -120,6 +120,21 @@ pub async fn upload_and_compile(
     }
 
     // 2. Only now is a compile verdict about the file the agent edited.
+    compile_only(iris, client, doc_name, flags).await
+}
+
+/// Compile `doc_name` as IRIS holds it, and say what came of it. For a caller that has just stored
+/// the source itself (the synced save of the source-control modes).
+pub async fn compile_only(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    doc_name: &str,
+    flags: &str,
+) -> HookVerdict {
+    let could_not_tell = |why: String| HookVerdict::CouldNotTell {
+        doc: doc_name.to_string(),
+        why,
+    };
     let result = match iris
         .compile_document(doc_name, &iris.namespace, flags, client)
         .await

@@ -8,13 +8,14 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use iris_agentic_dev_core::hook::{
-    decide_hook_path, is_objectscript_source, project_root_for_hook,
-    upload_compile_and_end_session, HookPathDecision, HookVerdict,
+    compile_only, decide_hook_path, is_objectscript_source, project_root_for_hook,
+    upload_compile_and_end_session, HookPathDecision, HookVerdict, ProjectRoot,
 };
 use iris_agentic_dev_core::iris::{
     connection::IrisConnection,
     discovery::{discover_iris, IrisDiscovery},
 };
+use iris_agentic_dev_core::sync::{self, LocalCopy, PreEdit, SaveOutcome, SyncStore, Truth};
 use iris_agentic_dev_core::tools::doc::{doc_name_from_source, SourceDocName};
 use iris_agentic_dev_core::tools::interop::resolve_namespace;
 use std::path::Path;
@@ -34,6 +35,18 @@ pub struct HookCommand {
 pub enum HookAction {
     /// Compile the file Claude Code just edited and report the verdict to the model.
     PostEdit(PostEditCommand),
+    /// Before an edit, when IRIS holds the truth: make sure the local copy is IRIS's version.
+    PreEdit(PreEditCommand),
+}
+
+#[derive(Args)]
+pub struct PreEditCommand {
+    /// The namespace, as for `hook post-edit`.
+    #[arg(long)]
+    pub namespace: Option<String>,
+    /// The sync store (iris-legacy-kit source-control modes), relative to the project root.
+    #[arg(long)]
+    pub sync_store: String,
 }
 
 #[derive(Args)]
@@ -51,12 +64,40 @@ pub struct PostEditCommand {
     pub namespace: Option<String>,
     #[arg(long, default_value = "cuk")]
     pub flags: String,
+    /// The sync store (iris-legacy-kit source-control modes): save with Atelier's conflict check
+    /// against the version recorded for the file, instead of overwriting, and record the result.
+    /// Relative to the project root.
+    #[arg(long)]
+    pub sync_store: Option<String>,
+    /// With --sync-store: `iris` when the namespace holds the truth (the file is a copy, and gets
+    /// what a source-control hook stored), `files` when the files do (the first upload overwrites).
+    #[arg(long, default_value = "files", value_parser = ["files", "iris"])]
+    pub truth: String,
+}
+
+/// The sync store's path: as given when absolute, else under the project root.
+fn store_path(root: &Path, given: &str) -> std::path::PathBuf {
+    let p = Path::new(given);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    }
+}
+
+/// How the store names a file: relative to the project root when it is inside it.
+fn rel_name(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 impl HookCommand {
     pub async fn run(self) -> Result<()> {
         match self.action {
             HookAction::PostEdit(c) => c.run().await,
+            HookAction::PreEdit(c) => c.run().await,
         }
     }
 }
@@ -218,8 +259,85 @@ impl PostEditCommand {
         iris.namespace = resolved_ns;
 
         let client = IrisConnection::http_client()?;
-        let verdict =
-            upload_compile_and_end_session(&iris, &client, &doc, &content, &self.flags).await;
+        let mut note = String::new();
+        let verdict = match self.sync_store.as_deref() {
+            None => {
+                upload_compile_and_end_session(&iris, &client, &doc, &content, &self.flags).await
+            }
+            Some(given) => {
+                // The source-control modes: a checked save, never a blind overwrite.
+                let root_dir = match &root {
+                    ProjectRoot::Named { root, .. } => root.clone(),
+                    ProjectRoot::Unknown => std::path::PathBuf::from("."),
+                };
+                let root_dir = root_dir.as_path();
+                let path = store_path(root_dir, given);
+                let mut store = match SyncStore::load(&path, &iris.base_url, &iris.namespace) {
+                    Ok(s) => s,
+                    Err(e) => block(format!("{doc} was NOT saved in IRIS: {e}.")),
+                };
+                let truth = if self.truth == "iris" {
+                    Truth::Iris
+                } else {
+                    Truth::Files
+                };
+                let rel = rel_name(root_dir, &source_path);
+                let outcome = sync::save_synced(
+                    &iris,
+                    &client,
+                    &mut store,
+                    &doc,
+                    LocalCopy {
+                        file: &source_path,
+                        rel_path: &rel,
+                        text: Some(&content),
+                    },
+                    truth,
+                )
+                .await;
+                if let Err(e) = store.save() {
+                    note.push_str(&format!(" The sync store was not updated ({e})."));
+                }
+                match outcome {
+                    SaveOutcome::Saved { rewritten } => {
+                        if rewritten {
+                            note.push_str(
+                                " IRIS stored a different text (a source-control hook changed it): \
+                                 the file now holds IRIS's version; read it before editing again.",
+                            );
+                        }
+                        let v = compile_only(&iris, &client, &doc, &self.flags).await;
+                        iris.end_session(&client).await;
+                        v
+                    }
+                    SaveOutcome::Conflict { server_copy } => {
+                        iris.end_session(&client).await;
+                        block(format!(
+                            "{doc} was NOT saved: IRIS holds a newer version than the one this edit \
+                             started from (someone saved it in the meantime). Your edit is still in \
+                             {file_path}; IRIS's version is in {}. Merge your change into IRIS's \
+                             version in {file_path}, then save it again.{note}",
+                            server_copy.display()
+                        ))
+                    }
+                    SaveOutcome::Refused(msg) => {
+                        iris.end_session(&client).await;
+                        block(format!(
+                            "{doc} was NOT saved in IRIS: {msg}.\n  With source control in the \
+                             namespace, check the document out first (iris_source_control \
+                             action=checkout), then save again.{note}"
+                        ))
+                    }
+                    SaveOutcome::Failed(msg) => {
+                        iris.end_session(&client).await;
+                        block(format!(
+                            "Whether {doc} was saved in IRIS is UNKNOWN: {msg}. Treat the edit as \
+                             not saved, and check before editing again.{note}"
+                        ))
+                    }
+                }
+            }
+        };
 
         match verdict {
             HookVerdict::Compiled { doc } => {
@@ -228,7 +346,7 @@ impl PostEditCommand {
                 let out = serde_json::json!({
                     "hookSpecificOutput": {
                         "hookEventName": event,
-                        "additionalContext": format!("Compiled {doc} in {} — no errors.", iris.namespace),
+                        "additionalContext": format!("Compiled {doc} in {} — no errors.{note}", iris.namespace),
                     }
                 });
                 println!("{out}");
@@ -263,6 +381,138 @@ impl PostEditCommand {
                 "Whether {doc} compiles is UNKNOWN: {why}.\n  \
                  Treat the edit as unverified — this is not a clean compile."
             )),
+        }
+    }
+}
+
+impl PreEditCommand {
+    /// A PreToolUse hook: exit 0 lets the edit through; exit 2 blocks it with the reason on stderr,
+    /// which the model reads. Anything it cannot judge (not ObjectScript, outside the project, no
+    /// IRIS configured, no name yet) lets the edit through; the post-edit save is checked anyway.
+    pub async fn run(self) -> Result<()> {
+        let mut input = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+        let payload: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+        let Some(file_path) = payload["tool_input"]["file_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(());
+        };
+        if !is_objectscript_source(file_path) {
+            return Ok(());
+        }
+        let ws_path = std::env::var("OBJECTSCRIPT_WORKSPACE").ok();
+        let config_root =
+            iris_agentic_dev_core::iris::workspace_config::located_config_root(ws_path.as_deref());
+        let claude_project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok();
+        let process_cwd = std::env::current_dir().ok();
+        let root = project_root_for_hook(
+            ws_path.as_deref().map(Path::new),
+            config_root.as_deref(),
+            payload["cwd"].as_str().map(Path::new),
+            claude_project_dir.as_deref().map(Path::new),
+            process_cwd.as_deref(),
+        );
+        let given = Path::new(file_path);
+        // A file being created does not exist yet: judge its folder instead.
+        let (file, existing) = if given.exists() {
+            match decide_hook_path(file_path, &root) {
+                HookPathDecision::Proceed { path } => (path, true),
+                HookPathDecision::Skip { .. } => return Ok(()),
+                HookPathDecision::Refuse { message } => block(message),
+            }
+        } else {
+            let (Some(parent), Some(name)) = (given.parent(), given.file_name()) else {
+                return Ok(());
+            };
+            if !parent.exists() {
+                return Ok(());
+            }
+            match decide_hook_path(&parent.to_string_lossy(), &root) {
+                HookPathDecision::Proceed { path } => (path.join(name), false),
+                _ => return Ok(()),
+            }
+        };
+        let local_text = if existing {
+            match std::fs::read_to_string(&file) {
+                Ok(t) => Some(t),
+                Err(e) => block(format!("{} could not be read ({e}).", file.display())),
+            }
+        } else {
+            None
+        };
+        let named_from = local_text.clone().or_else(|| {
+            payload["tool_input"]["content"]
+                .as_str()
+                .map(str::to_string)
+        });
+        let Some(doc) = named_from.and_then(|t| match doc_name_from_source(&t) {
+            SourceDocName::Named(n) => Some(n),
+            SourceDocName::Unnamed(_) => None,
+        }) else {
+            return Ok(());
+        };
+
+        let requested = self.namespace.as_deref();
+        let explicit = match iris_agentic_dev_core::iris::workspace_config::apply_workspace_config(
+            None,
+            ws_path.as_deref(),
+            requested.unwrap_or("USER"),
+        ) {
+            Ok(c) => c,
+            Err(e) => block(format!(
+                "{doc} cannot be checked against IRIS: the workspace config could not be used ({}).",
+                e.message()
+            )),
+        };
+        let mut iris = match discover_iris(explicit).await {
+            IrisDiscovery::Found(c) => c,
+            IrisDiscovery::NotFound | IrisDiscovery::Explained => return Ok(()),
+        };
+        iris.namespace = resolve_namespace(requested, Some(&iris));
+
+        let root_dir = match &root {
+            ProjectRoot::Named { root, .. } => root.clone(),
+            ProjectRoot::Unknown => std::path::PathBuf::from("."),
+        };
+        let mut store = match SyncStore::load(
+            &store_path(&root_dir, &self.sync_store),
+            &iris.base_url,
+            &iris.namespace,
+        ) {
+            Ok(s) => s,
+            Err(e) => block(format!("{doc} cannot be checked against IRIS: {e}.")),
+        };
+        let client = IrisConnection::http_client()?;
+        let rel = rel_name(&root_dir, &file);
+        let outcome = sync::refresh_before_edit(
+            &iris,
+            &client,
+            &mut store,
+            &doc,
+            LocalCopy {
+                file: &file,
+                rel_path: &rel,
+                text: local_text.as_deref(),
+            },
+        )
+        .await;
+        let saved = store.save();
+        iris.end_session(&client).await;
+        if let Err(e) = saved {
+            block(format!("{doc}: the sync store could not be written ({e})."));
+        }
+        match outcome {
+            PreEdit::Proceed => Ok(()),
+            PreEdit::Refreshed { why } => block(why),
+            PreEdit::Conflict { server_copy } => block(format!(
+                "{doc} changed in IRIS, and this copy has edits that are not in IRIS. IRIS's \
+                 version is in {}; merge it into {} (keeping your edits), then edit again.",
+                server_copy.display(),
+                file.display()
+            )),
+            PreEdit::Unknown(why) => block(why),
         }
     }
 }
