@@ -116,15 +116,41 @@ pub fn iris_reported(err: &anyhow::Error) -> Option<&IrisReportedError> {
 /// for an abort whose text is on stdout, and that text is the answer — `runtime_abort_line` already
 /// reads it, and turning it into an `Err` would DROP it. Only "exited badly and said nothing" is a
 /// failure here, which is exactly the case that is indistinguishable from success today.
-pub(crate) fn docker_exec_failure(exit_code: Option<i32>, stdout: &str) -> Option<String> {
+///
+/// #507: `stderr` is docker's own account, which went to `/dev/null`. It names the case: a
+/// container that does not exist (`No such container: <name>`) or one that is stopped
+/// (`container <id> is not running`), whose remedies differ.
+pub(crate) fn docker_exec_failure(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
     if exit_code == Some(0) || !stdout.trim().is_empty() {
         return None;
+    }
+    let said: String = stderr.trim().chars().take(300).collect();
+    let docker_said = if said.is_empty() {
+        String::new()
+    } else {
+        format!(" Docker said: {said}")
+    };
+    if said.contains("No such container") {
+        return Some(format!(
+            "the IRIS_CONTAINER container does not exist, so the code was NOT run: check the name \
+             with `docker ps -a`. This is not an empty result from IRIS.{docker_said}"
+        ));
+    }
+    if said.contains("is not running") {
+        return Some(format!(
+            "the IRIS_CONTAINER container exists but is stopped, so the code was NOT run: start \
+             it (`docker start <name>`). This is not an empty result from IRIS.{docker_said}"
+        ));
     }
     Some(match exit_code {
         Some(c) => format!(
             "docker exec exited {c} and produced no output, so the code was NOT run: check that \
              the IRIS_CONTAINER container exists and is running (`docker ps`). This is not an \
-             empty result from IRIS."
+             empty result from IRIS.{docker_said}"
         ),
         None => "docker exec was killed by a signal and produced no output, so the code was NOT \
                  run. This is not an empty result from IRIS."
@@ -1448,7 +1474,7 @@ impl IrisConnection {
             ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| anyhow::anyhow!("docker not available: {e}"))?;
 
@@ -1470,7 +1496,8 @@ impl IrisConnection {
 
         let raw = String::from_utf8_lossy(&output.stdout).to_string();
         let stripped = strip_iris_banner(&raw);
-        if let Some(why) = docker_exec_failure(output.status.code(), &stripped) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(why) = docker_exec_failure(output.status.code(), &stripped, &stderr) {
             anyhow::bail!("{why}");
         }
         if let Some(why) = docker_login_refused(&raw) {
@@ -2570,18 +2597,36 @@ mod docker_exec_failure_tests {
     /// that ran and wrote nothing. The exit status is the ONLY thing that separates them.
     #[test]
     fn a_docker_exec_that_said_nothing_is_a_failure_not_an_empty_answer() {
+        // #507: docker's own words name the case. Captured 2026-12-11 with Docker Desktop.
+        let absent = docker_exec_failure(
+            Some(1),
+            "",
+            "Error response from daemon: No such container: iris-zz\n",
+        )
+        .expect("a failure");
+        assert!(absent.contains("does not exist"), "{absent}");
+        assert!(absent.contains("No such container: iris-zz"), "{absent}");
+        let stopped = docker_exec_failure(
+            Some(1),
+            "",
+            "Error response from daemon: container 256ca72b is not running\n",
+        )
+        .expect("a failure");
+        assert!(stopped.contains("is stopped"), "{stopped}");
+        assert!(stopped.contains("docker start"), "{stopped}");
+
         // The two empties that used to be one value.
         assert!(
-            docker_exec_failure(Some(0), "").is_none(),
+            docker_exec_failure(Some(0), "", "").is_none(),
             "exit 0 with no output is a side-effecting script that wrote nothing — unchanged"
         );
-        let failed = docker_exec_failure(Some(1), "   \n")
+        let failed = docker_exec_failure(Some(1), "   \n", "")
             .expect("a non-zero exit with nothing on stdout is a failed exec, not an empty result");
         assert!(failed.contains("NOT run"), "{failed}");
         assert!(failed.contains("not an empty result"), "{failed}");
         // Killed by a signal: no exit code at all, same conclusion.
         assert!(
-            docker_exec_failure(None, "").is_some(),
+            docker_exec_failure(None, "", "").is_some(),
             "a child with no exit code produced nothing either"
         );
 
@@ -2591,11 +2636,12 @@ mod docker_exec_failure_tests {
         // output attached. Turning that into an `Err` would drop the very diagnosis this whole
         // chain is about, so a non-zero exit WITH output must stay `Ok`.
         assert!(
-            docker_exec_failure(Some(1), "ERROR: <SYNTAX>zRunUser+1^IrisDevTmp.Run0.1").is_none(),
+            docker_exec_failure(Some(1), "ERROR: <SYNTAX>zRunUser+1^IrisDevTmp.Run0.1", "")
+                .is_none(),
             "a non-zero exit that produced output must stay Ok — the output is the diagnosis"
         );
         assert!(
-            docker_exec_failure(Some(2), "42").is_none(),
+            docker_exec_failure(Some(2), "42", "").is_none(),
             "and so must any other non-zero exit that actually said something"
         );
     }
