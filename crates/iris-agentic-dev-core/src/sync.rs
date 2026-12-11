@@ -565,6 +565,8 @@ pub struct SyncReport {
     pub conflicts: Vec<String>,
     /// Recorded here and no longer listed in IRIS. Reported only: nothing is deleted.
     pub deleted_in_iris: Vec<String>,
+    /// Listed, but IRIS has no source to give (a deployed routine answers 404). Skipped.
+    pub without_source: Vec<String>,
     pub unchanged: usize,
     pub check_only: bool,
 }
@@ -580,8 +582,9 @@ pub struct Listed {
 /// type under RTN (measured on IRIS 2026.1, IRIS 2018.1 and Caché 2018.1).
 const LISTINGS: &[&str] = &["CLS", "RTN/mac", "RTN/inc", "RTN/int"];
 
-/// The namespace's own source documents: not system (`%`), not generated, updatable (`upd`, false
-/// for a document in a read-only library database).
+/// The namespace's source documents: not system (`%`), not generated. `upd` is NOT a filter: it
+/// reads false for a routine saved a moment ago and true once compiled (measured on IRIS 2026.1 and
+/// 2018.1), so it says nothing about who owns the document.
 pub async fn list_documents(
     iris: &IrisConnection,
     client: &reqwest::Client,
@@ -612,10 +615,7 @@ pub async fn list_documents(
             let (Some(name), Some(ts)) = (d["name"].as_str(), d["ts"].as_str()) else {
                 continue;
             };
-            if name.starts_with('%')
-                || d["gen"].as_bool() == Some(true)
-                || d["upd"].as_bool() == Some(false)
-            {
+            if name.starts_with('%') || d["gen"].as_bool() == Some(true) {
                 continue;
             }
             out.push(Listed {
@@ -639,6 +639,18 @@ pub fn default_path(dir: &str, doc: &str) -> String {
     }
 }
 
+/// What a sync leaves out unless asked for: the packages and routines of the InterSystems libraries
+/// an interoperability or health namespace maps in (they list without a `%`).
+pub const LIBRARY_EXCLUDES: &[&str] = &[
+    "Ens*",
+    "HS.*",
+    "HSMOD.*",
+    "HSFHIR*",
+    "CSPX.*",
+    "INFORMATION.*",
+    "SchemaMap.*",
+];
+
 /// A scope pattern over document names: `*` any run, `?` one character, case ignored. No patterns
 /// selects everything.
 pub fn in_scope(patterns: &[String], name: &str) -> bool {
@@ -657,6 +669,28 @@ pub fn in_scope(patterns: &[String], name: &str) -> bool {
             .any(|p| matches(p.as_bytes(), name.as_bytes()))
 }
 
+/// Which documents a sync covers.
+#[derive(Debug, Clone, Default)]
+pub struct SyncScope {
+    /// Included when any matches; none means every document.
+    pub include: Vec<String>,
+    /// Left out when any matches, after `include`.
+    pub exclude: Vec<String>,
+    /// Also leave out [`LIBRARY_EXCLUDES`].
+    pub skip_libraries: bool,
+}
+
+impl SyncScope {
+    pub fn selects(&self, name: &str) -> bool {
+        in_scope(&self.include, name)
+            && !(self.skip_libraries
+                && LIBRARY_EXCLUDES
+                    .iter()
+                    .any(|p| in_scope(&[p.to_string()], name)))
+            && !(!self.exclude.is_empty() && in_scope(&self.exclude, name))
+    }
+}
+
 /// Bring the local copies under `root/dir` in step with IRIS, for the documents in scope. Only the
 /// documents whose IRIS timestamp moved are read. A copy with local edits is never overwritten:
 /// IRIS's version goes beside the store. With `check_only`, nothing is read or written beyond the
@@ -667,13 +701,13 @@ pub async fn sync_dir(
     store: &mut SyncStore,
     root: &Path,
     dir: &str,
-    scope: &[String],
+    scope: &SyncScope,
     check_only: bool,
 ) -> Result<SyncReport, String> {
     let listed: Vec<Listed> = list_documents(iris, client)
         .await?
         .into_iter()
-        .filter(|d| in_scope(scope, &d.name))
+        .filter(|d| scope.selects(&d.name))
         .collect();
     let mut report = SyncReport {
         listed: listed.len(),
@@ -712,9 +746,10 @@ pub async fn sync_dir(
             }
             continue;
         }
-        let server = fetch_doc(iris, client, &d.name)
-            .await?
-            .ok_or_else(|| format!("{} was listed, then reported absent", d.name))?;
+        let Some(server) = fetch_doc(iris, client, &d.name).await? else {
+            report.without_source.push(d.name.clone());
+            continue;
+        };
         let record_server = |store: &mut SyncStore, sha: String| {
             store.set(
                 &d.name,
@@ -760,7 +795,7 @@ pub async fn sync_dir(
     report.deleted_in_iris = store
         .docs()
         .filter(|(name, r)| {
-            r.ts.is_some() && in_scope(scope, name) && !listed_names.contains(name.as_str())
+            r.ts.is_some() && scope.selects(name) && !listed_names.contains(name.as_str())
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -1189,7 +1224,8 @@ mod tests {
                 serde_json::json!([
                     {"name": "CLEAN.mac", "ts": "T2", "upd": true, "gen": false},
                     {"name": "EDITED.mac", "ts": "T2", "upd": true, "gen": false},
-                    {"name": "LIB.mac", "ts": "T0", "upd": false, "gen": false}
+                    {"name": "EnsJob.mac", "ts": "T0", "upd": false, "gen": false},
+                {"name": "DEPLOYED.mac", "ts": "T3", "upd": false, "gen": false}
                 ]),
             )
             .await;
@@ -1248,12 +1284,19 @@ mod tests {
                 &mut store,
                 root,
                 "src",
-                &[],
+                &SyncScope {
+                    skip_libraries: true,
+                    ..Default::default()
+                },
                 true,
             )
             .await
             .unwrap();
-            assert_eq!(check.written, vec!["App.Item.cls"], "{check:?}");
+            assert_eq!(
+                check.written,
+                vec!["App.Item.cls", "DEPLOYED.mac"],
+                "{check:?}"
+            );
             assert!(
                 !root.join("src/App/Item.cls").exists(),
                 "check writes nothing"
@@ -1265,14 +1308,22 @@ mod tests {
                 &mut store,
                 root,
                 "src",
-                &[],
+                &SyncScope {
+                    skip_libraries: true,
+                    ..Default::default()
+                },
                 false,
             )
             .await
             .unwrap();
             assert_eq!(
-                r.listed, 3,
-                "system, generated and read-only documents are out: {r:?}"
+                r.listed, 4,
+                "system, generated and library documents are out: {r:?}"
+            );
+            assert_eq!(
+                r.without_source,
+                vec!["DEPLOYED.mac"],
+                "a 404 is skipped, not fatal"
             );
             assert_eq!(r.written, vec!["App.Item.cls"]);
             assert_eq!(r.updated, vec!["CLEAN.mac"]);

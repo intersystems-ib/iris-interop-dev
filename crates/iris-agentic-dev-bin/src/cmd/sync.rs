@@ -27,6 +27,13 @@ pub struct SyncCommand {
     /// `App.*.cls`. Default: every source document of the namespace.
     #[arg(long = "match")]
     pub scope: Vec<String>,
+    /// Documents to leave out (repeatable), after --match.
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    /// Include the InterSystems library packages an interop or health namespace maps in (Ens*,
+    /// HS.*, …), which are left out by default.
+    #[arg(long)]
+    pub include_libraries: bool,
     /// Report what a sync would do, reading only the listings and writing nothing.
     #[arg(long)]
     pub check: bool,
@@ -73,7 +80,11 @@ impl SyncCommand {
             &mut store,
             &root,
             &self.dir,
-            &self.scope,
+            &iris_agentic_dev_core::sync::SyncScope {
+                include: self.scope.clone(),
+                exclude: self.exclude.clone(),
+                skip_libraries: !self.include_libraries,
+            },
             self.check,
         )
         .await;
