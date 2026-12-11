@@ -1612,11 +1612,20 @@ mod tests {
                          this only covers executed lines; see this test's doc comment.\n{out}\n{code}"
                     );
                 }
-                // No source control here, so `scm_init_prefix` answers and quits.
-                assert!(
-                    out.contains("SCM_UNAVAILABLE"),
-                    "{name} did not reach the no-provider branch, so what it did is unknown:\n{out}"
-                );
+                // No source control here. The menu reads the class first and says so (SCM-2); the
+                // others start a session through `scm_init_prefix`, which answers and quits.
+                if name == "menu_all_items_code" {
+                    assert!(
+                        matches!(parse_menu_output(&out), MenuRead::NoSourceControl),
+                        "{name} did not report the namespace's missing class, so what it did is \
+                         unknown:\n{out}"
+                    );
+                } else {
+                    assert!(
+                        out.contains("SCM_UNAVAILABLE"),
+                        "{name} did not reach the no-provider branch, so what it did is unknown:\n{out}"
+                    );
+                }
             }
 
             // The probe writes a REAL record on this instance. Generator -> transport -> parser.
