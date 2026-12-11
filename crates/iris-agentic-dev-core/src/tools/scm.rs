@@ -263,13 +263,10 @@ async fn xecute(
     iris.execute_via_generator(code, namespace, client).await
 }
 
-/// Escape a string for safe interpolation into an ObjectScript double-quoted literal.
-/// Uses ObjectScript conventions: " → "", \n → $Char(10), \r → $Char(13).
-pub(crate) fn os_quote(s: &str) -> String {
-    s.replace('"', "\"\"")
-        .replace('\n', "$Char(10)")
-        .replace('\r', "$Char(13)")
-}
+/// #461: every value spliced into a generated snippet goes through `os_str_expr`, which writes
+/// a control character as `$CHAR(n)` OUTSIDE the literal. `os_quote` wrote `$Char(10)` inside the
+/// quotes, where it is the eight characters `$Char(10)`, not a newline.
+use crate::objectscript::os_str_expr;
 
 /// The sentinel that marks this server's own record in a `UserAction` / `AfterUserAction` response.
 ///
@@ -1091,9 +1088,9 @@ pub async fn handle_iris_source_control(
 /// The `SCMSTATUS` sentinel lets the caller distinguish a real result from a transport/error
 /// line (the executor may append `ERROR($ZERROR): …` on subsequent lines).
 fn status_check_code(doc: &str, username: &str, password: &str) -> String {
-    let doc_q = os_quote(doc);
-    let user_q = os_quote(username);
-    let pass_q = os_quote(password);
+    let doc_q = os_str_expr(doc);
+    let user_q = os_str_expr(username);
+    let pass_q = os_str_expr(password);
     // Each risky step is wrapped in TRY/CATCH so a runtime error (SourceControlCreate failing,
     // GetStatus <PROTECT>, an SCM provider that has no MenuItems query, …) can never abort the
     // job before the SCMSTATUS sentinel is written. Without this, any partial failure produced
@@ -1101,11 +1098,11 @@ fn status_check_code(doc: &str, username: &str, password: &str) -> String {
     format!(
         "{probe}set isErr=0,isInSC=0,editable=0,isCheckedOut=0,owner=\"\" \
          set hasCheckOut=0,hasUndoCheckout=0,hasAddToSC=0 \
-         try {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.created,.flags,.outuser) }} catch {{ set isErr=1 }} \
-         try {{ set sc=##class(%Studio.SourceControl.Interface).GetStatus(\"{doc_q}\",.isInSC,.editable,.isCheckedOut,.owner) if $system.Status.IsError(sc) {{ set isErr=1 }} }} catch {{ set isErr=1 }} \
+         try {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate({user_q},{pass_q},.created,.flags,.outuser) }} catch {{ set isErr=1 }} \
+         try {{ set sc=##class(%Studio.SourceControl.Interface).GetStatus({doc_q},.isInSC,.editable,.isCheckedOut,.owner) if $system.Status.IsError(sc) {{ set isErr=1 }} }} catch {{ set isErr=1 }} \
          try {{ \
            set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-           set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+           set sc=rset.Execute(\"%SourceMenu\",{doc_q},\"\") \
            while rset.Next() {{ \
              set itemName=rset.GetData(1),itemEnabled=rset.GetData(2) \
              if itemEnabled&&(itemName=\"%CheckOut\") {{ set hasCheckOut=1 }} \
@@ -1303,10 +1300,10 @@ pub fn parse_scm_class(raw: &str) -> Option<String> {
 /// Prefix that initializes a SCM session via SourceControlCreate and binds obj=%SourceControl.
 /// All SCM methods are instance methods — they require an active %SourceControl object.
 fn scm_init_prefix(username: &str, password: &str) -> String {
-    let user_q = os_quote(username);
-    let pass_q = os_quote(password);
+    let user_q = os_str_expr(username);
+    let pass_q = os_str_expr(password);
     format!(
-        "set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.created,.flags,.outuser) \
+        "set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate({user_q},{pass_q},.created,.flags,.outuser) \
          set obj=$get(%SourceControl) \
          if '$IsObject(obj) {{ write \"SCM_UNAVAILABLE\" quit }} "
     )
@@ -1328,11 +1325,11 @@ pub(crate) fn user_action_code(
     let prefix = scm_init_prefix(username, password);
     format!(
         "{prefix}set action=0 set target=\"\" set msg=\"\" set reload=0 \
-         set sc=obj.UserAction(0,\"%SourceMenu,{}\",\"{}\",\"\",.action,.target,.msg,.reload) \
+         set sc=obj.UserAction(0,\"%SourceMenu,\"_{},{},\"\",.action,.target,.msg,.reload) \
          set r={{}} set r.kind=\"action\" set r.code=action set r.msg=msg set r.target=target \
          write \"{SCM_RECORD}\"_r.%ToJSON()",
-        os_quote(action_id),
-        os_quote(doc),
+        os_str_expr(action_id),
+        os_str_expr(doc),
     )
 }
 
@@ -1363,17 +1360,17 @@ pub(crate) fn after_user_action_code(
         "yes" => "1",
         "no" => "0",
         typed => {
-            answer_owned = format!("\"{}\"", os_quote(typed));
+            answer_owned = os_str_expr(typed);
             &answer_owned
         }
     };
-    let action_id_q = os_quote(action_id);
-    let doc_q = os_quote(doc);
+    let action_id_q = os_str_expr(action_id);
+    let doc_q = os_str_expr(doc);
     format!(
         "{prefix}\
          set action=0 set target=\"\" set msg=\"\" set reload=0 \
-         set sc=obj.UserAction(0,\"%SourceMenu,{action_id_q}\",\"{doc_q}\",\"\",.action,.target,.msg,.reload) \
-         set sc=obj.AfterUserAction(0,\"%SourceMenu,{action_id_q}\",\"{doc_q}\",{answer_os},\"\") \
+         set sc=obj.UserAction(0,\"%SourceMenu,\"_{action_id_q},{doc_q},\"\",.action,.target,.msg,.reload) \
+         set sc=obj.AfterUserAction(0,\"%SourceMenu,\"_{action_id_q},{doc_q},{answer_os},\"\") \
          set r={{}} set r.kind=\"after\" set r.ok=$select(sc=1:1,1:0) \
          set r.err=$system.Status.GetErrorText(sc) \
          write \"{SCM_RECORD}\"_r.%ToJSON()"
@@ -1477,7 +1474,7 @@ fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
         scm_class_probe(),
         scm_init_prefix(username, password)
     );
-    let doc_q = os_quote(doc);
+    let doc_q = os_str_expr(doc);
     // TRY/CATCH plus the discarded `%Status` of `Execute` are what make the completion marker
     // honest: a MenuItems query that fails inside IRIS used to produce zero rows and nothing else.
     format!(
@@ -1485,7 +1482,7 @@ fn menu_all_items_code(doc: &str, username: &str, password: &str) -> String {
          set isErr=0,errMsg=\"\" \
          try {{ \
            set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-           set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+           set sc=rset.Execute(\"%SourceMenu\",{doc_q},\"\") \
            if $system.Status.IsError(sc) {{ set isErr=1,errMsg=$system.Status.GetErrorText(sc) }} \
            while 'isErr&&rset.Next() {{ write rset.GetData(1)_\"|\"_rset.GetData(2),! }} \
          }} catch ex {{ set isErr=1,errMsg=ex.DisplayString() }} \
@@ -1963,36 +1960,21 @@ mod tests {
         );
     }
 
-    // ── os_quote ──────────────────────────────────────────────────────────────
+    // ── #461: values are spliced as ObjectScript expressions ─────────────────
     #[test]
-    fn test_os_quote_double_quotes() {
-        assert_eq!(os_quote(r#"say "hi""#), r#"say ""hi"""#);
-    }
-    #[test]
-    fn test_os_quote_newline() {
-        assert_eq!(os_quote("a\nb"), "a$Char(10)b");
-    }
-    #[test]
-    fn test_os_quote_cr() {
-        assert_eq!(os_quote("a\rb"), "a$Char(13)b");
-    }
-    #[test]
-    fn test_os_quote_plain() {
-        assert_eq!(os_quote("hello"), "hello");
-    }
-    #[test]
-    fn test_os_quote_empty() {
-        assert_eq!(os_quote(""), "");
-    }
-    #[test]
-    fn test_os_quote_mixed_quote_and_newline() {
-        // String with both double-quote and newline
-        assert_eq!(os_quote("say \"hi\"\nbye"), "say \"\"hi\"\"$Char(10)bye");
-    }
-    #[test]
-    fn test_os_quote_cr_and_newline() {
-        // String with carriage return AND newline
-        assert_eq!(os_quote("line\r\nend"), "line$Char(13)$Char(10)end");
+    fn a_control_character_is_spliced_outside_the_literal() {
+        let code = status_check_code("A\nB.cls", "u\"x", "p\rw");
+        assert!(code.contains(r#""A"_$CHAR(10)_"B.cls""#), "{code}");
+        assert!(code.contains(r#""u""x""#), "{code}");
+        assert!(code.contains(r#""p"_$CHAR(13)_"w""#), "{code}");
+        assert!(!code.contains("$Char(10)"), "{code}");
+        let code = user_action_code("%CheckOut", "A.cls", "u", "p");
+        assert!(
+            code.contains(r#"obj.UserAction(0,"%SourceMenu,"_"%CheckOut","A.cls","#),
+            "{code}"
+        );
+        let code = after_user_action_code("%CheckOut", "A.cls", "line\none", "u", "p");
+        assert!(code.contains(r#""line"_$CHAR(10)_"one""#), "{code}");
     }
 
     // ── #418 §1: the answer is a labelled RECORD, found wherever the hook put it ──
@@ -2331,9 +2313,10 @@ mod tests {
     #[test]
     fn test_user_action_code_escapes_newline_in_doc() {
         let code = user_action_code("CheckOut", "Doc\nwith\nnewlines.cls", "user", "pass");
+        // #461: outside the literal, where it is a newline (inside it, `$Char(10)` was text).
         assert!(
-            code.contains("$Char(10)"),
-            "newline must become $Char(10): {}",
+            code.contains(r#""Doc"_$CHAR(10)_"with"_$CHAR(10)_"newlines.cls""#),
+            "newline must become $CHAR(10) outside the literal: {}",
             code
         );
     }

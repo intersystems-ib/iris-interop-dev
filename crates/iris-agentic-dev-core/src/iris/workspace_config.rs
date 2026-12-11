@@ -595,6 +595,10 @@ pub fn apply_workspace_config(
 /// Generate starter `.iris-agentic-dev.toml` content with inline comments.
 /// Used by `iris-dev init` and `check_config`.
 pub fn generate_toml_content(container: &str, namespace: &str) -> String {
+    // #511: quoted by the toml crate, so a `"`, a backslash or a newline in a value cannot break
+    // the file or add a key.
+    let container = toml::Value::String(container.to_string()).to_string();
+    let namespace = toml::Value::String(namespace.to_string()).to_string();
     format!(
         r#"# iris-agentic-dev workspace configuration
 # Commit this file to share connection settings with your team.
@@ -614,10 +618,10 @@ pub fn generate_toml_content(container: &str, namespace: &str) -> String {
 #   2. Enterprise + ISC Web Gateway container (intersystems/webgateway) — iris-agentic-dev auto-detects it
 #   3. Enterprise standalone (intersystems/iris) — NOT supported, no Atelier REST available
 #
-# container = "{container}"
+# container = {container}
 
 # Default IRIS namespace
-namespace = "{namespace}"
+namespace = {namespace}
 
 # Credentials (optional)
 # Use IRIS_USERNAME / IRIS_PASSWORD env vars instead of committing credentials.
@@ -630,6 +634,19 @@ namespace = "{namespace}"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #511: a value with a quote, a backslash or a newline round-trips instead of breaking the
+    /// file or smuggling in a key.
+    #[test]
+    fn generated_toml_quotes_its_values() {
+        let ns = "AP\"P\\X\nhost = \"evil\"";
+        let text = generate_toml_content("c\"1", ns);
+        let parsed: toml::Value = toml::from_str(&text).expect("the generated file parses");
+        assert_eq!(parsed["namespace"].as_str(), Some(ns), "{text}");
+        assert!(parsed.get("host").is_none(), "no smuggled key: {text}");
+        let plain = generate_toml_content("iris", "USER");
+        assert!(plain.contains("namespace = \"USER\""), "{plain}");
+    }
 
     // ── #312: absent / unreadable / unparseable are three different answers ───
 

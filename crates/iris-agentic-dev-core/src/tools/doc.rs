@@ -1604,10 +1604,10 @@ async fn handle_put(
 /// all along. It now writes `SCM_UNAVAILABLE` for that case, the same sentinel `scm_init_prefix`
 /// uses, which `user_action_outcome` refuses.
 fn scm_precheck_code(doc: &str, username: &str, password: &str) -> String {
-    use crate::tools::scm::os_quote;
-    let doc_q = os_quote(doc);
-    let user_q = os_quote(username);
-    let pass_q = os_quote(password);
+    use crate::objectscript::os_str_expr;
+    let doc_q = os_str_expr(doc);
+    let user_q = os_str_expr(username);
+    let pass_q = os_str_expr(password);
     // First inspect the MenuItems: if %UndoCheckout is offered, WE already hold the checkout, so we
     // must NOT re-run the %CheckOut probe. Re-invoking %CheckOut on a doc we already hold returns
     // action=1 ("needs confirmation dialog"), which made every chained edit on an already
@@ -1619,16 +1619,16 @@ fn scm_precheck_code(doc: &str, username: &str, password: &str) -> String {
     format!(
         "set scmClass=##class(%Studio.SourceControl.Interface).SourceControlClassGet() \
          if scmClass=\"\" {{ set r={{}} set r.kind=\"none\" write \"{rec}\"_r.%ToJSON() }} \
-         else {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate(\"{user_q}\",\"{pass_q}\",.c,.f,.o) \
+         else {{ set sc=##class(%Studio.SourceControl.Interface).SourceControlCreate({user_q},{pass_q},.c,.f,.o) \
          set obj=$get(%SourceControl) \
          if '$IsObject(obj) {{ set r={{}} set r.kind=\"unavailable\" write \"{rec}\"_r.%ToJSON() }} \
          else {{ set hasUndoCheckout=0 \
          try {{ set rset=##class(%ResultSet).%New(\"%Studio.SourceControl.Interface:MenuItems\") \
-         set sc=rset.Execute(\"%SourceMenu\",\"{doc_q}\",\"\") \
+         set sc=rset.Execute(\"%SourceMenu\",{doc_q},\"\") \
          while rset.Next() {{ if rset.GetData(2)&&(rset.GetData(1)=\"%UndoCheckout\") {{ set hasUndoCheckout=1 }} }} }} catch {{}} \
          if hasUndoCheckout {{ set r={{}} set r.kind=\"hold\" write \"{rec}\"_r.%ToJSON() }} \
          else {{ set action=0 set msg=\"\" set target=\"\" set reload=0 \
-         set sc=obj.UserAction(0,\"%SourceMenu,%CheckOut\",\"{doc_q}\",\"\",.action,.target,.msg,.reload) \
+         set sc=obj.UserAction(0,\"%SourceMenu,%CheckOut\",{doc_q},\"\",.action,.target,.msg,.reload) \
          set r={{}} set r.kind=\"action\" set r.code=action set r.msg=msg set r.target=target \
          write \"{rec}\"_r.%ToJSON() }} }} }}"
     )
@@ -1966,7 +1966,7 @@ mod scm_precheck_tests {
     /// The document name and the credentials go through the same quoting as every other snippet in
     /// this server. The probe used to do its own `"` doubling and nothing else.
     #[test]
-    fn the_probe_quotes_through_os_quote() {
+    fn the_probe_quotes_through_os_str_expr() {
         let c = scm_precheck_code(r#"Od"d.cls"#, "u\"s", "p\"w");
         assert!(
             c.contains(r#"Od""d.cls"#),

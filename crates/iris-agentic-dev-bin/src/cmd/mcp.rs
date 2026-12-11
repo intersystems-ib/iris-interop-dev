@@ -47,10 +47,12 @@ use tokio::sync::watch;
 /// the tree documents. It is now rank 3, served by the discovery cascade's own env step.
 #[derive(Args)]
 pub struct McpCommand {
+    /// Only `stdio` is served. #497: `--transport http` and `--port` were accepted and ignored, so
+    /// a client waiting on a port got nothing; anything but stdio now refuses to start.
     #[arg(long, default_value = "stdio")]
     pub transport: String,
-    #[arg(long, default_value = "8080")]
-    pub port: u16,
+    #[arg(long)]
+    pub port: Option<u16>,
     /// #410: deliberately NOT `env = "IRIS_HOST"`. This value is the flag that outranks
     /// `.iris-agentic-dev.toml`, so letting clap fill it from the environment put every
     /// IRIS_*-registered server above the file and made the file invisible until it was
@@ -70,8 +72,12 @@ pub struct McpCommand {
     pub password: Option<String>,
     #[arg(long, env = "IRIS_NAMESPACE", default_value = "USER")]
     pub namespace: String,
+    /// #498: declared and never read. It now refuses to start rather than be ignored.
     #[arg(long)]
     pub server: Option<String>,
+    /// #498: the `.iris-agentic-dev.toml` to use, as `--workspace <its folder>` would. It was
+    /// ignored, so the cwd walk or auto-discovery connected somewhere else. A file that cannot be
+    /// read or parsed refuses to start (#312).
     #[arg(long)]
     pub config: Option<String>,
     #[arg(long = "subscribe")]
@@ -91,6 +97,65 @@ pub struct McpCommand {
     /// the keep-list length on every run.
     #[arg(long, env = "IRIS_TOOLSET", default_value = DEFAULT_TOOLSET)]
     pub toolset: String,
+}
+
+impl McpCommand {
+    /// #497/#498: refuse a flag this build would otherwise ignore, and turn `--config` into the
+    /// workspace it names. Returns the workspace folder `--config` points at, if given.
+    fn flags_problem(&self) -> Result<Option<String>> {
+        if self.transport != "stdio" {
+            anyhow::bail!(
+                "--transport {} is not served by this build: only stdio is. Start the server with \
+                 no --transport (stdio is the default).",
+                self.transport
+            );
+        }
+        if let Some(port) = self.port {
+            anyhow::bail!(
+                "--port {port} has no effect: this build serves stdio only, on no port. Remove \
+                 --port."
+            );
+        }
+        if self.server.is_some() {
+            anyhow::bail!(
+                "--server is not supported by this build. Name the instance with --host or in \
+                 .iris-agentic-dev.toml."
+            );
+        }
+        let Some(cfg) = self.config.as_deref() else {
+            return Ok(None);
+        };
+        config_workspace(std::path::Path::new(cfg)).map(Some)
+    }
+}
+
+/// #498: the folder of a `--config` file, after checking it is a workspace file this server will
+/// actually load from there, and that the loader accepts it.
+fn config_workspace(path: &std::path::Path) -> Result<String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name != ".iris-agentic-dev.toml" && name != ".iris-dev.toml" {
+        anyhow::bail!(
+            "--config {}: the file must be named .iris-agentic-dev.toml (it is read from its \
+             folder). Rename it, or use --workspace <folder>.",
+            path.display()
+        );
+    }
+    if !path.is_file() {
+        anyhow::bail!("--config {}: no such file", path.display());
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let dir = dir.to_string_lossy().into_owned();
+    // The loader every other path uses, so an unreadable or unparseable file, or one with no
+    // password, is refused exactly as it would be from the cwd walk.
+    match iris_agentic_dev_core::iris::workspace_config::load_workspace_config_with_path(Some(&dir))
+    {
+        Ok(Some(_)) => Ok(dir),
+        Ok(None) => anyhow::bail!("--config {}: not found from {dir}", path.display()),
+        Err(e) => anyhow::bail!("--config {}: {}", path.display(), e.message()),
+    }
 }
 
 /// The profile served when nothing asks for one, as a string because that is what clap's
@@ -128,7 +193,10 @@ fn not_combinable_toolset(value: &str, member: &str) -> String {
 }
 
 impl McpCommand {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
+        if let Some(ws) = self.flags_problem()? {
+            self.workspace = ws;
+        }
         let toolset = match Toolset::parse(&self.toolset) {
             ToolsetChoice::Named(t) => t,
             // `IRIS_TOOLSET=` is "unset", not "nonsense" — the same reading the namespace
@@ -407,6 +475,32 @@ mod toolset_cli_tests {
 
     /// The default profile is spelled twice — once as clap's `default_value`, once as
     /// `Toolset::default()` for the blank case. This is the only thing stopping them drifting.
+    /// #498: `--config` names a workspace file; a wrong name, a missing file and a file the
+    /// loader refuses never start the server, and a good one gives its folder.
+    #[test]
+    fn config_names_a_workspace_file_the_loader_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("conn.toml");
+        std::fs::write(&other, "namespace = \"USER\"\n").unwrap();
+        let e = super::config_workspace(&other).unwrap_err().to_string();
+        assert!(e.contains("must be named .iris-agentic-dev.toml"), "{e}");
+
+        let missing = dir.path().join("nested").join(".iris-agentic-dev.toml");
+        let e = super::config_workspace(&missing).unwrap_err().to_string();
+        assert!(e.contains("no such file"), "{e}");
+
+        let bad = dir.path().join(".iris-agentic-dev.toml");
+        std::fs::write(&bad, "namespace = [unclosed\n").unwrap();
+        assert!(
+            super::config_workspace(&bad).is_err(),
+            "unparseable is refused"
+        );
+
+        std::fs::write(&bad, "namespace = \"USER\"\n").unwrap();
+        let ws = super::config_workspace(&bad).expect("a good file gives its folder");
+        assert_eq!(std::path::Path::new(&ws), dir.path());
+    }
+
     #[test]
     fn the_clap_default_is_this_crates_default() {
         assert_eq!(

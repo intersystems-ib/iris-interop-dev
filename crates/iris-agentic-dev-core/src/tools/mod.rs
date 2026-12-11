@@ -6631,9 +6631,10 @@ impl IrisTools {
 
         // force_writable: attempt to enable namespace via docker exec if available
         if p.force_writable {
+            // #460: the namespace as an ObjectScript expression, never inside hand-written quotes.
             let code = format!(
-                "do ##class(%Library.EnsembleMgr).EnableNamespace(\"{}\",1)",
-                namespace
+                "do ##class(%Library.EnsembleMgr).EnableNamespace({},1)",
+                crate::objectscript::os_str_expr(&namespace)
             );
             let _ = iris.execute(&code, &namespace).await;
         }
