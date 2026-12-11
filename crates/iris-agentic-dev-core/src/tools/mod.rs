@@ -948,6 +948,24 @@ pub fn no_tests_found_guidance(
     (hint, did_you_mean)
 }
 
+/// #457: the refusal for an `iris_compile` target shaped like a path (it holds `/` or `\\`) that
+/// names no file, with the path and the directory it was checked from. `None` for a document name,
+/// a wildcard, or a path that exists.
+pub fn missing_local_target(target: &str) -> Option<String> {
+    let path_shaped = (target.contains('/') || target.contains('\\')) && !target.contains('*');
+    if !path_shaped || std::path::Path::new(target).exists() {
+        return None;
+    }
+    let cwd = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|_| "an unknown directory".to_string());
+    Some(format!(
+        "Local file not found: {target} (checked from {cwd}, on the machine this server runs on). \
+         Nothing was compiled. To compile a document already in IRIS, pass its name, e.g. \
+         Pkg.Class.cls."
+    ))
+}
+
 /// I-1 (iris-legacy-kit#12): the run was refused for its `/verbose` qualifier, which
 /// `%UnitTest.Manager` on IRIS 2018.1 and Caché 2018.1 does not know. Measured on IRIS 2018.1.2:
 /// `ERROR #5001: qualifier '/verbose' does not exist`, printed twice, and no test run.
@@ -2099,10 +2117,16 @@ pub struct AgentHistoryParams {
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SymbolsLocalParams {
+    /// Class, routine or member name glob (`*` wildcard, case ignored): `MyApp.*`, `*Service`,
+    /// `MyApp.Order.Get*` for that class's members whose names start with Get.
     pub query: String,
     pub workspace_path: Option<String>,
     #[serde(default = "default_symbols_local_limit")]
     pub limit: usize,
+    /// Only these kinds: class, method, property, parameter, xdata, label, macro. Applied before
+    /// `limit` (#480).
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 fn default_symbols_local_limit() -> usize {
     50
@@ -2823,8 +2847,12 @@ pub struct QueryParams {
     // domain rather than the schema sent the natural synonym, serde failed BEFORE the
     // handler ran, and rmcp's bare -32602 came back: it names the field that is missing,
     // never the field that was sent, and carries no error_code to branch on.
-    #[serde(alias = "sql", alias = "statement")]
+    #[serde(alias = "sql", alias = "statement", default)]
     pub query: String,
+    /// mode=count only: count every row of this SQL table (e.g. Sample.Person) instead of passing
+    /// a query (#472).
+    #[serde(default)]
+    pub table: Option<String>,
     /// Query parameters as strings (e.g. ["Alice", "42"])
     #[serde(default)]
     pub parameters: Vec<String>,
@@ -6389,6 +6417,11 @@ impl IrisTools {
                 )
             }
         };
+        // #457: a path that names no file is refused here. It used to fall through to the
+        // document-name path and reach Atelier as a name, where IRIS could answer a vacuous success.
+        if let Some(why) = missing_local_target(&p.target) {
+            return err_json("FILE_NOT_FOUND", &why);
+        }
         let iris = self.get_iris_reloaded().await?;
         let namespace = interop::resolve_namespace(p.namespace.as_deref(), Some(&iris));
         tracing::info!(namespace = %namespace, target = %p.target, "iris_compile");
@@ -8765,7 +8798,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     ) -> Result<CallToolResult, McpError> {
         // #211: Described is infallible, so a synonym the aliases do not cover
         // reaches HERE and gets this server's envelope, not rmcp's bare -32602.
-        let p: QueryParams = match serde_json::from_value(p.0.clone()) {
+        let mut p: QueryParams = match serde_json::from_value(p.0.clone()) {
             Ok(v) => v,
             Err(e) => {
                 return bad_params(
@@ -8773,11 +8806,12 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     &p.0,
                     "query",
                     &[
-                        "query (required, the SQL text)",
+                        "query (required unless mode=count with table: the SQL text)",
                         "parameters",
                         "namespace",
                         "force",
                         "mode (rows|count|explain)",
+                        "table (mode=count only)",
                     ],
                     &e.to_string(),
                 )
@@ -8797,6 +8831,27 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 serde_json::json!({"hint": format!("Valid modes: {}.", sql_mode::QueryMode::valid_values())}),
             );
         };
+
+        // #472: `table` stands in for the query of a count, and for nothing else.
+        if let Some(table) = p.table.clone() {
+            let refusal = if query_mode != sql_mode::QueryMode::Count {
+                Some("`table` is for mode=count; pass a query for the other modes.".to_string())
+            } else if !p.query.trim().is_empty() {
+                Some("Pass `query` or `table`, not both.".to_string())
+            } else {
+                match sql_mode::table_count_query(&table) {
+                    Ok(q) => {
+                        p.query = q;
+                        None
+                    }
+                    Err(why) => Some(format!("`table` is not a table name: {why}.")),
+                }
+            };
+            if let Some(why) = refusal {
+                self.record_call("iris_query", false);
+                return envelope::fail("INVALID_PARAMS", &why);
+            }
+        }
 
         // Pre-flight: ObjectScript typed into a SQL tool — fail fast with a clear redirect
         // (28/447 workshop iris_query calls were ObjectScript, not SQL).
@@ -9572,6 +9627,20 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             return err_json("INVALID_PARAMS", "query must not be empty");
         }
         let limit = p.limit.clamp(1, 500);
+        // #480: an unknown kind is refused, not ignored (ignoring it returned everything).
+        if let Some(bad) = p
+            .kinds
+            .iter()
+            .find(|k| !symbols_local::SYMBOL_KINDS.contains(&k.to_ascii_lowercase().as_str()))
+        {
+            return err_json(
+                "INVALID_PARAMS",
+                &format!(
+                    "kinds: '{bad}' is not a kind this tool reports; use {}",
+                    symbols_local::SYMBOL_KINDS.join(", ")
+                ),
+            );
+        }
 
         // Resolve workspace path: param → OBJECTSCRIPT_WORKSPACE env → cwd
         let workspace = if let Some(ref ws) = p.workspace_path {
@@ -9590,7 +9659,8 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         }
 
         // #398: scan for one more than wanted so a capped scan can say it was capped.
-        let result = symbols_local::scan_workspace(&workspace, &p.query, probe_limit(limit));
+        let result =
+            symbols_local::scan_workspace_kinds(&workspace, &p.query, probe_limit(limit), &p.kinds);
 
         let (scanned, local_truncated) = take_with_truncation(result.symbols, limit);
         let symbols_json: Vec<serde_json::Value> = scanned
@@ -11798,11 +11868,15 @@ impl ServerHandler for IrisTools {
         // while disconnected.
         // #579: before the write gate, because it refuses on every connection — including none.
         if let Some(action) = withheld_by_toolset(self.toolset, &request.name, &args_of(&request)) {
-            return Err(self.action_not_in_toolset_error(&request.name, action));
+            return self
+                .action_not_in_toolset_error(&request.name, action)
+                .map(Into::into);
         }
         if let Some(action) = mutating_call(&request.name, &args_of(&request)) {
             if self.connected_but_read_only() {
-                return Err(self.write_gated_error(&request.name, action));
+                return self
+                    .write_gated_error(&request.name, action)
+                    .map(Into::into);
             }
         }
         // #303: STRICT additionally refuses the tools that answer by writing a scratch class. They
@@ -11810,7 +11884,9 @@ impl ServerHandler for IrisTools {
         // closed write gate was never a guarantee that nothing is written. Refused here as well as
         // hidden from `advertised_tools`, because a client can call a tool that was never offered.
         if strict_refuses_scratch_write(crate::iris::connection::read_only_mode(), &request.name) {
-            return Err(self.scratch_write_blocked_error(&request.name));
+            return self
+                .scratch_write_blocked_error(&request.name)
+                .map(Into::into);
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
@@ -11855,7 +11931,10 @@ impl IrisTools {
     /// which is the party the gate exists to constrain. A denial that names the setting that
     /// lifts it is an instruction to lift it. The remediation now goes to stderr, where the
     /// operator reads it and the caller does not.
-    fn write_gated_error(&self, tool: &str, action: &str) -> McpError {
+    /// #452: an isError envelope (`success:false`), as every other refusal of this server is, not a
+    /// JSON-RPC `-32602`, which a client shows as a malformed request and a model reads as its own
+    /// mistake in the arguments.
+    fn write_gated_error(&self, tool: &str, action: &str) -> Result<CallToolResult, McpError> {
         let latched = self.write_gate_is_latched();
         let (mode, namespace) = {
             let c = self.connection.lock().unwrap();
@@ -11903,17 +11982,17 @@ impl IrisTools {
                  Reads are never blocked — the read actions of this tool still work."
             )
         };
-        McpError::invalid_params(
-            message,
-            Some(serde_json::json!({
-                "error_code": "WRITE_GATED",
+        envelope::fail_with(
+            "WRITE_GATED",
+            &message,
+            serde_json::json!({
                 "tool": tool,
                 "would": action,
                 "system_mode": mode,
                 "namespace": namespace,
                 // So a caller can tell a deliberate request from a heuristic about the instance.
                 "requested_read_only": requested.as_str(),
-            })),
+            }),
         )
     }
 
@@ -11923,26 +12002,26 @@ impl IrisTools {
     /// these tools are reads — so "your write was refused" would misdescribe what happened and give
     /// no usable next step. What the caller needs to know is that the answer requires writing at
     /// all, and that soft mode allows exactly this.
-    fn scratch_write_blocked_error(&self, tool: &str) -> McpError {
+    fn scratch_write_blocked_error(&self, tool: &str) -> Result<CallToolResult, McpError> {
         tracing::warn!(
             tool = %tool,
             "iris-agentic-dev: refused under IRIS_STRICT_READ_ONLY — this tool answers by writing a \
              scratch class to IrisDevTmp."
         );
-        McpError::invalid_params(
-            format!(
+        envelope::fail_with(
+            "SCRATCH_WRITE_BLOCKED",
+            &format!(
                 "'{tool}' reads, but it answers by writing, compiling and deleting a scratch class \
                  in the IrisDevTmp package — the data it reads has no SQL projection to reach it \
                  through. This server was started with IRIS_STRICT_READ_ONLY, which refuses that. \
                  Use IRIS_SOFT_READ_ONLY instead if a temporary class is acceptable; it still \
                  refuses every declared mutation."
             ),
-            Some(serde_json::json!({
-                "error_code": "SCRATCH_WRITE_BLOCKED",
+            serde_json::json!({
                 "tool": tool,
                 "writes": "a temporary class in the IrisDevTmp package",
                 "requested_read_only": "strict",
-            })),
+            }),
         )
     }
 
@@ -12009,21 +12088,25 @@ impl IrisTools {
     /// #579: the tool is in this toolset and the action is not. Unlike `TOOL_NOT_IN_TOOLSET`, it
     /// names no profile that would serve the action: this one was withheld on purpose, and the
     /// reader of the envelope is the model the decision constrains (the reasoning of #169).
-    fn action_not_in_toolset_error(&self, name: &str, action: &str) -> McpError {
+    fn action_not_in_toolset_error(
+        &self,
+        name: &str,
+        action: &str,
+    ) -> Result<CallToolResult, McpError> {
         let ts = self.toolset.as_str();
-        McpError::invalid_params(
-            format!(
+        envelope::fail_with(
+            "ACTION_NOT_IN_TOOLSET",
+            &format!(
                 "Tool '{name}' cannot {action} in the '{ts}' toolset, so nothing was called and \
                  nothing was written. This profile serves the namespace of a production, whose \
                  message bodies live in globals, so it reads globals and does not write them. \
                  Read the node with action=get, list or walk, or change the data through the \
                  code that owns it."
             ),
-            Some(serde_json::json!({
-                "error_code": "ACTION_NOT_IN_TOOLSET",
+            serde_json::json!({
                 "tool": name,
                 "toolset": ts,
-            })),
+            }),
         )
     }
 }
@@ -16117,6 +16200,22 @@ mod no_runnable_tests_tests {
         let cands = vec!["Wk47.Tests.SmokeTest".to_string()];
         let (_, dym) = no_tests_found_guidance("Wk47.Tests", "APP", &cands, false);
         assert_eq!(dym, vec!["Wk47.Tests.SmokeTest".to_string()]);
+    }
+
+    /// #457: a path-shaped target that names no file is refused; a name, a wildcard and a file
+    /// that exists are not.
+    #[test]
+    fn a_missing_local_target_is_refused_by_name() {
+        let why = super::missing_local_target("/nonexistent/dir/X.cls").expect("refused");
+        assert!(why.contains("/nonexistent/dir/X.cls"), "{why}");
+        assert!(why.contains("checked from"), "{why}");
+        assert!(super::missing_local_target("Pkg.Class.cls").is_none());
+        assert!(
+            super::missing_local_target("Pkg/Sub/*.cls").is_none(),
+            "a wildcard"
+        );
+        let f = tempfile::NamedTempFile::new().unwrap();
+        assert!(super::missing_local_target(f.path().to_str().unwrap()).is_none());
     }
 
     /// I-1 (iris-legacy-kit#12): IRIS 2018.1.2's answer to `/verbose=1/nodelete/noload`, captured

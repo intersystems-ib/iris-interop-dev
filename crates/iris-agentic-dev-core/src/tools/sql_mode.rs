@@ -34,7 +34,8 @@ impl QueryMode {
     /// name the valid set rather than silently running the wrong mode.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "rows" => Some(Self::Rows),
+            // #472: `read` is the name upstream's skills and docs use for the default.
+            "" | "rows" | "read" => Some(Self::Rows),
             "count" => Some(Self::Count),
             "explain" => Some(Self::Explain),
             _ => None,
@@ -42,8 +43,31 @@ impl QueryMode {
     }
 
     pub fn valid_values() -> &'static str {
-        "rows (default), count, explain"
+        "rows (default; also read), count, explain"
     }
+}
+
+/// #472: the statement `mode=count` with `table` counts: every row of that table. The name is
+/// checked to be a plain or delimited SQL table name (letters, digits, `_`, `%`, `.`, or a
+/// `"quoted"` part), so nothing else can travel in it; anything else is refused with the reason.
+pub fn table_count_query(table: &str) -> Result<String, String> {
+    let t = table.trim();
+    if t.is_empty() {
+        return Err("table is empty".to_string());
+    }
+    let mut in_quotes = false;
+    for c in t.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            _ if in_quotes => {}
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '%' | '.') => {}
+            other => return Err(format!("'{other}' cannot appear in a table name: {t}")),
+        }
+    }
+    if in_quotes {
+        return Err(format!("unbalanced quote in {t}"));
+    }
+    Ok(format!("SELECT * FROM {t}"))
 }
 
 /// SQL that has already passed `iris_query`'s read-only gate (or was force-authorised).
@@ -229,6 +253,7 @@ mod tests {
     #[test]
     fn the_advertised_modes_parse_case_insensitively() {
         assert_eq!(QueryMode::parse("rows"), Some(QueryMode::Rows));
+        assert_eq!(QueryMode::parse("read"), Some(QueryMode::Rows), "#472");
         assert_eq!(QueryMode::parse("COUNT"), Some(QueryMode::Count));
         assert_eq!(QueryMode::parse(" Explain "), Some(QueryMode::Explain));
     }
@@ -244,6 +269,15 @@ mod tests {
     #[test]
     fn an_unknown_mode_is_none_rather_than_a_silent_fallback() {
         assert_eq!(QueryMode::parse("write"), None);
+        // #472: the table shortcut takes table names only.
+        assert_eq!(
+            table_count_query("Sample.Person").as_deref(),
+            Ok("SELECT * FROM Sample.Person")
+        );
+        assert!(table_count_query(r#"Ens_Util."Log""#).is_ok());
+        for bad in ["T; DROP TABLE X", "T WHERE 1=1", "T)--", "", "\"open"] {
+            assert!(table_count_query(bad).is_err(), "{bad:?} must be refused");
+        }
         assert_eq!(QueryMode::parse("plan"), None);
         assert_eq!(QueryMode::parse("cuont"), None);
     }
