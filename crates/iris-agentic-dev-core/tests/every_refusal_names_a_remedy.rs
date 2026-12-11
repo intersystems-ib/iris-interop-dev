@@ -184,6 +184,7 @@ const REMEDIES: &[(&str, &str)] = &[
     ("RULE_NOT_FOUND", "no business rule of that name is in the namespace; call action=list to see which rules are there and use one of those names"),
     ("RULE_NOT_PROJECTED", "the rule class is compiled but neither its Ens_Rule.RuleSet row nor its XData could be read; recompile the rule class so IRIS reprojects it, then retry"),
     ("ROUTINE_PRESENCE_UNDETERMINED", "whether the routine exists was not established, so nothing is claimed about it; fix the connection or name the namespace it lives in, or pass the listing yourself as int_source"),
+    ("SA_SCHEMA_PENDING", "IRIS is still building the Studio Assist grammar and nothing was read; ask again in a little while — a schema that takes minutes to build is normal on a first request"),
     ("SCM_ADMIN_BLOCKED", "this action reconfigures the namespace's source-control integration rather than touching one document, so it is off unless the operator turned it on; the server's administrator can set IRIS_SCM_ALLOW_DISCONNECT=1 and restart it — otherwise connect or disconnect from your own source-control client"),
     ("SCM_CHECKOUT_FAILED", "the source-control checkout was attempted and refused; the message carries the provider's reason — the document was NOT checked out, so do not write on the assumption that it was"),
     ("SCM_ERROR", "the source-control hook raised an error; the message carries it — resolve it in the provider before retrying the write"),

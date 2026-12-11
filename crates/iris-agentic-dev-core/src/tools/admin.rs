@@ -134,10 +134,12 @@ pub async fn admin_list_users_impl(
         None => return err_json("IRIS_UNREACHABLE", "No IRIS connection"),
     };
     let client = iris.session_client().map_err(|_| iris_unreachable())?;
-    // Fetch all to get total_count; password never exposed
+    // Fetch all to get total_count; password never exposed. #489: `Roles` is a $LIST, which came
+    // back as raw bytes ("\u0006\u0001%All"); $LISTTOSTRING gives "%All" (measured on IRIS 2026.1
+    // and IRIS 2018.1).
     match iris
         .query(
-            "SELECT Name, FullName, Enabled, Roles FROM Security.Users ORDER BY Name",
+            "SELECT Name, FullName, Enabled, $LISTTOSTRING(Roles) AS Roles FROM Security.Users ORDER BY Name",
             vec![],
             "%SYS",
             &client,

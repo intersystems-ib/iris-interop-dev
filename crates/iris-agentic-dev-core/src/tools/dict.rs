@@ -75,6 +75,51 @@ pub struct ResolveDynamicDispatchParams {
     pub limit: Option<usize>,
 }
 
+/// The ObjectScript `resolve_dynamic_dispatch` runs: the methods named `method_name` that a class
+/// defines itself, optionally under `prefix`.
+fn dynamic_dispatch_code(method_name: &str, prefix: &str, limit: usize) -> String {
+    let has_prefix = !prefix.is_empty();
+    // #67: bound-style values still travel inside generated ObjectScript, so they are
+    // rendered as ObjectScript expressions, not wrapped in hand-written quotes.
+    let method_esc = os_str_expr(method_name);
+    let prefix_esc = os_str_expr(prefix);
+
+    let mut lines: Vec<String> = Vec::new();
+    // `TOP`, not `FETCH FIRST … ROWS ONLY`: IRIS 2018.1 answers the latter with "Input (FETCH)
+    // encountered after end of query" (measured with #487's fix).
+    let mut sql = format!(
+        "SELECT TOP {limit} m.parent, m.Origin, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent"
+    );
+    if has_prefix {
+        sql.push_str(" AND m.parent %STARTSWITH ?");
+    }
+    sql.push_str(" ORDER BY m.parent");
+    lines.push(format!(r#"Set sql="{}""#, sql));
+    if has_prefix {
+        lines.push(format!(
+            r#"Set rs=##class(%SQL.Statement).%ExecDirect(,sql,{},{})"#,
+            method_esc, prefix_esc
+        ));
+    } else {
+        // #487: `method_esc` is already an ObjectScript string expression; wrapping it in quotes
+        // again made `""Name""`, a <SYNTAX> on every call without a package prefix.
+        lines.push(format!(
+            r#"Set rs=##class(%SQL.Statement).%ExecDirect(,sql,{})"#,
+            method_esc
+        ));
+    }
+    lines.push(r#"If rs.%SQLCODE<0 { Write "ERROR:"_rs.%Message,! Quit }"#.into());
+    // #164: built by hand with $CHAR(34) and no escaping, so a FormalSpec carrying a `"` —
+    // an ordinary defaulted parameter like `pInput:%RegisteredObject=""` — broke the whole
+    // array. %DynamicArray makes escaping IRIS's problem.
+    lines.push("Set arr=[]".into());
+    lines.push("While rs.%Next() {".into());
+    lines.push(r#"  Do arr.%Push({"class":(rs.parent),"origin":(rs.Origin),"formal_spec":(rs.FormalSpec)})"#.into());
+    lines.push("}".into());
+    lines.push(r#"Write arr.%ToJSON(),!"#.into());
+    lines.join("\n")
+}
+
 pub async fn handle_resolve_dynamic_dispatch(
     iris: &IrisConnection,
     client: &reqwest::Client,
@@ -92,43 +137,7 @@ pub async fn handle_resolve_dynamic_dispatch(
         return ok_json(cached);
     }
 
-    let has_prefix = !prefix.is_empty();
-    // #67: bound-style values still travel inside generated ObjectScript, so they are
-    // rendered as ObjectScript expressions, not wrapped in hand-written quotes.
-    let method_esc = os_str_expr(&p.method_name);
-    let prefix_esc = os_str_expr(prefix);
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut sql = "SELECT m.parent, m.Origin, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent".to_string();
-    if has_prefix {
-        sql.push_str(" AND m.parent %STARTSWITH ?");
-    }
-    sql.push_str(&format!(
-        " ORDER BY m.parent FETCH FIRST {} ROWS ONLY",
-        limit
-    ));
-    lines.push(format!(r#"Set sql="{}""#, sql));
-    if has_prefix {
-        lines.push(format!(
-            r#"Set rs=##class(%SQL.Statement).%ExecDirect(,sql,{},{})"#,
-            method_esc, prefix_esc
-        ));
-    } else {
-        lines.push(format!(
-            r#"Set rs=##class(%SQL.Statement).%ExecDirect(,sql,"{}")"#,
-            method_esc
-        ));
-    }
-    lines.push(r#"If rs.%SQLCODE<0 { Write "ERROR:"_rs.%Message,! Quit }"#.into());
-    // #164: built by hand with $CHAR(34) and no escaping, so a FormalSpec carrying a `"` —
-    // an ordinary defaulted parameter like `pInput:%RegisteredObject=""` — broke the whole
-    // array. %DynamicArray makes escaping IRIS's problem.
-    lines.push("Set arr=[]".into());
-    lines.push("While rs.%Next() {".into());
-    lines.push(r#"  Do arr.%Push({"class":(rs.parent),"origin":(rs.Origin),"formal_spec":(rs.FormalSpec)})"#.into());
-    lines.push("}".into());
-    lines.push(r#"Write arr.%ToJSON(),!"#.into());
-    let code = lines.join("\n");
+    let code = dynamic_dispatch_code(&p.method_name, prefix, limit);
 
     let output = match iris.execute_via_generator(&code, &namespace, client).await {
         Ok(v) => v,
@@ -374,7 +383,7 @@ pub async fn handle_find_subclass_implementations(
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("Set descList={}", desc_list));
-    lines.push(format!(r#"Set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT m.parent, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent ORDER BY m.parent FETCH FIRST {} ROWS ONLY",{})"#, limit, method_esc));
+    lines.push(format!(r#"Set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT TOP {} m.parent, m.FormalSpec FROM %Dictionary.CompiledMethod m WHERE m.Name = ? AND m.Origin = m.parent ORDER BY m.parent",{})"#, limit, method_esc));
     lines.push(r#"If rs.%SQLCODE<0 { Write "ERROR:"_rs.%Message,! Quit }"#.into());
     // #164: ONE row among 96 good ones — HS.HC.Audit.ConsolidationService, whose FormalSpec
     // is `pInput:%RegisteredObject="",…` — made the hand-built array unparseable and the
@@ -431,6 +440,29 @@ pub async fn handle_find_subclass_implementations(
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod dynamic_dispatch_code_tests {
+    use super::dynamic_dispatch_code;
+
+    /// #487: without a prefix the method name was quoted twice (`""Name""`): <SYNTAX> on every
+    /// call.
+    #[test]
+    fn the_method_name_is_one_string_expression_with_or_without_a_prefix() {
+        let code = dynamic_dispatch_code("OnProcessInput", "", 50);
+        assert!(
+            code.contains(r#"%ExecDirect(,sql,"OnProcessInput")"#),
+            "{code}"
+        );
+        assert!(!code.contains(r#"""OnProcessInput"""#), "{code}");
+        let code = dynamic_dispatch_code("OnProcessInput", "Acme.", 50);
+        assert!(
+            code.contains(r#"%ExecDirect(,sql,"OnProcessInput","Acme.")"#),
+            "{code}"
+        );
+        assert!(code.contains("%STARTSWITH ?"), "{code}");
+    }
+}
 
 #[cfg(test)]
 mod objectscript_escaping_tests {

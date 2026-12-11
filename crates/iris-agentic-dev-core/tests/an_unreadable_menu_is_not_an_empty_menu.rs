@@ -117,7 +117,7 @@ fn assert_refusal(v: &serde_json::Value, what: &str) {
 async fn a_namespace_without_source_control_says_so() {
     let server = MockServer::start().await;
     generator(&server).await;
-    menu_output(&server, "SCMCLASS|\nSCM_NONE").await;
+    menu_output(&server, "SCMCLASS|\nSCMNONE|").await;
     let v = run(&server).await;
     assert_eq!(v["success"], true, "{v}");
     assert_eq!(v["source_control"], "none", "{v}");
@@ -308,12 +308,12 @@ fn the_classification_has_three_outcomes() {
         _ => panic!("an answered empty menu was refused"),
     }
     assert!(matches!(
-        parse_menu_output("SCMCLASS|\nSCM_NONE"),
+        parse_menu_output("SCMCLASS|\nSCMNONE|"),
         MenuRead::NoSourceControl
     ));
     // The marker alone, without the probe's empty class, is not that fact.
     assert!(!matches!(
-        parse_menu_output("SCM_NONE"),
+        parse_menu_output("SCMNONE|"),
         MenuRead::NoSourceControl
     ));
 }

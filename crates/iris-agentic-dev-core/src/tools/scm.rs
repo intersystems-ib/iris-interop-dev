@@ -1407,7 +1407,7 @@ pub enum MenuRead {
 
 /// What `menu_all_items_code` writes, and nothing else, when the namespace has no source-control
 /// class.
-pub const SCM_NONE: &str = "SCM_NONE";
+pub const SCM_NONE: &str = "SCMNONE|";
 
 /// The completion marker `menu_all_items_code` writes last: `SCMMENU|<isErr>|<message>`. Only
 /// output carrying it can be an answer, because `execute_via_generator` returns `Ok("")` for a
