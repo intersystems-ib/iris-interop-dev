@@ -162,6 +162,20 @@ pub fn build_invoke_code(
         "  set tKind=\"status\"\n  \
          set tOk=$SYSTEM.Status.IsOK(tVal)\n  \
          if 'tOk { set tStatusText=$SYSTEM.Status.GetErrorText(tVal) }"
+    } else if !meta.found {
+        // #448: the dictionary missed (a class written in this process reads as absent, #242), so
+        // the declared type is unknown and the value went out raw: an error %Status reached the
+        // caller as `success: true` with its `$List` bytes as the "value". Fall back to the value's
+        // SHAPE — an error %Status is "0 " followed by a valid `$List` (upstream a636694 uses the
+        // same test). Only an ERROR status can be recognised this way: an OK status is "1", which
+        // is also an ordinary string, so it stays a value. The length test excludes a bare "0 ",
+        // because `$ListValid("")` is 1. Every term is parenthesised: ObjectScript evaluates
+        // strictly left to right.
+        "  if (tErr=\"\")&&(tKind=\"value\")&&($length(tVal)>2)&&($extract(tVal,1,2)=\"0 \")&&($listvalid($extract(tVal,3,*))) {\n    \
+         set tKind=\"status\"\n    \
+         set tOk=0\n    \
+         set tStatusText=$SYSTEM.Status.GetErrorText(tVal)\n  \
+         }"
     } else {
         ""
     };
@@ -881,6 +895,42 @@ mod tests {
             !code.contains("''"),
             "stacked NOT operators in generated code: {code}"
         );
+    }
+
+    /// #448: with no dictionary row, an error %Status is recognised by its SHAPE ("0 " + a valid
+    /// `$List`) and decoded; with a row, the declared type decides and the shape test is absent.
+    #[test]
+    fn a_dictionary_miss_falls_back_to_the_error_status_shape() {
+        let miss = MethodMeta::default();
+        let code = build_invoke_code("App.U", "Go", &[], &miss);
+        assert!(
+            code.contains(
+                "if (tErr=\"\")&&(tKind=\"value\")&&($length(tVal)>2)&&($extract(tVal,1,2)=\"0 \")&&($listvalid($extract(tVal,3,*))) {"
+            ),
+            "{code}"
+        );
+        assert!(code.contains("set tOk=0"), "{code}");
+        assert!(
+            code.contains("set tStatusText=$SYSTEM.Status.GetErrorText(tVal)"),
+            "{code}"
+        );
+        if std::env::var("PRINT_448").is_ok() {
+            for m in ["Bad", "Good", "Str"] {
+                println!(
+                    "=====CODE {m}\n{}",
+                    build_invoke_code("Probe.T448.Methods", m, &[], &miss)
+                );
+            }
+        }
+        for rt in ["%Status", "%String"] {
+            let hit = MethodMeta {
+                found: true,
+                return_type: rt.into(),
+                is_class_method: true,
+            };
+            let code = build_invoke_code("App.U", "Go", &[], &hit);
+            assert!(!code.contains("$listvalid"), "{rt}: {code}");
+        }
     }
 
     /// Macro availability depends on the enclosing class's Include list, and the generated
