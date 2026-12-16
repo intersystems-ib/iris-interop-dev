@@ -132,6 +132,28 @@ pub(crate) fn skills_describe_json_code(name: &str) -> String {
     )
 }
 
+/// ObjectScript that writes a JSON array of the `^KBCHUNKS` chunks whose text contains
+/// `query_lower` (ALREADY lowercased), at most `top_k` of them, as `{"file","excerpt"}` objects.
+///
+/// #597: this was the last reader still assembling JSON by concatenation, with
+/// `$translate(x, q_$CHAR(13,10), "   ")` — the form the comment above the `^SKILLS` builders
+/// already records as insufficient. A backslash went through raw, so a stored `C:\temp\new` came
+/// back with a TAB and a newline and `success: true`, and `\q` made the payload unparseable. The
+/// quote-to-space replacement was lossy too. `%DynamicObject` + [`os_json_ascii_emit`] escapes
+/// all of it, as the `^SKILLS` builders do.
+///
+/// #67: the loop's postconditional keeps its own parentheses. ObjectScript has no operator
+/// precedence — `key="" || count>=N` groups as `((key="")||count)>=N`, which is false on the
+/// terminating pass, so the loop read `^KBCHUNKS("")` and died with <SUBSCRIPT>.
+pub(crate) fn kb_recall_json_code(query_lower: &str, top_k: usize) -> String {
+    format!(
+        r#"set arr=[] set key="" set count=0 for {{ set key=$order(^KBCHUNKS(key)) quit:((key="")||(count>={top_k}))  set data=$get(^KBCHUNKS(key)) if $find($zconvert(data,"L"),{q})>0 {{ do arr.%Push({{"file":(key),"excerpt":($extract(data,1,200))}}) set count=count+1 }} }} {emit}"#,
+        q = os_str_expr(query_lower),
+        top_k = top_k,
+        emit = os_json_ascii_emit("arr")
+    )
+}
+
 /// Why a `^SKILLS` read produced no data. #119: collapsing these two into "return an
 /// empty list" is the bug — a caller cannot tell a broken payload from an empty registry,
 /// and both look identical to "IRIS unreachable".
@@ -803,16 +825,7 @@ pub async fn handle_kb(
         "recall" => {
             let query = p.query.as_deref().unwrap_or("").to_lowercase();
             let top_k = p.top_k;
-            // Bug 9: use separator variable so empty results yield "[]" not "]".
-            // #67: the loop's postconditional needs its own parentheses. ObjectScript has no
-            // operator precedence — `key="" || count>=N` groups as `((key="")||count)>=N`,
-            // which is false on the terminating pass, so the loop read ^KBCHUNKS("") and died
-            // with <SUBSCRIPT>. Every recall answered [] because the error was swallowed.
-            let code = format!(
-                "set q=$CHAR(34) set key=\"\" set out=\"[\" set sep=\"\" set count=0 for {{ set key=$order(^KBCHUNKS(key)) quit:((key=\"\")||(count>={top_k}))  set data=$get(^KBCHUNKS(key)) if $find($zconvert(data,\"L\"),{query})>0 {{ set out=out_sep_\"{{\"_q_\"file\"_q_\":\"_q_$translate(key,q_$CHAR(13,10),\"   \")_q_\",\"_q_\"excerpt\"_q_\":\"_q_$translate($extract(data,1,200),q_$CHAR(13,10),\"   \")_q_\"}}\" set sep=\",\" set count=count+1 }} }} set out=out_\"]\" write out",
-                query = os_str_expr(&query),
-                top_k = top_k,
-            );
+            let code = kb_recall_json_code(&query, top_k);
             // #491: a failed read and a genuine zero-hit recall were the same
             // `results: []`. Only a JSON ARRAY is an answer; `[]` is a real "no hits".
             let raw = match xecute(iris, client, &code, &ns).await {
@@ -1718,5 +1731,41 @@ mod agent_stats_shape_tests {
         assert!(v.get("status").is_none(), "no \"ok\" on a failure: {v}");
         assert_eq!(v["namespace"], "APP", "{v}");
         assert_eq!(v["source"], "^SKILLS", "{v}");
+    }
+}
+
+#[cfg(test)]
+mod kb_recall_json_tests {
+    use super::kb_recall_json_code;
+
+    /// #597: the recall reader builds its JSON with `%DynamicObject`, never by concatenation
+    /// through `$translate(x, q_$CHAR(13,10), "   ")`, which let a backslash through raw.
+    #[test]
+    fn recall_code_builds_json_with_dynamic_objects() {
+        let code = kb_recall_json_code("hl7", 5);
+        assert!(
+            code.contains(r#"do arr.%Push({"file":(key),"excerpt":($extract(data,1,200))})"#),
+            "{code}"
+        );
+        assert!(code.contains("%ToJSON(st)"), "{code}");
+        assert!(!code.contains("$translate"), "{code}");
+        assert!(!code.contains("out_sep_"), "{code}");
+    }
+
+    /// #67 kept: the postconditional is parenthesised as a whole, and `top_k` reaches it.
+    #[test]
+    fn recall_code_keeps_the_parenthesised_loop_guard() {
+        let code = kb_recall_json_code("x", 7);
+        assert!(code.contains(r#"quit:((key="")||(count>=7))"#), "{code}");
+    }
+
+    /// The query is spliced through `os_str_expr`: a quote is doubled, never backslashed, and the
+    /// code stays on one line.
+    #[test]
+    fn recall_code_splices_the_query_safely() {
+        let code = kb_recall_json_code("say \"hi\"\nthere", 5);
+        assert!(code.contains(r#""say ""hi"""#), "{code}");
+        assert!(code.contains("$CHAR(10)"), "{code}");
+        assert_eq!(code.lines().count(), 1, "{code}");
     }
 }
