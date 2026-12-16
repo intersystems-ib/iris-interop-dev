@@ -9366,7 +9366,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, objectscript_workspace (the OBJECTSCRIPT_WORKSPACE this server sees, or null), scm_mode (files, or ccr when IRIS_INTEROP_SCM or .claude/iis-scm says so: iris_doc put is then checked against the version this session read) and scm_mode_warning (a setting that is not a mode), iris_version, write_tools_enabled, write_gate_latched."
+        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, password_defaulted (true when no password was configured and the default _SYSTEM/SYS was used; credentials_warning then says so), connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, objectscript_workspace (the OBJECTSCRIPT_WORKSPACE this server sees, or null), scm_mode (files, or ccr when IRIS_INTEROP_SCM or .claude/iis-scm says so: iris_doc put is then checked against the version this session read) and scm_mode_warning (a setting that is not a mode), iris_version, write_tools_enabled, write_gate_latched."
     )]
     async fn check_config(
         &self,
@@ -9473,9 +9473,12 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             (None, Some(false)) => Some(false),
             (None, _) => None,
         };
+        let password_defaulted = conn.iris.as_ref().map(|i| i.password_defaulted);
         let mut response = serde_json::json!({
             "connected": conn.iris.is_some() && usable != Some(false),
             "auth_ok": auth_ok,
+            // #582: null when there is no connection to say anything about.
+            "password_defaulted": password_defaulted,
             "probe_status": probe_status,
             "connection_source": connection_source,
             "host": host,
@@ -9504,6 +9507,10 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             "mcp_version": SERVER_VERSION,
             "toolset": self.toolset.as_str(),
         });
+
+        if let Some(w) = password_default_warning(password_defaulted == Some(true), probe_status) {
+            response["credentials_warning"] = serde_json::Value::String(w);
+        }
 
         if let Some(ref err) = conn.config_parse_error {
             response["config_parse_error"] = serde_json::Value::String(err.clone());
@@ -11923,6 +11930,26 @@ Methods:
 // authoritative, including the write gate at ~line 2568 that is supposed to keep
 // iris_credential_manage / iris_production_item away from a Live instance.
 // `toolset_pruning_is_enforced_at_dispatch` in tests/unit/test_toolset.rs guards this.
+/// #582: what `check_config` says when the connection's password is the built-in `SYS` because
+/// nothing configured one, or `None` when it is not. A rejected default gets its own wording: the
+/// 401 is then not "the configured password is wrong", there is no configured password at all.
+pub fn password_default_warning(defaulted: bool, probe_status: Option<u16>) -> Option<String> {
+    if !defaulted {
+        return None;
+    }
+    const SET_IT: &str = "set IRIS_PASSWORD, or `password` in .iris-agentic-dev.toml";
+    Some(match probe_status {
+        Some(401) => format!(
+            "No password is configured, so the default _SYSTEM/SYS was tried, and IRIS rejected \
+             it — {SET_IT}."
+        ),
+        _ => format!(
+            "No password is configured: this connection uses the default _SYSTEM/SYS, which only \
+             works where the instance still has it — {SET_IT} to choose the credentials."
+        ),
+    })
+}
+
 /// This build's version as `check_config` (`mcp_version`) and the `initialize` serverInfo report it.
 ///
 /// #510: `CARGO_PKG_VERSION`, plus `+<git describe --tags --always --dirty>` unless the build sits,
@@ -20907,6 +20934,43 @@ mod http_status_answer_tests {
             let v = payload(&tools.check_config(Parameters(NoParams {})).await.unwrap());
             assert_eq!(v["connected"], true, "{v}");
             assert_eq!(v["auth_ok"], serde_json::Value::Null, "{v}");
+        });
+    }
+
+    /// #582: a rejected DEFAULT password is reported as no password configured, not as a wrong
+    /// one; the same 401 on a configured password carries no such warning (the control).
+    #[test]
+    fn check_config_says_when_the_password_was_defaulted() {
+        rt().block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/api/atelier/$"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            for defaulted in [true, false] {
+                let mut conn = IrisConnection::new(
+                    server.uri(),
+                    "APP",
+                    "_SYSTEM",
+                    "SYS",
+                    DiscoverySource::EnvVar,
+                );
+                conn.password_defaulted = defaulted;
+                conn.probe().await;
+                let tools = IrisTools::new_with_toolset(Some(conn), Toolset::Interop).unwrap();
+                let v = payload(&tools.check_config(Parameters(NoParams {})).await.unwrap());
+                assert_eq!(v["auth_ok"], false, "{v}");
+                assert_eq!(v["password_defaulted"], defaulted, "{v}");
+                if defaulted {
+                    let w = v["credentials_warning"].as_str().unwrap_or_default();
+                    assert!(w.contains("No password is configured"), "{v}");
+                    assert!(w.contains("rejected"), "{v}");
+                    assert!(w.contains("IRIS_PASSWORD"), "{v}");
+                } else {
+                    assert!(v.get("credentials_warning").is_none(), "{v}");
+                }
+            }
         });
     }
 

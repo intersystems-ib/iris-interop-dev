@@ -202,7 +202,33 @@ pub async fn probe_atelier(
 }
 
 /// Full discovery cascade. Returns `IrisDiscovery` — infallible.
+///
+/// #582: a connection found by a step that reads `IRIS_PASSWORD` is marked
+/// `password_defaulted` when that variable is unset, because each of those steps then used `SYS`.
+/// An explicit connection is never marked (`--host` refuses a missing password), and neither is
+/// one from VS Code settings, whose reader reports an absent password instead of replacing it.
 pub async fn discover_iris(explicit: Option<IrisConnection>) -> IrisDiscovery {
+    let was_explicit = explicit.is_some();
+    let mut found = discover_iris_cascade(explicit).await;
+    if let IrisDiscovery::Found(ref mut conn) = found {
+        conn.password_defaulted = !was_explicit
+            && password_was_defaulted(&conn.source, std::env::var_os("IRIS_PASSWORD").is_some());
+    }
+    found
+}
+
+/// Whether a connection discovered from `source` carries the built-in `SYS` password, given
+/// whether `IRIS_PASSWORD` was set. A pure function so the rule is testable without a cascade.
+pub fn password_was_defaulted(source: &DiscoverySource, env_password_set: bool) -> bool {
+    match source {
+        DiscoverySource::EnvVar
+        | DiscoverySource::Docker { .. }
+        | DiscoverySource::LocalhostScan { .. } => !env_password_set,
+        DiscoverySource::VsCodeSettings | DiscoverySource::ExplicitFlag => false,
+    }
+}
+
+async fn discover_iris_cascade(explicit: Option<IrisConnection>) -> IrisDiscovery {
     // 1. Explicit wins immediately — but probe for version + Atelier API level first
     if let Some(mut conn) = explicit {
         conn.probe().await;
