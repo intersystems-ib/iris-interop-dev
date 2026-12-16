@@ -123,12 +123,14 @@ jobs:
       - name: install cargo-zigbuild
         if: matrix.zig
         run: cargo install cargo-zigbuild
+      # #510: --locked, because a build that rewrites Cargo.lock leaves the tree dirty, and a dirty
+      # tree gives the binary a `+…-dirty` build suffix in check_config's mcp_version.
       - name: build (release)
         if: ${{ !matrix.zig }}
-        run: cargo build --release -p iris-agentic-dev --target ${{ matrix.target }}
+        run: cargo build --release --locked -p iris-agentic-dev --target ${{ matrix.target }}
       - name: build (release, zigbuild)
         if: ${{ matrix.zig }}
-        run: cargo zigbuild --release -p iris-agentic-dev --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p iris-agentic-dev --target ${{ matrix.target }}
       - name: stage binary
         shell: bash
         run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"
@@ -173,6 +175,25 @@ jobs:
           echo "binary=$bin_version, Cargo.toml=$cargo_version"
           if [ "$bin_version" != "$cargo_version" ]; then
             echo "::error::built binary reports $bin_version but Cargo.toml says $cargo_version — refusing to release"
+            exit 1
+          fi
+      # #510: build.rs appends `+<git describe>` to check_config's mcp_version unless the build sits,
+      # clean, on the tag for Cargo.toml's version. A release asset must carry no suffix. A run that
+      # is NOT on a tag (workflow_dispatch from a branch) must carry one: that is the control proving
+      # this grep can find the suffix at all, so a silent zero cannot pass for a clean release.
+      - name: "guard: build suffix only off a release tag"
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if grep -aqF "${cargo_version}+" "${{ matrix.asset }}"; then has=1; else has=0; fi
+          echo "ref=$GITHUB_REF suffix_present=$has"
+          if [[ "$GITHUB_REF" == refs/tags/* && $has == 1 ]]; then
+            found=$(grep -aoE "${cargo_version}[+][0-9A-Za-z.-]+" "${{ matrix.asset }}" | head -1 | cut -c1-80)
+            echo "::error::release asset embeds a build suffix ($found) — the tag checkout was dirty or did not carry the tag"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != refs/tags/* && $has == 0 ]]; then
+            echo "::error::a non-tag build embeds no build suffix, so this guard cannot see one"
             exit 1
           fi
       - uses: actions/upload-artifact@v7

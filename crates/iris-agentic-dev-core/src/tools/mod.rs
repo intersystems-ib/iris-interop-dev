@@ -9500,7 +9500,8 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             "config_watch_path": config_watcher_path,
             // The MCP server's OWN version + active toolset, so the loaded build can be validated
             // from a tool call (the serverInfo version shown by Claude Code's /mcp is the same value).
-            "mcp_version": env!("CARGO_PKG_VERSION"),
+            // #510: with `+<git describe>` on any build that is not a clean release-tag build.
+            "mcp_version": SERVER_VERSION,
             "toolset": self.toolset.as_str(),
         });
 
@@ -11922,6 +11923,16 @@ Methods:
 // authoritative, including the write gate at ~line 2568 that is supposed to keep
 // iris_credential_manage / iris_production_item away from a Live instance.
 // `toolset_pruning_is_enforced_at_dispatch` in tests/unit/test_toolset.rs guards this.
+/// This build's version as `check_config` (`mcp_version`) and the `initialize` serverInfo report it.
+///
+/// #510: `CARGO_PKG_VERSION`, plus `+<git describe --tags --always --dirty>` unless the build sits,
+/// clean, on the release tag for that version (build.rs). Before this, a locally built or stale
+/// binary reported exactly what the release does.
+pub const SERVER_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    env!("IRIS_INTEROP_DEV_BUILD_SUFFIX")
+);
+
 /// The `instructions` this server sends in its `initialize` result.
 ///
 /// #495: this was one line naming the server, so a client without the iris-interop-skills plugin
@@ -11946,7 +11957,7 @@ impl ServerHandler for IrisTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "iris-interop-dev".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
+                SERVER_VERSION.to_string(),
             ))
             .with_instructions(SERVER_INSTRUCTIONS.to_string())
     }

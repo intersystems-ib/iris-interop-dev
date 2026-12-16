@@ -252,3 +252,23 @@ fn the_instruction_extractor_finds_tool_names() {
         instruction_tool_names("use iris_doc(mode=put) then iris_nosuch_tool, see check_config.");
     assert_eq!(names, ["check_config", "iris_doc", "iris_nosuch_tool"]);
 }
+
+/// #510: the reported version is the Cargo version, alone or followed by a `+<git describe>`
+/// suffix. A test build is never a clean release-tag build unless HEAD is that tag, so the suffix
+/// is checked for SHAPE, not presence.
+#[test]
+fn server_version_is_the_cargo_version_plus_an_optional_build_suffix() {
+    use iris_agentic_dev_core::tools::SERVER_VERSION;
+    use rmcp::ServerHandler;
+
+    let pkg = env!("CARGO_PKG_VERSION");
+    let rest = SERVER_VERSION
+        .strip_prefix(pkg)
+        .unwrap_or_else(|| panic!("{SERVER_VERSION} does not start with {pkg}"));
+    assert!(
+        rest.is_empty() || (rest.starts_with('+') && rest.len() > 1 && !rest.contains(' ')),
+        "suffix {rest:?} is not `+<describe>`"
+    );
+    let t = IrisTools::new_with_toolset(None, Toolset::Interop).expect("IrisTools");
+    assert_eq!(t.get_info().server_info.version, SERVER_VERSION);
+}
