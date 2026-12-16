@@ -2094,16 +2094,19 @@ pub struct IntrospectParams {
     /// has 451 methods of which 70 are its own.
     #[serde(default)]
     pub include_inherited: bool,
-    /// #430: return only members whose name matches — `Get*` (prefix), `*Stored` (suffix),
+    // #430. (#493: a `///` that starts with `#` becomes a schemars `title` — keep refs in `//`.)
+    /// Return only members whose name matches — `Get*` (prefix), `*Stored` (suffix),
     /// `*Settings*` or a bare substring. ONE pattern per call. `%` and `_` are matched
     /// literally, which matters here because IRIS member names contain them (`%OnNew`).
     #[serde(default)]
     pub members: Option<String>,
-    /// #430: which kinds to read — `methods`, `properties`, or `both` (default). The kind you
+    // #430
+    /// Which kinds to read — `methods`, `properties`, or `both` (default). The kind you
     /// leave out costs no query at all.
     #[serde(default)]
     pub kind: Option<String>,
-    /// #430: cap the members returned PER KIND. The response carries `truncated` and the
+    // #430
+    /// Cap the members returned PER KIND. The response carries `truncated` and the
     /// matched totals, so a cap is never silent.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -2921,7 +2924,8 @@ pub struct QueryParams {
     /// cells are shortened and carry a marker in the value itself.
     #[serde(default)]
     pub limit: Option<usize>,
-    /// #24/057: `rows` (default), `count`, or `explain`. `count` returns how many rows the statement
+    // #24/057. (#493: a `///` that starts with `#` becomes a schemars `title` — keep refs in `//`.)
+    /// `rows` (default), `count`, or `explain`. `count` returns how many rows the statement
     /// would produce without transferring them; `explain` returns the query plan and its cost without
     /// running it. There is deliberately no `write` mode — `force` is the one write path, and it is
     /// already the one the write gate knows about.
@@ -9496,7 +9500,8 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             "config_watch_path": config_watcher_path,
             // The MCP server's OWN version + active toolset, so the loaded build can be validated
             // from a tool call (the serverInfo version shown by Claude Code's /mcp is the same value).
-            "mcp_version": env!("CARGO_PKG_VERSION"),
+            // #510: with `+<git describe>` on any build that is not a clean release-tag build.
+            "mcp_version": SERVER_VERSION,
             "toolset": self.toolset.as_str(),
         });
 
@@ -11918,18 +11923,43 @@ Methods:
 // authoritative, including the write gate at ~line 2568 that is supposed to keep
 // iris_credential_manage / iris_production_item away from a Live instance.
 // `toolset_pruning_is_enforced_at_dispatch` in tests/unit/test_toolset.rs guards this.
+/// This build's version as `check_config` (`mcp_version`) and the `initialize` serverInfo report it.
+///
+/// #510: `CARGO_PKG_VERSION`, plus `+<git describe --tags --always --dirty>` unless the build sits,
+/// clean, on the release tag for that version (build.rs). Before this, a locally built or stale
+/// binary reported exactly what the release does.
+pub const SERVER_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    env!("IRIS_INTEROP_DEV_BUILD_SUFFIX")
+);
+
+/// The `instructions` this server sends in its `initialize` result.
+///
+/// #495: this was one line naming the server, so a client without the iris-interop-skills plugin
+/// (Cursor, Codex — #73) started with no orientation at all. It is sent on every session, so it
+/// stays short and carries only what a client gets wrong without it.
+///
+/// Written for THIS fork, not copied from upstream, whose text says `iris_compile` "never reads
+/// local files". Here it does: `iris_compile(target=<path>)` uploads the file first (the
+/// `is_local_path` branch of `iris_compile`). What it does not do is read the local copy of a
+/// document it is given by NAME, and that is the case the first bullet is about.
+///
+/// Every tool it names must be one the `interop` profile serves —
+/// `server_instructions_name_only_served_tools` in tests/advertised_text_is_clean.rs checks it.
+pub const SERVER_INSTRUCTIONS: &str = "iris-interop-dev: MCP tools for InterSystems IRIS Interoperability development.
+- Writing and compiling happen on the IRIS server. iris_compile given a document NAME compiles the source IRIS already stores, not your local copy: after editing a local .cls/.mac/.inc file, push it with iris_doc(mode=\"put\", content=..., compile=true), and add test=<test class> to run that class's %UnitTest suite in the same call.
+- For production state use iris_production (status, start, stop, update) and iris_interop_query (logs, queues, messages, trace), not hand-written Ens.Director calls or SQL over Ens.MessageHeader.
+- namespace defaults to the connection's namespace; pass it explicitly when the production lives in another one. check_config reports the namespace, and why a connection or login failed.";
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for IrisTools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "iris-interop-dev".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
+                SERVER_VERSION.to_string(),
             ))
-            .with_instructions(
-                "iris-interop-dev: streamlined MCP tools for IRIS Interoperability development."
-                    .to_string(),
-            )
+            .with_instructions(SERVER_INSTRUCTIONS.to_string())
     }
 
     /// Override call_tool ONLY to replace rmcp's bare `tool not found` with a message

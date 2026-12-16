@@ -126,13 +126,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          source-map program",
     ),
     (
-        "skills_tools.rs",
-        "^KBCHUNKS",
-        "generated ObjectScript: the three spaces are the REPLACEMENT set of \
-         $translate(key,q_$CHAR(13,10),\"   \") — three characters in, three out, so collapsing them \
-         would change the mapping rather than tidy it",
-    ),
-    (
         "line_edit.rs",
         "line numbers are stale",
         "deliberate column alignment the caller is meant to read: `found:    ` is padded to line up \
