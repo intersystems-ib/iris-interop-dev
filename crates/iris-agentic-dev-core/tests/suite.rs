@@ -39,6 +39,7 @@ mod rust_source_scan;
 
 mod a_bounded_answer_reports_what_it_withheld;
 mod a_continuation_prompt_is_not_output;
+mod a_defaulted_password_is_reported;
 mod a_generator_failure_is_not_a_short_answer;
 mod a_lean_payload_still_says_what_it_dropped;
 mod a_line_edit_reads_back_what_iris_stored;

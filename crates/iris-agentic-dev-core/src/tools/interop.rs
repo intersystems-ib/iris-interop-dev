@@ -5636,6 +5636,7 @@ mod tests {
             system_mode: crate::iris::connection::SystemMode::Development,
             probe_status: None,
             probe_reached: None,
+            password_defaulted: false,
         }
     }
 

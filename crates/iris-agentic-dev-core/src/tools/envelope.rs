@@ -357,8 +357,9 @@ fn builtin_hint(code: &str, msg: &str) -> Option<String> {
             "IRIS answered on the configured host and port and rejected the credentials \
              (HTTP 401) — the host and port are fine. Check IRIS_USERNAME / IRIS_PASSWORD; \
              call check_config to see which host, port, namespace and user this server is \
-             actually using. On a community container started without IRIS_PASSWORD, basic \
-             auth is disabled entirely — restart it with -e IRIS_PASSWORD=... . A user \
+             actually using; if it reports password_defaulted: true, no password was \
+             configured and the default SYS was tried. On a community container started without \
+             IRIS_PASSWORD, basic auth is disabled entirely — restart it with -e IRIS_PASSWORD=... . A user \
              lacking the %Development resource on /api/atelier can also surface here on some \
              web-application configurations."
                 .into(),

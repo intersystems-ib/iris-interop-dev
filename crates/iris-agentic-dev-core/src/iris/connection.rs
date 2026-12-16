@@ -666,6 +666,14 @@ pub struct IrisConnection {
     /// `check_config` needs those apart to answer `connected` honestly without turning
     /// "never asked" into a claim.
     pub probe_reached: Option<bool>,
+    /// #582: `true` when this connection's password is the built-in `SYS`, because nothing gave
+    /// one: the discovery steps that read `IRIS_PASSWORD` (env vars, `IRIS_CONTAINER`, the Docker
+    /// and localhost scans) fall back to `SYS` when it is unset. `check_config` reports it, so a
+    /// connection that works only because the instance happens to use the default, and a 401 on a
+    /// file or environment that never named a password, both say so. Set by
+    /// [`crate::iris::discovery::discover_iris`]; `false` everywhere else, because the config file,
+    /// `--host` and the VS Code reader refuse a missing password instead of defaulting (#584, #189).
+    pub password_defaulted: bool,
 }
 
 /// T011: Manual Debug implementation — never prints the password.
@@ -756,6 +764,7 @@ impl IrisConnection {
             system_mode: SystemMode::Unknown,
             probe_status: None,
             probe_reached: None,
+            password_defaulted: false,
         }
     }
 
