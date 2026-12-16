@@ -201,8 +201,98 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
+  # #513: a CycloneDX SBOM of the binary crate, published with every release, so a reviewer
+  # deploying against an instance with patient data can see every crate inside the binary.
+  #
+  # `--target all`, because one SBOM describes all the assets: the default is the HOST target, and
+  # made on this Linux runner it leaves out every Windows-only crate inside the .exe (measured on
+  # v0.32.0). A reader takes a crate's absence from an SBOM to mean "not in the binary", so that
+  # omission would be a failure reported as a negative fact. scripts/verify-sbom.sh checks the
+  # result against `cargo tree` (completeness) and Cargo.lock (nothing invented).
+  #
+  # Runs on workflow_dispatch too, like the build, so a branch can prove the SBOM before a tag.
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked --version 0.5.9
+      - name: generate the SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          cargo cyclonedx -q --manifest-path crates/iris-agentic-dev-bin/Cargo.toml \
+            --format json --spec-version 1.5 --target all --override-filename sbom
+          # The release binaries are built --locked. An SBOM made after Cargo.lock moved would
+          # describe dependencies no asset contains.
+          if ! git diff --quiet -- Cargo.lock; then
+            echo "::error::generating the SBOM changed Cargo.lock, so it does not describe the locked build"
+            exit 1
+          fi
+          cp crates/iris-agentic-dev-bin/sbom.json "iris-interop-dev-${cargo_version}.cdx.json"
+      - name: "guard: the SBOM lists every crate in the binary, and only locked ones"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          cargo tree --locked -p iris-agentic-dev --target all -e normal,build --prefix none --format '{p}' \
+            | awk '{print $1"@"$2}' | sed 's/@v/@/' | sort -u > expected-crates.txt
+          bash scripts/verify-sbom.sh "iris-interop-dev-${cargo_version}.cdx.json" \
+            iris-agentic-dev "$cargo_version" expected-crates.txt Cargo.lock
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: iris-interop-dev-*.cdx.json
+          if-no-files-found: error
+
+  # #513: SHA256SUMS over every file the release publishes (the binaries and the SBOM), so a
+  # download can be checked against what CI built. It sits beside the files it describes, so it
+  # catches a corrupted or swapped download, NOT someone able to replace release assets: they could
+  # replace this file too. Signed build provenance would cover that, and is not done here.
+  #
+  # A job of its own, not a step of `release`, so that workflow_dispatch exercises it: `release`
+  # runs only on a tag.
+  checksums:
+    needs: [build, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: write SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Written outside dist and moved in, so the file never hashes itself.
+          (cd dist && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs -r sha256sum --) > SHA256SUMS
+          mv SHA256SUMS dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          bash scripts/verify-checksums.sh dist
+      # The check above passing is only evidence if, on these runners and these files, it can fail.
+      - name: "guard: a changed asset fails the checksum check"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -r dist tampered
+          first=$(find tampered -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort | head -1)
+          printf x >> "tampered/$first"
+          if bash scripts/verify-checksums.sh tampered; then
+            echo "::error::a changed $first passed the checksum check, so that check proves nothing"
+            exit 1
+          fi
+          echo "a changed $first was caught"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, sbom, checksums]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -250,6 +340,21 @@ jobs:
             claude mcp add --scope user iris-interop-dev --env IRIS_HOST=localhost --env IRIS_WEB_PORT=80 --env IRIS_WEB_PREFIX=irishealth --env IRIS_USERNAME=_SYSTEM --env IRIS_PASSWORD=SYS --env IRIS_NAMESPACE=USER -- C:/iris-interop-dev/iris-interop-dev.exe mcp
             ```
             Tool names are identical to iris-agentic-dev, so the iris-interop-skills work unchanged.
+
+            **Verify a download.** `SHA256SUMS` lists the SHA-256 of every file in this release. In the
+            folder holding the downloaded file and `SHA256SUMS`:
+            - Linux: `sha256sum -c SHA256SUMS --ignore-missing`
+            - macOS: `shasum -a 256 -c SHA256SUMS --ignore-missing`
+            - Windows (PowerShell): `(Get-FileHash .\iris-interop-dev-windows-x64.exe).Hash.ToLower()`,
+              then compare it with that file's line in `SHA256SUMS`.
+
+            **SBOM.** `iris-interop-dev-<version>.cdx.json` is a CycloneDX 1.5 bill of materials listing
+            every Rust crate in the binary, for all platforms.
+
+      # #513: the downloaded files must be the bytes SHA256SUMS describes. The `checksums` job wrote it
+      # over its own download of the same artifacts; checking again here ties it to what is uploaded.
+      - name: "guard: SHA256SUMS matches the files about to be published"
+        run: bash scripts/verify-checksums.sh dist
 
       # #224: one asset at a time. `--clobber` so a retry of a partially-published release is
       # idempotent rather than a "already exists" failure.
