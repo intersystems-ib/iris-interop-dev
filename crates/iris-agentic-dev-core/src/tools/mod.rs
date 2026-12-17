@@ -13,7 +13,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// #391: `iris_execute`'s DOCKER_REQUIRED text, with the HTTP leg's error as a PARAMETER.
@@ -4332,6 +4332,31 @@ fn apply_redirect_hint(resp: &mut serde_json::Value, redirect_hint: Option<&'sta
     }
 }
 
+/// #625: [`apply_redirect_hint`] for a call that SUCCEEDED. A hint that
+/// [`sql_lint::is_once_per_session_on_success`] names is written only the first time in the session
+/// (`shown` lives on `IrisTools`, one per MCP process, which is one per client session over stdio),
+/// and is recorded as shown only when it was actually WRITTEN: a slot already taken by a more specific
+/// hint must not use up the one showing. Failure paths keep calling [`apply_redirect_hint`] and show
+/// the hint every time.
+fn apply_success_redirect_hint(
+    resp: &mut serde_json::Value,
+    redirect_hint: Option<&'static str>,
+    shown: &std::sync::Mutex<HashSet<&'static str>>,
+) {
+    let Some(h) = redirect_hint else { return };
+    if resp.get("hint").is_some() {
+        return;
+    }
+    if sql_lint::is_once_per_session_on_success(h) {
+        // A poisoned lock still holds a valid set; recover it rather than repeat the hint forever.
+        let mut seen = shown.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.insert(h) {
+            return;
+        }
+    }
+    resp["hint"] = serde_json::Value::String(h.into());
+}
+
 /// Is this class an interoperability host, and which kind (#182)?
 ///
 /// Read from `%Dictionary.CompiledClass.PrimarySuper`, which carries the whole resolved
@@ -5462,6 +5487,8 @@ pub struct IrisTools {
     /// and retry, which was reproducible on 0.13.0. Reopening now needs a restart, where an
     /// operator is present.
     write_gate_latched: Arc<std::sync::atomic::AtomicBool>,
+    /// #625: the once-per-session redirect hints already shown on a successful `iris_execute`.
+    shown_success_hints: Arc<std::sync::Mutex<HashSet<&'static str>>>,
     /// The PRUNED router. Both `list_tools` and `call_tool` read this one — see the
     /// `#[tool_handler(router = ...)]` note on the ServerHandler impl.
     tool_router: ToolRouter<IrisTools>,
@@ -6312,6 +6339,7 @@ impl IrisTools {
             metadata_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             toolset,
             write_gate_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shown_success_hints: Arc::new(std::sync::Mutex::new(HashSet::new())),
             tool_router: router,
         })
     }
@@ -8522,7 +8550,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     apply_redirect_hint(&mut resp, redirect_hint);
                     return envelope::fail_with("IRIS_RUNTIME_ERROR", abort, resp);
                 }
-                apply_redirect_hint(&mut resp, redirect_hint);
+                apply_success_redirect_hint(&mut resp, redirect_hint, &self.shown_success_hints);
                 return ok_json(resp);
             }
             Ok(Err(e)) => {
@@ -8707,10 +8735,12 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 // ordering bug never existed on this path — routing it through the helper
                 // is behaviour-identical and makes the invariant uniform: `redirect_hint`
                 // reaches the envelope through ONE writer that yields to an occupied slot.
-                apply_redirect_hint(&mut resp, redirect_hint);
                 if let Some(abort) = abort {
+                    apply_redirect_hint(&mut resp, redirect_hint);
                     return envelope::fail_with("IRIS_RUNTIME_ERROR", abort, resp);
                 }
+                // #625: a success shows a once-per-session hint only the first time.
+                apply_success_redirect_hint(&mut resp, redirect_hint, &self.shown_success_hints);
                 ok_json(resp)
             }
         }
@@ -15446,6 +15476,66 @@ mod string_list_arg_tests {
 #[cfg(test)]
 mod redirect_hint_precedence_tests {
     use super::*;
+
+    fn fresh() -> std::sync::Mutex<HashSet<&'static str>> {
+        std::sync::Mutex::new(HashSet::new())
+    }
+
+    /// #625: the two gated hints appear on the first success of a session and not after.
+    #[test]
+    fn a_gated_hint_shows_on_the_first_success_only() {
+        for h in [
+            sql_lint::DICTIONARY_REDIRECT_HINT,
+            sql_lint::SQL_READ_REDIRECT_HINT,
+        ] {
+            let shown = fresh();
+            let mut first = serde_json::json!({"output": "ok"});
+            apply_success_redirect_hint(&mut first, Some(h), &shown);
+            assert_eq!(first["hint"], h);
+            let mut second = serde_json::json!({"output": "ok"});
+            apply_success_redirect_hint(&mut second, Some(h), &shown);
+            assert!(second.get("hint").is_none(), "{second}");
+        }
+    }
+
+    /// On a FAILURE the hint is always shown, even after a success used up its one showing: that is
+    /// when it can explain something.
+    #[test]
+    fn a_failure_still_shows_a_hint_already_shown_on_success() {
+        let shown = fresh();
+        let h = sql_lint::SQL_READ_REDIRECT_HINT;
+        apply_success_redirect_hint(&mut serde_json::json!({}), Some(h), &shown);
+        let mut failed = serde_json::json!({"error": "ERROR: <SYNTAX>errdone+2^%qaqqt"});
+        apply_redirect_hint(&mut failed, Some(h));
+        assert_eq!(failed["hint"], h);
+    }
+
+    /// A slot already taken by a more specific hint does not use up the one showing.
+    #[test]
+    fn a_hint_that_lost_the_slot_is_not_counted_as_shown() {
+        let shown = fresh();
+        let h = sql_lint::DICTIONARY_REDIRECT_HINT;
+        let mut taken = serde_json::json!({"hint": "something more specific"});
+        apply_success_redirect_hint(&mut taken, Some(h), &shown);
+        assert_eq!(taken["hint"], "something more specific");
+        let mut next = serde_json::json!({});
+        apply_success_redirect_hint(&mut next, Some(h), &shown);
+        assert_eq!(next["hint"], h, "still owed its first showing: {next}");
+    }
+
+    /// Hints the owner did not name keep appearing on every success.
+    #[test]
+    fn an_ungated_redirect_repeats_on_every_success() {
+        let shown = fresh();
+        let h = sql_lint::execute_redirect_hint("do $SYSTEM.OBJ.Load(\"/tmp/x.cls\",\"ck\")")
+            .expect("control: the load-from-file arm fires");
+        assert!(!sql_lint::is_once_per_session_on_success(h));
+        for _ in 0..3 {
+            let mut r = serde_json::json!({});
+            apply_success_redirect_hint(&mut r, Some(h), &shown);
+            assert_eq!(r["hint"], h);
+        }
+    }
 
     /// #185: `iris_execute` carries at most ONE `hint`, first-writer-wins. The static
     /// redirect used to be written BEFORE enrich_abort, so a code text that merely
@@ -22930,6 +23020,55 @@ mod reported_error_routing_tests {
     /// script printed before it. The ungated arm claimed the first-writer-wins slot and told the
     /// caller the call "returned NOTHING" with that prefix sitting in `output` beside it, while
     /// the sentence naming the failing line was dropped.
+    /// #625, through the real handler: a successful `iris_execute` whose code reads `%Dictionary`
+    /// gets the redirect ONCE per session. The same `IrisTools` (one per MCP session) answers the
+    /// second call without it; a NEW session shows it again, which is the control that the second
+    /// call's silence comes from the session record and not from the code no longer matching.
+    #[test]
+    fn a_success_shows_the_dictionary_redirect_once_per_session() {
+        rt().block_on(async {
+            let ok_body = || {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": [], "summary": ""},
+                    "result": {"content": [{"result": "3"}]}
+                }))
+            };
+            let server = atelier(clean_compile(), ok_body()).await;
+            let code = "&sql(SELECT COUNT(*) INTO :n FROM %Dictionary.ClassDefinition) write n";
+            let session = tools_for(&server);
+            let mut hints = Vec::new();
+            for _ in 0..2 {
+                let r = session
+                    .iris_execute(Parameters(
+                        serde_json::from_value(
+                            serde_json::json!({"code": code, "namespace": "APP"}),
+                        )
+                        .unwrap(),
+                    ))
+                    .await
+                    .expect("the tool must answer");
+                let v = payload(&r);
+                assert_eq!(v["success"], true, "control: the call succeeded: {v}");
+                hints.push(v.get("hint").cloned());
+            }
+            assert_eq!(
+                hints[0].as_ref().and_then(|h| h.as_str()),
+                Some(sql_lint::DICTIONARY_REDIRECT_HINT),
+                "first success shows it: {hints:?}"
+            );
+            assert!(
+                hints[1].is_none(),
+                "second success in the SAME session does not: {hints:?}"
+            );
+            let (_, fresh) = execute(&server, code).await;
+            assert_eq!(
+                fresh["hint"].as_str(),
+                Some(sql_lint::DICTIONARY_REDIRECT_HINT),
+                "a new session shows it again: {fresh}"
+            );
+        });
+    }
+
     #[test]
     fn a_maxstring_on_the_ok_path_keeps_the_output_and_names_the_line() {
         rt().block_on(async {
