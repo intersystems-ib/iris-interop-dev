@@ -78,6 +78,7 @@ mod docs_are_not_silently_ignored;
 mod every_env_change_is_restored;
 mod every_iris_request_says_who_sent_it;
 mod every_refusal_names_a_remedy;
+mod every_required_parameter_is_named_in_its_description;
 mod every_test_file_is_in_the_suite;
 mod execute_method_names_what_was_missing;
 mod execute_redirect_hint_interop;
