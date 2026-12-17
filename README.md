@@ -348,6 +348,7 @@ IRIS_TOOLSET=routines iris-interop-dev mcp
 | `IRIS_SOFT_READ_ONLY` | _(unset)_ | Ask for read-only: every MUTATING call is refused regardless of what the instance looks like. **Beats `IRIS_ALLOW_PROD`** — an explicit request is not a heuristic, so it cannot be overridden by one. The tools that answer by writing a temporary class still work (see `IRIS_STRICT_READ_ONLY`). Set to `1` |
 | `IRIS_STRICT_READ_ONLY` | _(unset)_ | As above, and additionally refuses the tools that answer by PUT/compile/delete of a scratch class in `IrisDevTmp` — `iris_table_info`, `iris_production_diff`, `iris_message_body`, the `hl7_schema_*` pair and the rest of `GENERATOR_WRITE_TOOLS`. They are read-only in intent but the data they read has no SQL projection to reach it through, so strict is the level for an instance that must not be written at all. Those tools are also absent from the advertised list. Wins over `IRIS_SOFT_READ_ONLY` if both are set. Set to `1` |
 | `IRIS_BLOCK_CODEGEN` | _(unset)_ | Refuse an `iris_doc` put whose class declares `CodeMode = objectgenerator`. Off by default: a generator grants no capability `iris_execute` does not already have on a write-allowed connection, and on a Live one `IRIS_ALLOW_PROD` already governs the write. Turn it on where a *later* compile, by *another* identity, is the thing you are protecting. The methods are named in `compile_time_methods` on every put either way |
+| `IRIS_AGENT_LABEL` | _(unset)_ | A name for this agent, added to the `User-Agent` of every request to IRIS (`iris-interop-dev/<version> (mcp; <label>; <client>/<version>)`) so the Web Gateway log and `%request` can tell agents apart. ASCII only, capped at 64 bytes. Self-reported, not a security control (#504; see [docs/production-profile.md](docs/production-profile.md)) |
 | `IRIS_DISCOVERY_RETRY_SECS` | `15` | Minimum gap between lazy re-probes when a session has no connection. A session started before IRIS was ready heals on a later tool call instead of answering `IRIS_UNREACHABLE` for its lifetime |
 | `IRIS_INTEROP_SCM` | `files` | Source-control model: `files` (the files are the truth; uploads overwrite) or `ccr` (the namespace is the truth; `iris_doc` put is checked against the version this session read). A `.claude/iis-scm` file containing `ccr` does the same in a folder Claude Code does not trust yet. The iris-interop-skills hooks read the same switch. See [Working under source control in the namespace](#working-under-source-control-in-the-namespace) |
 | `OBJECTSCRIPT_WORKSPACE` | `$PWD` | Workspace root for `.iris-agentic-dev.toml` lookup |
@@ -554,6 +555,13 @@ iris-interop-dev --version               # Print version
 ```
 
 ---
+
+## Security
+
+To report a vulnerability, use **Report a vulnerability** on this repository's Security tab, never a
+public issue: see [SECURITY.md](SECURITY.md). Before running the server against an instance with real
+data, read [docs/production-profile.md](docs/production-profile.md): every place the binary connects
+to, what it writes on the instance, and the settings that harden it.
 
 ## Contributing
 
