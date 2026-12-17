@@ -74,6 +74,7 @@ mod cli_compile_wildcard_guards;
 mod coverage_script_names;
 mod credential_create_names_the_real_failure;
 mod discovery_tests;
+mod doc_integrity_on_live_iris;
 mod doc_put_runs_the_test;
 mod docs_are_not_silently_ignored;
 mod each_cohort_alias_reaches_iris;

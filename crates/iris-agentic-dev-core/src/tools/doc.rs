@@ -1271,10 +1271,10 @@ async fn handle_line_edit(
             lines_stored,
         } => {
             out["note"] = serde_json::Value::String(format!(
-                "IRIS stored every line of the edit as written but changed the blank lines from line \
-                 {first_line} on ({lines_intended} lines written, {lines_stored} stored). Line \
-                 numbers after that point moved: re-read with iris_doc(get) before the next \
-                 positional edit."
+                "IRIS stored every non-blank line as written but added or dropped blank lines from \
+                 line {first_line} on ({lines_intended} lines written, {lines_stored} stored; it keeps \
+                 one blank line between members). Line numbers after that point moved: re-read with \
+                 iris_doc(get) before the next positional edit."
             ));
         }
         line_edit::Readback::Unavailable { reason } => {
