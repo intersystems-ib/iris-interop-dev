@@ -145,6 +145,12 @@ jobs:
       # it could not classify reports success for every asset it failed to inspect.
       - name: "release-asset architecture guard logic"
         run: bash scripts/test-verify-asset-arch.sh
+      # #513: the same reason again, for the SHA256SUMS and SBOM guards. Both run in release.yml
+      # only on a tag or a workflow_dispatch.
+      - name: "release checksum guard logic (#513)"
+        run: bash scripts/test-verify-checksums.sh
+      - name: "release SBOM guard logic (#513)"
+        run: bash scripts/test-verify-sbom.sh
       # #317: iris-up.sh exited 0 after a boot that never happened, then printed the export lines
       # anyway. With the 80x3s default the failure took four minutes to observe, which is why it
       # went unobserved; the bounds are overridable now so the failure path runs in milliseconds.
