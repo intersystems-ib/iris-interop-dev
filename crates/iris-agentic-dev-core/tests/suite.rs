@@ -99,6 +99,8 @@ mod interop_e2e_tests;
 mod interop_error_prefix_is_stripped;
 mod interop_unit_tests;
 mod introspect_reads_only_what_was_asked_for;
+mod iris_test_acts_on_its_checks;
+mod iris_test_as_a_job_on_live_iris;
 mod iris_test_failed_tests_record;
 mod item_lookup_without_runtime_index;
 mod item_not_found_names_candidates;

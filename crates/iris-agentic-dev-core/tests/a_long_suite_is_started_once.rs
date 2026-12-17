@@ -421,12 +421,12 @@ async fn a_persistently_refused_run_request_is_not_reported_as_possibly_running(
 
 // ── the tools, through the shipped binary and the real 30 s client ───────────────────────────
 
-mod through_the_binary {
+pub(crate) mod through_the_binary {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
-    fn bin() -> std::path::PathBuf {
+    pub(crate) fn bin() -> std::path::PathBuf {
         let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         p.pop();
         p.pop();
@@ -508,7 +508,12 @@ mod through_the_binary {
     }
 
     /// One tools/call over MCP stdio; returns the parsed envelope.
-    fn call(port: u16, tool: &str, args: serde_json::Value, wait: Duration) -> serde_json::Value {
+    pub(crate) fn call(
+        port: u16,
+        tool: &str,
+        args: serde_json::Value,
+        wait: Duration,
+    ) -> serde_json::Value {
         call_with_env(port, tool, args, wait, &[])
     }
 
@@ -570,15 +575,121 @@ mod through_the_binary {
         serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
     }
 
-    fn port(server: &MockServer) -> u16 {
+    pub(crate) fn port(server: &MockServer) -> u16 {
         server.address().port()
     }
 
-    /// The issue's repro: a suite whose run takes longer than the client's 30 s, with the caller
-    /// asking to wait. One run, and not IRIS_UNREACHABLE.
+    /// #619: `iris_test` runs the suite as an IRIS job, so its requests are the job protocol, not
+    /// one long `SELECT ..._Execute()`. This answers that protocol with a suite that runs for
+    /// `run_for` after `Start`: the pre-run check (the generator's `_Execute()`), `Start`, `Poll`,
+    /// `Collect` and `Stop`, the last answering `stop_status`.
+    pub(crate) struct JobSim {
+        started: std::sync::Mutex<Option<std::time::Instant>>,
+        run_for: Duration,
+        stop_status: u16,
+        /// What the pre-run check answers; `None` is a clean pass.
+        pub(crate) preflight: Option<String>,
+        /// The `restore` report `Collect` carries.
+        pub(crate) restore: String,
+        /// Poll answers "died" instead of "done" when the run is over.
+        pub(crate) dies: bool,
+        /// Stop answers, but reports the job still alive.
+        pub(crate) survives_stop: bool,
+    }
+
+    impl JobSim {
+        pub(crate) fn new(run_for: Duration, stop_status: u16) -> Self {
+            JobSim {
+                started: std::sync::Mutex::new(None),
+                run_for,
+                stop_status,
+                preflight: None,
+                restore: String::new(),
+                dies: false,
+                survives_stop: false,
+            }
+        }
+    }
+
+    impl wiremock::Respond for JobSim {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let body = String::from_utf8_lossy(&req.body);
+            let row = |s: &str| ResponseTemplate::new(200).set_body_json(rows(s));
+            if body.contains("_Execute()") {
+                return row(self
+                    .preflight
+                    .as_deref()
+                    .unwrap_or(r#"iid:{"mode":"","classes_known":true,"productions":[]}"#));
+            }
+            if body.contains("_Start(") {
+                *self.started.lock().unwrap() = Some(std::time::Instant::now());
+                return row("4242");
+            }
+            if body.contains("_Poll()") {
+                let state = match *self.started.lock().unwrap() {
+                    Some(t) if t.elapsed() < self.run_for => "running",
+                    Some(_) if self.dies => "died",
+                    Some(_) => "done",
+                    None => "missing",
+                };
+                return row(state);
+            }
+            if body.contains("_Collect()") {
+                return row(&format!(
+                    "iid:{}",
+                    serde_json::json!({"output": "slow output\n", "restore": self.restore,
+                                       "state": if self.dies { "running" } else { "done" }})
+                ));
+            }
+            if body.contains("_Stop()") {
+                if self.stop_status != 200 {
+                    return ResponseTemplate::new(self.stop_status);
+                }
+                return row(&format!(
+                    "iid:{}",
+                    serde_json::json!({"still_running": self.survives_stop,
+                                       "output_tail": ["last line"], "events": [], "restore": ""})
+                ));
+            }
+            row("x")
+        }
+    }
+
+    pub(crate) async fn job_server(run_for: Duration, stop_status: u16) -> MockServer {
+        sim_server(JobSim::new(run_for, stop_status)).await
+    }
+
+    pub(crate) async fn sim_server(sim: JobSim) -> MockServer {
+        let server = server_with(Duration::ZERO, 200).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/action/query"))
+            .respond_with(sim)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// How many query requests carried `needle`.
+    pub(crate) async fn hits(server: &MockServer, needle: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| {
+                r.url.path().ends_with("/action/query")
+                    && String::from_utf8_lossy(&r.body).contains(needle)
+            })
+            .count()
+    }
+
+    /// The issue's repro: a suite that runs longer than the client's 30 s, with the caller asking
+    /// to wait. #619: it runs as a job that is polled, so no request waits for it: one Start, many
+    /// short polls, no Stop, and neither TIMEOUT nor IRIS_UNREACHABLE.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn iris_test_waits_for_a_run_longer_than_thirty_seconds_and_starts_it_once() {
-        let server = server(Duration::from_secs(33)).await;
+        let server = job_server(Duration::from_secs(33), 200).await;
         let p = port(&server);
         let v = tokio::task::spawn_blocking(move || {
             call(
@@ -591,9 +702,23 @@ mod through_the_binary {
         .await
         .expect("join");
         assert_eq!(
-            run_hits(&server).await,
+            hits(&server, "_Start(").await,
             1,
-            "the suite must be started once, not once per 30 s: {v}"
+            "the suite must be started once: {v}"
+        );
+        assert!(
+            hits(&server, "_Collect()").await == 1,
+            "control: the run must have been followed to its end, or the assertions below are about \
+             a call that never waited: {v}"
+        );
+        assert!(
+            hits(&server, "_Poll()").await > 10,
+            "polled, not held open: {v}"
+        );
+        assert_eq!(
+            hits(&server, "_Stop()").await,
+            0,
+            "a run that ended is not stopped: {v}"
         );
         assert_ne!(
             v["error_code"], "IRIS_UNREACHABLE",
@@ -601,15 +726,15 @@ mod through_the_binary {
         );
         assert_ne!(
             v["error_code"], "TIMEOUT",
-            "timeout=60 was passed and the reply took 33 s, so the call must not give up: {v}"
+            "timeout=60 was passed and the run took 33 s, so the call must not give up: {v}"
         );
     }
 
-    /// The caller's wait is shorter than the run: TIMEOUT, saying the run may still be going, and
-    /// still one run.
+    /// The caller's wait is shorter than the run. #619, the owner's choice: the run is STOPPED,
+    /// once, and the answer says so — TIMEOUT, not running any more, with the last output lines.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn iris_test_gives_a_timeout_that_says_the_run_may_still_be_going() {
-        let server = server(Duration::from_secs(8)).await;
+    async fn iris_test_stops_a_run_that_outlasts_its_timeout_and_says_so() {
+        let server = job_server(Duration::from_secs(8), 200).await;
         let p = port(&server);
         let v = tokio::task::spawn_blocking(move || {
             call(
@@ -622,6 +747,40 @@ mod through_the_binary {
         .await
         .expect("join");
         assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert_eq!(v["stopped"], true, "{v}");
+        assert_eq!(v["run_may_still_be_going"], false, "{v}");
+        assert_eq!(v["output_tail"], serde_json::json!(["last line"]), "{v}");
+        assert!(
+            !v["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("use iris_test"),
+            "#619 part 2: iris_test's own hint does not send it to itself: {v}"
+        );
+        assert_eq!(hits(&server, "_Start(").await, 1, "one run: {v}");
+        assert_eq!(hits(&server, "_Stop()").await, 1, "stopped once: {v}");
+        assert_eq!(hits(&server, "_Collect()").await, 0, "{v}");
+    }
+
+    /// A stop that fails leaves the run possibly going, and the answer says THAT — the
+    /// may-still-be-running text, never a claim that it was stopped. Stop is sent once: it acts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_test_whose_stop_fails_says_the_run_may_still_be_going() {
+        let server = job_server(Duration::from_secs(8), 500).await;
+        let p = port(&server);
+        let v = tokio::task::spawn_blocking(move || {
+            call(
+                p,
+                "iris_test",
+                serde_json::json!({"pattern": "Wf576.Tests.Slow", "timeout": 2}),
+                Duration::from_secs(40),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(v["error_code"], "TIMEOUT", "{v}");
+        assert_eq!(v["run_may_still_be_going"], true, "{v}");
+        assert!(v.get("stopped").is_none(), "{v}");
         assert!(
             v["hint"]
                 .as_str()
@@ -629,7 +788,12 @@ mod through_the_binary {
                 .contains("STILL BE RUNNING"),
             "the TIMEOUT must say the run may still be going: {v}"
         );
-        assert_eq!(run_hits(&server).await, 1, "one run: {v}");
+        assert_eq!(hits(&server, "_Start(").await, 1, "{v}");
+        assert_eq!(
+            hits(&server, "_Stop()").await,
+            1,
+            "Stop is not retried: {v}"
+        );
     }
 
     /// The sibling that shares the generator: iris_execute.
@@ -718,7 +882,9 @@ mod through_the_binary {
     /// inside the container.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn iris_test_does_not_start_the_suite_over_http_after_a_docker_exec_with_no_reply() {
-        let server = server(Duration::from_secs(1)).await;
+        // #619: the pre-run check goes over HTTP first, so the server must answer it; the run then
+        // goes to docker. `_Start(` is the HTTP leg's run request now.
+        let server = job_server(Duration::from_secs(8), 200).await;
         let p = port(&server);
         let (env, _guard, marker) = fake_docker();
         let v = tokio::task::spawn_blocking(move || {
@@ -745,9 +911,14 @@ mod through_the_binary {
             "{v}"
         );
         assert_eq!(
-            run_hits(&server).await,
+            hits(&server, "_Start(").await,
             0,
             "the HTTP leg must not run the suite a second time: {v}"
+        );
+        assert_eq!(
+            hits(&server, "_Execute()").await,
+            1,
+            "control: the pre-run check went over HTTP, so this server was the one asked: {v}"
         );
     }
 

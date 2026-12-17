@@ -390,6 +390,7 @@ pub mod sql_lint;
 pub mod sql_mode;
 pub mod stream_inspect;
 pub mod symbols_local;
+pub mod test_job;
 pub mod unittest_result;
 pub mod wildcard;
 
@@ -2115,6 +2116,11 @@ pub struct TestParams {
     pub namespace: Option<String>,
     #[serde(default = "default_test_timeout")]
     pub timeout: u64,
+    // #619.
+    /// Fetch the result of a run this server already started, by the `run_id` a previous answer
+    /// carried. Pass the same `pattern`.
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 /// #576: a TIMEOUT for a call whose code may have STARTED. One writer, so every tool that runs
@@ -2135,6 +2141,41 @@ pub(crate) fn run_may_still_be_going_timeout(msg: &str) -> Result<CallToolResult
             "run_may_still_be_going": true,
         }),
     )
+}
+
+/// #619: the answer for a call that waited for a run already going, or fetched one by `run_id`.
+/// It carries `run_id` — the one place a run id is handed out, because only a client that gave up
+/// on a call ever needs one.
+fn attached_result(
+    id: &str,
+    started: std::time::Instant,
+    r: Option<test_job::RunResult>,
+) -> Result<CallToolResult, McpError> {
+    let note = format!(
+        "This is the result of run {id}, which an earlier iris_test call with the same pattern and \
+         namespace started {}s ago. This call waited for it instead of starting a second run, \
+         which would have stopped the first run's production. If you changed code since then, \
+         run the suite again.",
+        started.elapsed().as_secs()
+    );
+    let fields = [
+        ("run_id", serde_json::json!(id)),
+        ("attached_to_run", serde_json::json!(true)),
+        ("attached_note", serde_json::json!(note)),
+    ];
+    match r {
+        Some(Ok(c)) => Ok(test_job::with_fields(c, &fields)),
+        Some(Err(e)) => envelope::fail_with(
+            ERR_TEST_EXECUTION_ERROR,
+            &format!("run {id} failed: {}", e.message),
+            serde_json::json!({ "run_id": id }),
+        ),
+        None => envelope::fail_with(
+            ERR_TEST_EXECUTION_ERROR,
+            &format!("run {id} ended without a result: the task running it failed"),
+            serde_json::json!({ "run_id": id }),
+        ),
+    }
 }
 
 fn default_test_timeout() -> u64 {
@@ -5511,6 +5552,9 @@ pub struct IrisTools {
     /// at five sites and read at none (#551), so a kill grant placed there would be redeemable
     /// by `iris_doc(mode=put)` — which writes `content.unwrap_or("")`, i.e. empties the document.
     pub kill_grants: Arc<crate::elicitation::KillGrantStore>,
+    /// #619: `iris_test` runs going or recently finished, so a client that gave up can wait for
+    /// or fetch the run instead of starting a second one.
+    pub test_runs: Arc<std::sync::Mutex<test_job::RunRegistry>>,
     /// Session-scoped cache of documents already checked out by us — lets chained
     /// iris_doc writes skip the pre-write SCM probe (invalidated by SCM actions).
     pub checkout_cache: Arc<crate::elicitation::CheckoutCache>,
@@ -6376,6 +6420,7 @@ impl IrisTools {
             history: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(50))),
             elicitation_store: Arc::new(ElicitationStore::new()),
             kill_grants: Arc::new(crate::elicitation::KillGrantStore::new()),
+            test_runs: Arc::new(std::sync::Mutex::new(test_job::RunRegistry::default())),
             checkout_cache: Arc::new(crate::elicitation::CheckoutCache::new()),
             log_store: Arc::new(std::sync::Mutex::new(log_store::LogStore::new(
                 log_max, log_ttl,
@@ -7297,7 +7342,7 @@ impl IrisTools {
     }
 
     #[tool(
-        description = "Run %UnitTest.Manager tests on IRIS and return structured pass/fail results. Uses pure-HTTP execution via Atelier REST — works with or without IRIS_CONTAINER. Pass ONE exact compiled class name, e.g. 'MyApp.Tests.DT.Censo2Menus', or a package PREFIX such as 'MyApp.Tests', which expands to every compiled test class under that package and runs them in one call (uses /noload automatically). Pass a directory path like 'MyApp/Tests' to load from disk. Returns suite-level summary inline plus log_id for per-test-case detail via iris_get_log. A failed run ALSO returns failed_tests: the first 10 failures as {class_name, method, failure_message, failure_location, failure_assert, failure_kind}. failure_kind is 'assert' (an assertion returned false — failure_assert names which one) or 'runtime_error' (the method ABORTED, e.g. <PROPERTY DOES NOT EXIST> — failure_assert is null and failure_message carries the ObjectScript error). It is ABSENT or null when the kind was not determined (the stdout-fallback path never sets one, and so does a red test with nothing recorded). ABSENT means UNKNOWN, NOT 'no runtime error': a missing failure_kind is not evidence the test merely failed an assert — read log_id before concluding that. Read those before calling anything else — log_id has the rest. Result fields: `completed` (the suite ran — the tool worked), `outcome` ('passed'|'failed'|'no_tests'), `tests_passed`, and `success` (==tests_passed, kept for back-compat). `outcome` NEVER reports aborts — the `errors` counter it would derive that from is always 0 on this path, so read `runtime_errors` and per-case `failure_kind` instead. `runtime_errors` counts how many of `failed` ABORTED rather than failing an assertion; 0 there means NOT COUNTED, not 'nothing trapped' (the stdout-fallback path never increments it). `failed_tests` is capped at 10 inline: `failed_tests_total` is how many failures exist and `failed_tests_truncated` is true when you were handed fewer — a short `failed_tests` with no check of those two reads as a complete list. A completed run with failed>0 is a REAL test result, NOT a tool failure — fix the test/code, don't retry the tool. Required: `pattern`."
+        description = "Run %UnitTest.Manager tests on IRIS and return structured pass/fail results. Uses pure-HTTP execution via Atelier REST — works with or without IRIS_CONTAINER. Pass ONE exact compiled class name, e.g. 'MyApp.Tests.DT.Censo2Menus', or a package PREFIX such as 'MyApp.Tests', which expands to every compiled test class under that package and runs them in one call (uses /noload automatically). Pass a directory path like 'MyApp/Tests' to load from disk. Returns suite-level summary inline plus log_id for per-test-case detail via iris_get_log. A failed run ALSO returns failed_tests: the first 10 failures as {class_name, method, failure_message, failure_location, failure_assert, failure_kind}. failure_kind is 'assert' (an assertion returned false — failure_assert names which one) or 'runtime_error' (the method ABORTED, e.g. <PROPERTY DOES NOT EXIST> — failure_assert is null and failure_message carries the ObjectScript error). It is ABSENT or null when the kind was not determined (the stdout-fallback path never sets one, and so does a red test with nothing recorded). ABSENT means UNKNOWN, NOT 'no runtime error': a missing failure_kind is not evidence the test merely failed an assert — read log_id before concluding that. Read those before calling anything else — log_id has the rest. Result fields: `completed` (the suite ran — the tool worked), `outcome` ('passed'|'failed'|'no_tests'), `tests_passed`, and `success` (==tests_passed, kept for back-compat). `outcome` NEVER reports aborts — the `errors` counter it would derive that from is always 0 on this path, so read `runtime_errors` and per-case `failure_kind` instead. `runtime_errors` counts how many of `failed` ABORTED rather than failing an assertion; 0 there means NOT COUNTED, not 'nothing trapped' (the stdout-fallback path never increments it). `failed_tests` is capped at 10 inline: `failed_tests_total` is how many failures exist and `failed_tests_truncated` is true when you were handed fewer — a short `failed_tests` with no check of those two reads as a complete list. A completed run with failed>0 is a REAL test result, NOT a tool failure — fix the test/code, don't retry the tool. Over HTTP the suite runs as a background job in IRIS and this call polls it, so no request is held open for the suite. When `timeout` (seconds, default 120) runs out, the suite is STOPPED, its production stopped and the production that was running before started again, and the answer is TIMEOUT with `output_tail` (its last output lines) and `events` (the newest event-log entries) — read those before running again. Before running, a %UnitTest.TestProduction class is refused with SYSTEM_MODE_LIVE on an instance whose System Mode is LIVE or FAILOVER, and with TESTING_SERVICE_MISSING (`cause` says which) when its production has no enabled item named EnsLib.Testing.Service or does not have testing enabled. After the run, the production that was running before is put back; `production_restore` says what was stopped or started. A second iris_test for the same pattern and namespace while a run is going waits for that run instead of starting another, and its answer carries `run_id` and `attached_to_run`; `run_id` with the same `pattern` fetches a run's result for 15 minutes after it ends. Required: `pattern`."
     )]
     async fn iris_test(
         &self,
@@ -7322,6 +7367,105 @@ impl IrisTools {
             }
         };
         tracing::info!(requested_namespace = ?p.namespace, pattern = %p.pattern, "iris_test");
+        if let Some(id) = p.run_id.clone() {
+            return self.iris_test_collect(&id, &p.pattern).await;
+        }
+        let iris = self.get_iris()?;
+        let namespace = interop::resolve_namespace(p.namespace.as_deref(), Some(&iris));
+        // #619: one look-and-register under one lock, so two calls cannot both start a run.
+        let slot = {
+            let mut runs = self.test_runs.lock().unwrap_or_else(|e| e.into_inner());
+            match runs.in_flight(&namespace, &p.pattern) {
+                Some(going) => Err(going),
+                None => Ok(runs.register(&namespace, &p.pattern)),
+            }
+        };
+        let (id, tx) = match slot {
+            Ok(new_run) => new_run,
+            Err((id, started, rx)) => {
+                return attached_result(&id, started, test_job::wait_for(rx).await)
+            }
+        };
+        // The run is a detached task: if this call is dropped — the client gave up — the task
+        // still stops the job at `timeout` and puts the production back.
+        let this = self.clone();
+        let runs = self.test_runs.clone();
+        let run_id = id.clone();
+        let task = tokio::spawn(async move {
+            let extras = std::sync::Mutex::new(Vec::new());
+            let r = this.iris_test_run(p, &extras).await;
+            let fields = extras.into_inner().unwrap_or_else(|e| e.into_inner());
+            let r = match r {
+                Ok(c) if !fields.is_empty() => Ok(test_job::with_fields(c, &fields)),
+                other => other,
+            };
+            let _ = tx.send(Some(r.clone()));
+            runs.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_finished(&run_id);
+            r
+        });
+        match task.await {
+            Ok(r) => r,
+            Err(e) => envelope::fail(
+                ERR_TEST_EXECUTION_ERROR,
+                &format!("iris_test: the task running the suite failed: {e}"),
+            ),
+        }
+    }
+
+    /// #619: `iris_test(run_id=...)` — wait for, or fetch, a run this server started.
+    async fn iris_test_collect(&self, id: &str, pattern: &str) -> Result<CallToolResult, McpError> {
+        let found = self
+            .test_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(id);
+        match found {
+            test_job::Lookup::Going {
+                rx,
+                started,
+                pattern: run_pattern,
+            } => {
+                if run_pattern != pattern {
+                    return envelope::fail_with(
+                        "RUN_NOT_FOUND",
+                        &format!(
+                            "Run {id} ran pattern '{run_pattern}', not '{pattern}'; its result is \
+                             not returned for another pattern."
+                        ),
+                        serde_json::json!({ "run_id": id, "run_pattern": run_pattern }),
+                    );
+                }
+                attached_result(id, started, test_job::wait_for(rx).await)
+            }
+            test_job::Lookup::Unknown => envelope::fail_with(
+                "RUN_NOT_FOUND",
+                &format!(
+                    "Run {id} is not known to this server process: a result is kept for {} \
+                     minutes after its run ends, and a restarted server knows no earlier run. \
+                     Run the suite again without run_id.",
+                    test_job::FINISHED_RETENTION.as_secs() / 60
+                ),
+                serde_json::json!({ "run_id": id }),
+            ),
+        }
+    }
+
+    /// The suite itself: everything `iris_test` did before #619, run inside the detached task.
+    /// `extras` collects fields known only after a result was built (the production restore,
+    /// pre-run notes), which the caller adds to whatever result this returns.
+    async fn iris_test_run(
+        &self,
+        p: TestParams,
+        extras: &std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>,
+    ) -> Result<CallToolResult, McpError> {
+        let add_extra = |k: &'static str, v: serde_json::Value| {
+            extras
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((k, v));
+        };
         let timeout = std::time::Duration::from_secs(p.timeout);
 
         // HTTP path only — docker exec path removed (#46: /noload/run assumed pre-loaded
@@ -7380,10 +7524,16 @@ impl IrisTools {
         // Capture the latest %UnitTest result-instance id BEFORE running, so afterwards we can read
         // back exactly the instance(s) THIS run produces. RunTest's verbose stdout is unreliable over
         // the HTTP capture path, but ^UnitTest.Result (projected as %UnitTest_Result.*) is authoritative.
+        //
+        // #619: `TOP 1 ... ORDER BY ID DESC`, NOT `MAX(ID)`. Measured on 2026.1: a run that was
+        // stopped leaves an incomplete instance (empty DateTime) that `MAX(ID)` does not see — it
+        // answered 25 while instance 26 existed — so the NEXT run's `ID > mark` read took the
+        // stopped run's suite for its own (CI e2e, `e2e_test_classes_persist_between_runs`). A
+        // suite still running in another process is the same shape.
         let before_id: i64 = match tokio::time::timeout(
             std::time::Duration::from_secs(8),
             iris.query(
-                "SELECT MAX(ID) AS m FROM %UnitTest_Result.TestInstance",
+                "SELECT TOP 1 ID AS m FROM %UnitTest_Result.TestInstance ORDER BY ID DESC",
                 vec![],
                 &namespace,
                 client,
@@ -7411,6 +7561,76 @@ impl IrisTools {
             .ok()
             .filter(|v| !v.is_empty())
             .is_some();
+
+        // #622: what the run is about to touch, read before anything runs. A check that could not
+        // be made is not a check that passed, so every failure here stops the run.
+        let pattern_expr = is_class_pattern.then(|| os_str_expr(&p.pattern));
+        let preflight = iris
+            .execute_via_generator(
+                &test_job::preflight_code(pattern_expr.as_deref()),
+                &namespace,
+                client,
+            )
+            .await;
+        let prior = match preflight {
+            Err(e) => {
+                self.record_call("iris_test", false);
+                if let Some(missing) = interop::namespace_missing_error_for(
+                    &iris,
+                    client,
+                    &namespace,
+                    "No tests were run.",
+                    &e,
+                )
+                .await
+                {
+                    return missing;
+                }
+                let msg = e.to_string();
+                // #390: one cause, one code — what IRIS reported is IRIS_RUNTIME_ERROR here as on
+                // the run's own Err arms.
+                let code = if crate::iris::connection::iris_reported(&e).is_some() {
+                    "IRIS_RUNTIME_ERROR"
+                } else {
+                    interop::classify_iris_error_or(&msg, ERR_TEST_EXECUTION_ERROR)
+                };
+                return envelope::fail_with(
+                    code,
+                    &format!("No test was run: the pre-run check could not be made: {msg}"),
+                    serde_json::json!({ "pattern": p.pattern, "namespace": namespace }),
+                );
+            }
+            Ok(raw) => match test_job::preflight_verdict(&raw) {
+                Err(why) => {
+                    self.record_call("iris_test", false);
+                    return envelope::fail_with(
+                        ERR_TEST_EXECUTION_ERROR,
+                        &format!("No test was run: {why}"),
+                        serde_json::json!({ "pattern": p.pattern, "namespace": namespace }),
+                    );
+                }
+                Ok(test_job::Preflight::Refuse {
+                    code,
+                    message,
+                    mut extra,
+                }) => {
+                    self.record_call("iris_test", false);
+                    extra["pattern"] = serde_json::json!(p.pattern);
+                    extra["namespace"] = serde_json::json!(namespace);
+                    return test_job::refusal(code, &message, extra);
+                }
+                Ok(test_job::Preflight::Go { prior, notes }) => {
+                    if !notes.is_empty() {
+                        add_extra("preflight_notes", serde_json::json!(notes));
+                    }
+                    prior
+                }
+            },
+        };
+        // #619: the HTTP leg runs the suite as a background job, which puts the production back
+        // itself; the docker leg is put back below, after it returns.
+        let mut job_restore: Option<serde_json::Value> = None;
+        let mut job_ended_early = false;
 
         let run_output = loop {
             // Run tests via execute_via_generator (HTTP path).
@@ -7454,36 +7674,39 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                         // same production.
                         if crate::iris::connection::run_may_still_be_going(&e) {
                             self.record_call("iris_test", false);
-                            return run_may_still_be_going_timeout(&e.to_string());
+                            return test_job::unstoppable(p.timeout, &e.to_string());
                         }
-                        // Docker exec unavailable — fall through to HTTP
-                        match tokio::time::timeout(
-                            timeout,
-                            iris.execute_via_generator_for(
-                                &run_code,
-                                &namespace,
-                                client,
-                                Some(timeout),
-                            ),
+                        // Docker exec unavailable — fall through to HTTP, as a job (#619).
+                        match test_job::run_as_job(
+                            &iris, client, &namespace, &run_code, &prior, timeout,
                         )
                         .await
                         {
-                            Ok(Ok(out)) => out,
-                            Err(_) => {
-                                self.record_call("iris_test", false);
-                                return run_may_still_be_going_timeout(&format!(
-                                    "Test run timed out after {}s",
-                                    p.timeout
-                                ));
+                            Ok(test_job::JobEnd::Finished {
+                                output,
+                                restore,
+                                ended_early,
+                            }) => {
+                                job_restore = restore;
+                                job_ended_early = ended_early;
+                                output
                             }
-                            Ok(Err(e)) => {
+                            Ok(test_job::JobEnd::TimedOut { report }) => {
+                                self.record_call("iris_test", false);
+                                return test_job::timed_out(p.timeout, &report);
+                            }
+                            Ok(test_job::JobEnd::Unstoppable { error }) => {
+                                self.record_call("iris_test", false);
+                                return test_job::unstoppable(p.timeout, &error);
+                            }
+                            Err(e) => {
                                 // #101/#102: the HTTP leg's error was discarded here, so a wrong
                                 // password and a mistyped namespace both answered DOCKER_REQUIRED
                                 // — naming an env var with no bearing on either problem.
                                 self.record_call("iris_test", false);
                                 // #576: no reply to the call that runs the suite is not "unreachable".
                                 if crate::iris::connection::run_may_still_be_going(&e) {
-                                    return run_may_still_be_going_timeout(&e.to_string());
+                                    return test_job::unstoppable(p.timeout, &e.to_string());
                                 }
                                 if let Some(missing) = interop::namespace_missing_error_for(
                                     &iris,
@@ -7527,25 +7750,24 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     }
                 }
             } else {
-                // HTTP path: works for remote IRIS without docker
-                match tokio::time::timeout(
-                    timeout,
-                    iris.execute_via_generator_for(&run_code, &namespace, client, Some(timeout)),
-                )
-                .await
+                // HTTP path: works for remote IRIS without docker. #619: as a background job, so
+                // no request lives as long as the suite.
+                match test_job::run_as_job(&iris, client, &namespace, &run_code, &prior, timeout)
+                    .await
                 {
-                    Err(_) => {
+                    Ok(test_job::JobEnd::TimedOut { report }) => {
                         self.record_call("iris_test", false);
-                        return run_may_still_be_going_timeout(&format!(
-                            "Test run timed out after {}s",
-                            p.timeout
-                        ));
+                        return test_job::timed_out(p.timeout, &report);
                     }
-                    Ok(Err(e)) => {
+                    Ok(test_job::JobEnd::Unstoppable { error }) => {
+                        self.record_call("iris_test", false);
+                        return test_job::unstoppable(p.timeout, &error);
+                    }
+                    Err(e) => {
                         self.record_call("iris_test", false);
                         // #576: see the docker arm above.
                         if crate::iris::connection::run_may_still_be_going(&e) {
-                            return run_may_still_be_going_timeout(&e.to_string());
+                            return test_job::unstoppable(p.timeout, &e.to_string());
                         }
                         // #101: "PUT doc failed: HTTP 401 Unauthorized" is a credentials failure,
                         // not a test-execution failure — three tools used to give one cause three
@@ -7576,7 +7798,15 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                             &msg,
                         );
                     }
-                    Ok(Ok(out)) => out,
+                    Ok(test_job::JobEnd::Finished {
+                        output,
+                        restore,
+                        ended_early,
+                    }) => {
+                        job_restore = restore;
+                        job_ended_early = ended_early;
+                        output
+                    }
                 }
             };
             // I-1 (iris-legacy-kit#12): IRIS 2018.1 and Caché 2018.1 know no `/verbose` qualifier
@@ -7590,6 +7820,30 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             }
             break run_output;
         };
+        // #622: put back the production that was running before. The job did it in IRIS; the
+        // docker leg is done here, in its own short request.
+        if path_label == "docker" && prior.interop {
+            let code = format!("{}\nwrite tR", test_job::restore_body(&prior));
+            job_restore = match iris.execute_via_generator(&code, &namespace, client).await {
+                Ok(raw) => test_job::restore_field(&raw),
+                Err(e) => Some(serde_json::json!({
+                    "ok": false,
+                    "error": format!("the production state could not be checked after the run: {e}"),
+                })),
+            };
+        }
+        if let Some(r) = job_restore {
+            add_extra("production_restore", r);
+        }
+        if job_ended_early {
+            add_extra(
+                "job_ended_early",
+                serde_json::json!(
+                    "The test job ended before it finished (a HALT in test code, or the process \
+                     was stopped from outside), so the output and results are incomplete."
+                ),
+            );
+        }
         // Parse RunTest stdout to build structured results.
         // IRIS RunTest output format (per-method lines):
         //   "    ClassName begins ..."        ← class scope
@@ -23167,6 +23421,47 @@ mod reported_error_routing_tests {
                 !v.to_string().contains("IRIS_CONTAINER"),
                 "IRIS_CONTAINER has no bearing on an error IRIS has already reported: {v}"
             );
+        });
+    }
+
+    /// #619: the run's own request is now the job's `Start`. In the test above every query
+    /// answers the same error, so the pre-run check meets it first; here the check passes and the
+    /// error arrives on `Start`, the request that starts the suite. Same cause, same code.
+    #[test]
+    fn iris_test_gives_the_reported_code_when_the_job_start_is_refused() {
+        rt().block_on(async {
+            let server = atelier(
+                clean_compile(),
+                ResponseTemplate::new(200).set_body_json(maxstring_body()),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r".*/action/query$"))
+                .and(wiremock::matchers::body_string_contains("_Execute()"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": []}, "console": [],
+                    "result": {"content": [{"result":
+                        "iid:{\"mode\":\"\",\"classes_known\":true,\"productions\":[]}"}]}
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let r = tools_for(&server)
+                .iris_test(Parameters(Described::new(serde_json::json!({
+                    "pattern": "Zz.Tests.One",
+                    "namespace": "APP",
+                    "timeout": 5
+                }))))
+                .await
+                .expect("the tool must answer, not error out of the transport");
+            let v = payload(&r);
+            let err = v["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("_Start("),
+                "control: the job's Start must be what failed, or this tests the check again: {v}"
+            );
+            assert_eq!(v["error_code"], "IRIS_RUNTIME_ERROR", "{v}");
+            assert!(err.contains("<MAXSTRING>"), "{v}");
         });
     }
 

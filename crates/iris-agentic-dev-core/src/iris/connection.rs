@@ -288,7 +288,8 @@ fn run_may_still_be_going_error(
 pub const RUN_MAY_STILL_BE_GOING_HINT: &str =
     "The call stopped waiting; the code may STILL BE RUNNING inside IRIS, and nothing was \
      started a second time. Side effects already applied are not rolled back. Check what it \
-     did (for a test suite: SELECT MAX(ID) FROM %UnitTest_Result.TestInstance) before sending \
+     did (for a test suite: SELECT TOP 1 ID, DateTime FROM %UnitTest_Result.TestInstance ORDER \
+     BY ID DESC, where an empty DateTime is a run not finished) before sending \
      it again.";
 
 /// Trim and cut a response body to `max` CHARACTERS (not bytes — a cut inside a UTF-8
@@ -481,6 +482,12 @@ impl PendingDelete {
             }
         }
     }
+}
+
+/// #619: a scratch class that outlives one request. Deleted on drop by its guard.
+pub(crate) struct ScratchClass {
+    doc_name: String,
+    guard: ScratchGuard,
 }
 
 impl ScratchGuard {
@@ -1438,6 +1445,159 @@ impl IrisConnection {
             }
             Err(e) => tracing::warn!("scratch class {doc_name} delete failed in transport: {e}"),
         }
+    }
+
+    /// #619: PUT and compile a scratch class that must outlive one request — `iris_test`'s job
+    /// class, which runs in the background while the server polls it. The returned
+    /// [`ScratchClass`] deletes the class when it is dropped, so a run whose task ends early still
+    /// leaves nothing behind; [`Self::drop_scratch_class`] deletes it and reads the reply.
+    pub(crate) async fn put_scratch_class(
+        &self,
+        class_name: &str,
+        source: &str,
+        namespace: &str,
+        client: &reqwest::Client,
+    ) -> anyhow::Result<ScratchClass> {
+        let doc_name = format!("{class_name}.cls");
+        let put_url = self.versioned_ns_url(
+            namespace,
+            &format!("/doc/{}", urlencoding::encode(&doc_name)),
+        );
+        let lines: Vec<&str> = source.lines().collect();
+        let put_resp = client
+            .put(&put_url)
+            .basic_auth(&self.username, Some(&self.password))
+            .json(&serde_json::json!({"enc": false, "content": lines}))
+            .send()
+            .await?;
+        let status = put_resp.status();
+        if !status.is_success() {
+            // Same typed error as the generator's PUT, so a 404 can still be told apart as a
+            // missing NAMESPACE by the caller.
+            return Err(anyhow::Error::new(AtelierHttpError::new(
+                status,
+                put_url,
+                "",
+                format!("PUT doc failed: HTTP {}", status),
+            )));
+        }
+        let mut class = ScratchClass {
+            doc_name: doc_name.clone(),
+            guard: ScratchGuard::armed(
+                put_url,
+                self.username.clone(),
+                self.password.clone(),
+                client.clone(),
+            ),
+        };
+        // A refused document answers 2xx with the refusal in `status.errors` only.
+        let put_body: serde_json::Value = put_resp.json().await.unwrap_or_default();
+        if let Some(errs) = put_body["status"]["errors"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            self.delete_scratch(&mut class.guard, &doc_name, namespace, client)
+                .await;
+            anyhow::bail!("IRIS refused the scratch class {doc_name}: {errs:?}");
+        }
+        let compile_url = self.versioned_ns_url(namespace, "/action/compile?flags=cuk");
+        let compile_resp = client
+            .post(&compile_url)
+            .basic_auth(&self.username, Some(&self.password))
+            .json(&serde_json::json!([doc_name]))
+            .send()
+            .await?;
+        let status = compile_resp.status();
+        if !status.is_success() {
+            self.delete_scratch(&mut class.guard, &doc_name, namespace, client)
+                .await;
+            return Err(anyhow::Error::new(AtelierHttpError::new(
+                status,
+                compile_url,
+                "",
+                format!("compile HTTP {}", status),
+            )));
+        }
+        let body: serde_json::Value = compile_resp.json().await.unwrap_or_default();
+        let console: Vec<String> = body["console"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let errors = crate::tools::compile_error_list(&body, &console);
+        if !errors.is_empty() {
+            self.delete_scratch(&mut class.guard, &doc_name, namespace, client)
+                .await;
+            anyhow::bail!(
+                "the scratch class {doc_name} did not compile: {}",
+                errors.join("; ")
+            );
+        }
+        Ok(class)
+    }
+
+    /// #619: call one of a scratch class's SqlProcs ONCE, with a bound on the wait. Never retried,
+    /// unlike [`Self::query`]: `Start` and `Stop` change state in IRIS, so a second attempt is a
+    /// second action. A transport failure is a [`RunMayStillBeGoing`] — the call may have run.
+    pub(crate) async fn call_proc_once(
+        &self,
+        sql: &str,
+        namespace: &str,
+        client: &reqwest::Client,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<String> {
+        let url = self.versioned_ns_url(namespace, "/action/query");
+        let resp = match client
+            .post(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .json(&serde_json::json!({"query": sql}))
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(run_may_still_be_going_error(e, Some(timeout))),
+        };
+        let status = resp.status();
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => return Err(run_may_still_be_going_error(e, Some(timeout))),
+        };
+        match interpret_query_response(status, &text) {
+            QueryOutcome::Rows(body) => match captured_output(&body) {
+                CapturedOutput::Wrote(s) => Ok(s),
+                CapturedOutput::Unreadable(kind) => anyhow::bail!(
+                    "{sql} answered HTTP 200 and reported no error, but {}: {}",
+                    kind.why(),
+                    truncate_body(&body.to_string(), 300)
+                ),
+            },
+            QueryOutcome::IrisError(msg) => Err(anyhow::Error::new(IrisReportedError {
+                text: format!("{sql} failed: {msg}"),
+            })),
+            QueryOutcome::HttpError { status, snippet } => Err(anyhow::Error::new(
+                AtelierHttpError::new(status, url, snippet, format!("query HTTP {status}")),
+            )),
+            QueryOutcome::NonJson { status, snippet } => {
+                anyhow::bail!("non-JSON response from {url} (HTTP {status}): {snippet}")
+            }
+        }
+    }
+
+    /// Delete a [`ScratchClass`] and read the reply. If the DELETE is refused or lost, the guard
+    /// stays armed and logs it when it drops (#465).
+    pub(crate) async fn drop_scratch_class(
+        &self,
+        mut class: ScratchClass,
+        namespace: &str,
+        client: &reqwest::Client,
+    ) {
+        let doc_name = class.doc_name.clone();
+        self.delete_scratch(&mut class.guard, &doc_name, namespace, client)
+            .await;
     }
 
     /// Execute ObjectScript code via docker exec (iris session stdin).
