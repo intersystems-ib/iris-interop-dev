@@ -1357,49 +1357,14 @@ async fn read_back_after_edit(
     compiled: bool,
 ) -> crate::tools::line_edit::Readback {
     use crate::tools::line_edit::{self, Readback};
-    let get_params: IrisDocParams = match serde_json::from_value(serde_json::json!({
-        "mode": "get", "name": name, "namespace": ns, "max_bytes": 0
-    })) {
-        Ok(p) => p,
-        Err(e) => {
+    let stored = match read_full_lines(iris, client, name, ns).await {
+        Ok(lines) => lines,
+        Err(why) => {
             return Readback::Unavailable {
-                reason: format!("the read-back request could not be built: {e}"),
+                reason: format!("the read-back {why}"),
             }
         }
     };
-    let got = match handle_get(iris, client, get_params).await {
-        Ok(g) => g,
-        Err(e) => {
-            return Readback::Unavailable {
-                reason: format!("the read-back call failed: {e:?}"),
-            }
-        }
-    };
-    let Some(payload) = result_payload(&got) else {
-        return Readback::Unavailable {
-            reason: "the read-back answered with no JSON payload".into(),
-        };
-    };
-    if payload["success"] != serde_json::Value::Bool(true) {
-        let why = payload["error"]
-            .as_str()
-            .or_else(|| payload["message"].as_str())
-            .unwrap_or("no reason given");
-        return Readback::Unavailable {
-            reason: format!("the read-back failed: {why}"),
-        };
-    }
-    if read_was_truncated(&payload) {
-        return Readback::Unavailable {
-            reason: "the read-back came back truncated".into(),
-        };
-    }
-    let Some(content) = payload["content"].as_str() else {
-        return Readback::Unavailable {
-            reason: "the read-back carried no `content`".into(),
-        };
-    };
-    let (stored, _) = line_edit::split_lines(content);
     if compiled {
         // A compile makes IRIS generate the Storage block; those lines are the server's own.
         return line_edit::compare_readback(
@@ -1408,6 +1373,41 @@ async fn read_back_after_edit(
         );
     }
     line_edit::compare_readback(intended, &stored)
+}
+
+/// The whole stored text of `name`, as lines, read through `handle_get` with the forced full,
+/// verbatim parameters, so it is the stored text and not a view of it. `Err` says why it could not be
+/// read (phrased to follow "the read-back" or "the read"), and is never an empty document.
+pub(crate) async fn read_full_lines(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    name: &str,
+    ns: &str,
+) -> Result<Vec<String>, String> {
+    let get_params: IrisDocParams = serde_json::from_value(serde_json::json!({
+        "mode": "get", "name": name, "namespace": ns, "max_bytes": 0
+    }))
+    .map_err(|e| format!("request could not be built: {e}"))?;
+    let got = handle_get(iris, client, get_params)
+        .await
+        .map_err(|e| format!("call failed: {e:?}"))?;
+    let Some(payload) = result_payload(&got) else {
+        return Err("answered with no JSON payload".into());
+    };
+    if payload["success"] != serde_json::Value::Bool(true) {
+        let why = payload["error"]
+            .as_str()
+            .or_else(|| payload["message"].as_str())
+            .unwrap_or("no reason given");
+        return Err(format!("failed: {why}"));
+    }
+    if read_was_truncated(&payload) {
+        return Err("came back truncated".into());
+    }
+    let Some(content) = payload["content"].as_str() else {
+        return Err("carried no `content`".into());
+    };
+    Ok(crate::tools::line_edit::split_lines(content).0)
 }
 
 /// Whether a `handle_get` payload came back paginated.
