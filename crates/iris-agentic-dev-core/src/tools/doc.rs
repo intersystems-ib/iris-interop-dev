@@ -121,6 +121,27 @@ pub mod lenient {
         de_opt_usize(d).map(|o| o.unwrap_or(0))
     }
 
+    /// #621: a list of names sent where one string is expected, read as the comma-joined string
+    /// so that the handler's list rule sees it. 1 of the cohort's 9 multi-target calls sent
+    /// `names` as a JSON array; the other 8 sent `"A.cls,B.cls"`.
+    pub fn de_string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::String(s) => Ok(s),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        serde::de::Error::custom(format!("{v} is not a document name"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|names| names.join(",")),
+            other => Err(serde::de::Error::custom(format!(
+                "{other} is not a document name or a list of them"
+            ))),
+        }
+    }
+
     pub fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         match serde_json::Value::deserialize(d)? {
             serde_json::Value::Null => Ok(false),
@@ -2669,6 +2690,9 @@ async fn do_write(
                     );
                     payload["underscored_members"] = serde_json::json!(offenders);
                 }
+            } else if let Some(h) = crate::tools::compile_hint::compile_code_hint(&first) {
+                // #623: the same hint as iris_compile; the cohort's #5373s arrived on this path.
+                payload["hint"] = serde_json::Value::String(h);
             }
             crate::tools::note_error_undercount(
                 &mut payload,

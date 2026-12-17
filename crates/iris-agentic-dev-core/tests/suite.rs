@@ -45,6 +45,7 @@ mod a_lean_payload_still_says_what_it_dropped;
 mod a_line_edit_reads_back_what_iris_stored;
 mod a_long_suite_is_started_once;
 mod a_moved_device_is_not_an_empty_output;
+mod a_named_cause_outranks_the_generic_hint;
 mod a_named_target_never_gets_an_invented_password;
 mod a_read_setting_cannot_be_written_back;
 mod a_refused_document_is_not_a_stored_one;

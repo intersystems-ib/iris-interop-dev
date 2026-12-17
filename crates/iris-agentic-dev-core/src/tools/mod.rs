@@ -354,6 +354,7 @@ fn describe_namespace(schema: &mut schemars::Schema) {
 }
 pub mod admin;
 pub mod compare;
+pub mod compile_hint;
 pub mod concurrency;
 pub mod coverage;
 pub mod dict;
@@ -1013,6 +1014,76 @@ pub fn missing_local_target(target: &str) -> Option<String> {
          Nothing was compiled. To compile a document already in IRIS, pass its name, e.g. \
          Pkg.Class.cls."
     ))
+}
+
+/// #621: what `iris_compile`'s `target` names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompileTargets {
+    /// One document, wildcard or local file path: the paths that existed before #621, unchanged.
+    One(String),
+    /// Several exact document names, compiled in ONE `/action/compile` (which takes an array).
+    List(Vec<String>),
+}
+
+/// #621: read `target` as one name or as a list of names.
+///
+/// 8 cohort calls from 6 users sent `"Pkg.RUL.Rule.cls,Pkg.Production.cls"`, and IRIS answered
+/// `#5351 Class 'Pkg.RUL.Rule.cls,Pkg.Production.cls' does not exist` — a message that names a
+/// class nobody asked for. A document name never holds `,` or `;`, so either one makes a list; so
+/// do whitespace (unless the target is path-shaped, where a space is part of a Windows directory
+/// name) and a JSON array sent as a string (`"[\"A.cls\",\"B.cls\"]"`, seen once).
+///
+/// A list holds exact document names only. A wildcard or a file path in it is refused rather than
+/// expanded or uploaded: each of those has its own guards (SCOPE_REQUIRED, TOO_BROAD, the upload
+/// path) that run on ONE target, and a list must not become the way around them.
+pub fn split_compile_targets(target: &str) -> Result<CompileTargets, String> {
+    let t = target.trim();
+    let path_shaped = t.contains('/') || t.contains('\\');
+    if path_shaped && std::path::Path::new(t).exists() {
+        return Ok(CompileTargets::One(t.to_string()));
+    }
+    let names: Vec<String> = if t.starts_with('[') {
+        match serde_json::from_str::<Vec<String>>(t) {
+            Ok(v) => v.into_iter().map(|n| n.trim().to_string()).collect(),
+            Err(e) => {
+                return Err(format!(
+                    "target looks like a JSON array but is not a list of names ({e}). Pass \
+                     \"A.cls,B.cls\" or an array of strings."
+                ))
+            }
+        }
+    } else {
+        t.split(|c: char| c == ',' || c == ';' || (!path_shaped && c.is_whitespace()))
+            .map(|n| n.trim().trim_matches(['"', '\'']).to_string())
+            .collect()
+    };
+    let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+    match names.len() {
+        0 => Err(
+            "target is empty: name the class or routine to compile, e.g. Pkg.Class.cls."
+                .to_string(),
+        ),
+        1 => Ok(CompileTargets::One(
+            names.into_iter().next().unwrap_or_default(),
+        )),
+        _ => {
+            let bad: Vec<&str> = names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| n.contains('*') || n.contains('/') || n.contains('\\'))
+                .collect();
+            if bad.is_empty() {
+                Ok(CompileTargets::List(names))
+            } else {
+                Err(format!(
+                    "A list of targets may hold exact document names only, and {} is a wildcard \
+                     or a file path. Nothing was compiled. Compile a wildcard or a file in a call of \
+                     its own, or list the documents by name.",
+                    bad.join(", ")
+                ))
+            }
+        }
+    }
 }
 
 /// I-1 (iris-legacy-kit#12): the run was refused for its `/verbose` qualifier, which
@@ -1997,7 +2068,13 @@ pub struct CompileParams {
         alias = "class",
         alias = "classname",
         alias = "className",
-        alias = "class_name"
+        alias = "class_name",
+        // #621: what the cohort sent when it meant several documents.
+        alias = "targets",
+        alias = "names",
+        alias = "classes",
+        alias = "files",
+        deserialize_with = "crate::tools::doc::lenient::de_string_or_list"
     )]
     pub target: String,
     #[serde(default = "default_flags")]
@@ -3224,9 +3301,13 @@ fn compile_failure(target: &str, payload: serde_json::Value) -> Result<CallToolR
     // intercepted earlier as STORAGE_STRIP_BLOCKED.
     let hint = match hint_5559(&first, None) {
         Some((h, _)) => h,
-        None => "If several errors are reported, fix the first and recompile — later errors are \
-                 often cascades of the first. Full compiler output is in console."
-            .to_string(),
+        // #623: a code with a specific explanation is not a cascade, so it does not get the
+        // generic "fix the first" sentence.
+        None => crate::tools::compile_hint::compile_code_hint(&first).unwrap_or_else(|| {
+            "If several errors are reported, fix the first and recompile — later errors are \
+             often cascades of the first. Full compiler output is in console."
+                .to_string()
+        }),
     };
     let mut payload = merge_hint(payload, &hint);
     // #263: LAST, on purpose. Everything above has already put a `hint` on this payload — either
@@ -5061,6 +5142,51 @@ fn library_frame_hint(abort: &str) -> Option<&'static str> {
     if abort.contains("RunUser+") {
         return None;
     }
+    // #620: the measured frame, split out of the JGService arm below, whose advice was wrong for it
+    // 9 times of 9. `initAdapterJG` is three lines (EnsLib.JavaGateway.Common, IRIS 2026.1):
+    //
+    //     Set tSC=..initJG()  Quit:$$$ISERR(tSC) tSC
+    //     If 0=..BusinessHost.%GetParameter("LOGCONNECTIONS") Set ..%logConnections=0
+    //     Quit $$$OK
+    //
+    // The only object it dereferences is `..BusinessHost`, and only on the line AFTER the JGService
+    // lookup returned OK. Measured on iid-e2e with `EnsLib.SQL.OutboundAdapter` newed up: no host
+    // → `<INVALID OREF>initAdapterJG+2`, with JGService empty or not; JGService naming a missing
+    // item → a status "No Config Item found for 'X'", never the abort; host set from
+    // `##class(Ens.BusinessProcess).%New("x")` and JGService empty → `initAdapterJG` returns OK.
+    // So at this frame the JGService checklist is ruled out by the frame itself.
+    //
+    // Not the refuted #209 draft: adapters DO instantiate with %New() (measured again here), and
+    // this says only what the method reads.
+    if abort.contains("INVALID OREF") && abort.contains("initAdapterJG+") {
+        return Some(
+            "This abort happened inside EnsLib.JavaGateway.Common, not in the code you sent. \
+             initAdapterJG reads the adapter's BusinessHost (`..BusinessHost.%GetParameter(...)`) \
+             right after its JGService lookup succeeded, so the adapter has NO BusinessHost — \
+             JGService and the production are not the problem at this frame. An adapter created \
+             with %New() works, but it needs a host object before OnInit/Connect: set \
+             `adapter.BusinessHost` (an Ens.BusinessProcess %New(\"x\") is accepted; \
+             Ens.BusinessOperation has no %New), then call Connect(). Or test the Business \
+             Operation through the running production instead of calling its adapter directly.",
+        );
+    }
+    // #620 item 2: the next abort once a host is set. `Prepare` and `DropStatement` call
+    // `..%JGProxy`, which only `ConnectJ` assigns and every disconnect clears (EnsLib.SQL.CommonJ,
+    // 2026.1), so an empty one means the adapter is not connected.
+    if abort.contains("INVALID OREF")
+        && abort.contains("^EnsLib.SQL.CommonJ")
+        && ["Prepare+", "PrepareProc+", "DropStatement+"]
+            .iter()
+            .any(|f| abort.contains(f))
+    {
+        return Some(
+            "This abort happened inside EnsLib.SQL.CommonJ, not in the code you sent: the adapter's \
+             JDBC proxy is empty, which means it is not connected. Call Connect() first and check \
+             the %Status it returns — an earlier Connect that failed, or a disconnect, leaves the \
+             proxy empty. The gateway connection itself can be tested with \
+             iris_gateway_manage(action=test).",
+        );
+    }
     if abort.contains("INVALID OREF")
         && (abort.contains("^EnsLib.JavaGateway.Common") || abort.contains("initAdapterJG"))
     {
@@ -6446,7 +6572,7 @@ impl IrisTools {
     }
 
     #[tool(
-        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. No Python required."
+        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Several exact names compile in one call: 'Pkg.A.cls,Pkg.B.cls' or a JSON array (a list may not hold a wildcard or a file path). Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. No Python required."
     )]
     async fn iris_compile(
         &self,
@@ -6462,7 +6588,7 @@ impl IrisTools {
                     &p.0,
                     "target",
                     &[
-                        "target (required, the class or routine to compile)",
+                        "target (required, the class or routine to compile, or several names separated by commas)",
                         "flags",
                         "namespace",
                         "force_writable",
@@ -6472,9 +6598,19 @@ impl IrisTools {
                 )
             }
         };
+        // #621: a list of names is compiled as a list. A single target keeps every path below.
+        let mut p = p;
+        let target_list = match split_compile_targets(&p.target) {
+            Ok(CompileTargets::One(t)) => {
+                p.target = t;
+                None
+            }
+            Ok(CompileTargets::List(names)) => Some(names),
+            Err(why) => return err_json("INVALID_PARAMS", &why),
+        };
         // #457: a path that names no file is refused here. It used to fall through to the
         // document-name path and reach Atelier as a name, where IRIS could answer a vacuous success.
-        if let Some(why) = missing_local_target(&p.target) {
+        if let Some(why) = missing_local_target(&p.target).filter(|_| target_list.is_none()) {
             return err_json("FILE_NOT_FOUND", &why);
         }
         let iris = self.get_iris_reloaded().await?;
@@ -6484,9 +6620,10 @@ impl IrisTools {
 
         // Local file path support: if target looks like a file path (contains / or \,
         // or ends with .cls/.mac/.inc and exists on disk), upload via Atelier PUT first.
-        let is_local_path = p.target.contains('/')
-            || p.target.contains('\\')
-            || (p.target.ends_with(".cls") && std::path::Path::new(&p.target).exists());
+        let is_local_path = target_list.is_none()
+            && (p.target.contains('/')
+                || p.target.contains('\\')
+                || (p.target.ends_with(".cls") && std::path::Path::new(&p.target).exists()));
         if is_local_path {
             let path = std::path::Path::new(&p.target);
             if path.exists() {
@@ -6617,7 +6754,9 @@ impl IrisTools {
         let mut scanned = 0usize;
         let mut listing_narrowed = false;
         let mut listing_filter_used: Option<String> = None;
-        let targets: Vec<String> = if p.target.contains('*') {
+        let targets: Vec<String> = if let Some(names) = target_list.clone() {
+            names
+        } else if p.target.contains('*') {
             match wildcard::expand_compile_wildcard(&iris, client, &namespace, &p.target).await {
                 Ok(wildcard::ExpandedTargets::Unqualified) => {
                     return unqualified_wildcard_error(&p.target, &namespace)
@@ -7686,7 +7825,8 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             inline_failed_tests(&test_cases);
 
         self.record_call("iris_test", completed);
-        ok_json(serde_json::json!({
+        let frame_hint = failed_tests_hint(&test_cases);
+        let mut result = serde_json::json!({
             "success": success,
             "completed": completed,
             "outcome": outcome,
@@ -7708,7 +7848,11 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             "failed_tests": failed_tests,
             "failed_tests_total": failed_tests_total,
             "failed_tests_truncated": failed_tests_truncated,
-        }))
+        });
+        if let Some(h) = frame_hint {
+            result["hint"] = serde_json::Value::String(h.into());
+        }
+        ok_json(result)
     }
 
     #[tool(
@@ -9063,11 +9207,19 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 // model to real schema discovery instead of more guessing. Prefer a TARGETED
                 // hint that names the typed tool for the specific guessed table (SQL-Gateway,
                 // namespace, production config); fall back to the generic discovery hint.
-                if let Some(h) = sql_lint::targeted_table_hint(&p.query) {
+                // #624: an HTML-escaped query first. Its error is a side effect of the escaping
+                // (`&amp;` comes back as "Field 'AMP' not found"), so every hint below would
+                // explain the side effect instead of the cause.
+                if let Some(h) = sql_lint::html_escape_hint(&p.query) {
+                    extra["hint"] = serde_json::Value::String(h.into());
+                } else if let Some(h) = sql_lint::targeted_table_hint(&p.query) {
                     extra["hint"] = serde_json::Value::String(h.into());
                 } else if sql_lint::is_table_not_found(msg) {
                     extra["hint"] =
                         serde_json::Value::String(sql_lint::TABLE_NOT_FOUND_HINT.into());
+                } else if let Some(h) = sql_lint::reserved_word_hint(msg) {
+                    // #624: names the word, so it outranks the generic -1 text below.
+                    extra["hint"] = serde_json::Value::String(h);
                 } else if let Some(h) = sql_lint::sqlcode_hint(msg) {
                     // #126: the table covered the two most common codes and stopped.
                     extra["hint"] = serde_json::Value::String(h.into());
@@ -13344,6 +13496,22 @@ fn underscored_member_names(content: &str) -> Vec<String> {
 /// next call, not a get_log two later, nor the Ens_Util.Log sweeps serving the same purpose.
 ///
 /// Pure and named so the FILTER and the CAP are testable without a live IRIS.
+/// #620 item 3: the library-frame explanation for an abort inside a TEST, which got none.
+///
+/// The same `<INVALID OREF>initAdapterJG+2…` abort reached `iris_test` from 10 users as a
+/// `runtime_error` failure with no hint, because `library_frame_hint` ran only on the
+/// `iris_execute` path. One hint for the run, from the first failure whose message has one: the
+/// cohort's suites failed several methods on the same abort, and the same sentence ten times is
+/// noise. Read from every failed case, not only the ten inlined, and not gated on `failure_kind`,
+/// which the stdout fallback never sets; `library_frame_hint` matches the trap text itself.
+pub(crate) fn failed_tests_hint(test_cases: &[serde_json::Value]) -> Option<&'static str> {
+    test_cases
+        .iter()
+        .filter(|c| c["status"] == "failed")
+        .filter_map(|c| c["failure_message"].as_str())
+        .find_map(library_frame_hint)
+}
+
 pub fn inline_failed_tests(
     test_cases: &[serde_json::Value],
 ) -> (Vec<serde_json::Value>, usize, bool) {
@@ -15973,16 +16141,88 @@ mod library_frame_tests {
     /// The measured frame, 9 envelopes across 6 of 14 students, all with NO hint.
     const MEASURED: &str = "ERROR: <INVALID OREF> 192 initAdapterJG+2^EnsLib.JavaGateway.Common.1";
 
+    /// Another frame in the same routine: it still gets the JGService checklist, which #620 did
+    /// not measure as wrong anywhere but at `initAdapterJG`.
+    const OTHER_JG_FRAME: &str = "ERROR: <INVALID OREF> 77 initJG+5^EnsLib.JavaGateway.Common.1";
+
     #[test]
     fn the_measured_frame_no_longer_comes_back_silent() {
         let h = abort_hint(MEASURED).expect("this frame produced no hint at all, 9 times of 9");
-        assert!(h.contains("JGService"), "{h}");
-        assert!(
-            h.contains("EnsLib.JavaGateway.Service"),
-            "must name the item type that has to exist: {h}"
-        );
+        // #620: the frame itself rules JGService out, so the hint names the host instead.
+        assert!(h.contains("NO BusinessHost"), "{h}");
+        assert!(h.contains("Connect()"), "{h}");
         // It must tell the caller to stop reading their own script for the bug.
         assert!(h.contains("not in the code you sent"), "{h}");
+    }
+
+    /// #620: the checklist that sent 9 of 9 callers to check three things that were fine must not
+    /// come back for this frame.
+    #[test]
+    fn the_initadapterjg_frame_does_not_send_the_caller_to_check_jgservice() {
+        let h = abort_hint(MEASURED).unwrap();
+        assert!(
+            !h.contains(gateway_manage::JGSERVICE_REQUIREMENT),
+            "the JGService checklist is back on the frame that rules it out: {h}"
+        );
+        assert!(!h.contains("Check, in this order"), "{h}");
+        // Any offset of the frame, not only the one measured: the method has one dereference.
+        let other_offset = MEASURED.replace("initAdapterJG+2", "initAdapterJG+3");
+        assert_eq!(abort_hint(&other_offset), abort_hint(MEASURED));
+    }
+
+    /// #620 item 3: the same abort inside a test, as `iris_test` shapes it (the #5002 wrapper
+    /// around the trap, which is how `ErrorDescription` arrives).
+    #[test]
+    fn a_test_that_aborted_in_the_adapter_gets_the_same_hint() {
+        let case = |status: &str, msg: &str| serde_json::json!({"status": status, "failure_message": msg, "failure_kind": "runtime_error"});
+        let aborted = "ERROR #5002: ObjectScript error: <INVALID OREF>initAdapterJG+2^EnsLib.JavaGateway.Common.1";
+        let cases = vec![
+            case("passed", ""),
+            case("failed", "AssertEquals: 1 vs 2"),
+            case("failed", aborted),
+            case("failed", aborted),
+        ];
+        assert_eq!(failed_tests_hint(&cases), library_frame_hint(aborted));
+        assert!(failed_tests_hint(&cases)
+            .unwrap()
+            .contains("NO BusinessHost"));
+        // A PASSED case carrying the text is not a failure to explain.
+        assert_eq!(failed_tests_hint(&[case("passed", aborted)]), None);
+        // Failures with no known frame: no hint, rather than a borrowed one.
+        assert_eq!(failed_tests_hint(&cases[..2]), None);
+        // The stdout fallback sets no failure_kind; the trap text alone is enough.
+        let no_kind = vec![serde_json::json!({"status": "failed", "failure_message": aborted})];
+        assert!(failed_tests_hint(&no_kind).is_some());
+    }
+
+    /// #620 item 2: the abort once a host is set and Connect was not called (or failed).
+    #[test]
+    fn an_unconnected_jdbc_proxy_says_connect_first() {
+        for frame in [
+            "ERROR: <INVALID OREF> 9 DropStatement+2^EnsLib.SQL.CommonJ.1",
+            "ERROR: <INVALID OREF> 9 Prepare+1^EnsLib.SQL.CommonJ.1",
+            "ERROR: <INVALID OREF> 9 PrepareProc+1^EnsLib.SQL.CommonJ.1",
+        ] {
+            let h = abort_hint(frame).unwrap_or_else(|| panic!("no hint for {frame}"));
+            assert!(
+                h.contains("not connected") && h.contains("Connect()"),
+                "{frame}: {h}"
+            );
+        }
+        // Another signal, or another routine, at the same member name is not this cause.
+        assert_eq!(
+            library_frame_hint("ERROR: <UNDEFINED> 9 Prepare+1^EnsLib.SQL.CommonJ.1"),
+            None
+        );
+        assert_eq!(
+            library_frame_hint("ERROR: <INVALID OREF> 9 Prepare+1^My.App.Thing.1"),
+            None
+        );
+        // And a CommonJ frame the source reading did not cover gets nothing invented.
+        assert_eq!(
+            library_frame_hint("ERROR: <INVALID OREF> 9 Fetch+4^EnsLib.SQL.CommonJ.1"),
+            None
+        );
     }
 
     /// #343: `iris_gateway_manage` needs the same requirement text, and a second copy would be a
@@ -16000,7 +16240,7 @@ mod library_frame_tests {
             "the shared const stopped being the requirement sentence: {requirement}"
         );
         assert!(
-            abort_hint(MEASURED).unwrap().contains(requirement),
+            abort_hint(OTHER_JG_FRAME).unwrap().contains(requirement),
             "the #209 abort hint has its own copy again — one of the two will drift"
         );
         // And the second user: the healthy path of iris_gateway_manage, which is where a caller
@@ -16021,10 +16261,25 @@ mod library_frame_tests {
     /// The false claim the issue explicitly forbids: adapters DO instantiate and work when
     /// newed up (measured on 2026.1 — it is Ens.BusinessOperation/BusinessService that do
     /// not). One appearance of that sentence would invalidate the whole hint.
+    ///
+    /// #620 took "BusinessHost" off the forbidden list. It stood in for the refuted sentence, and
+    /// #209 itself asked for the wording to be checked against `initAdapterJG`; that method's
+    /// one dereference IS `..BusinessHost`, and a host-less adapter aborts there (measured). The
+    /// refuted claim — that a newed-up adapter cannot work — stays forbidden, in both hints.
     #[test]
     fn the_hint_never_claims_an_adapter_cannot_be_instantiated() {
-        let h = abort_hint(MEASURED).unwrap();
-        for forbidden in ["BusinessHost", "does not connect outside", "by design"] {
+        let h = format!(
+            "{} {}",
+            abort_hint(MEASURED).unwrap(),
+            abort_hint(OTHER_JG_FRAME).unwrap()
+        );
+        assert!(h.contains("created with %New() works"), "{h}");
+        for forbidden in [
+            "does not connect outside",
+            "by design",
+            "cannot be instantiated",
+            "cannot be created",
+        ] {
             assert!(
                 !h.contains(forbidden),
                 "the hint reintroduced the refuted %New() claim ('{forbidden}'): {h}"
