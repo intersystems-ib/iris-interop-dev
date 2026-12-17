@@ -76,6 +76,7 @@ mod discovery_tests;
 mod doc_put_runs_the_test;
 mod docs_are_not_silently_ignored;
 mod every_env_change_is_restored;
+mod every_iris_request_says_who_sent_it;
 mod every_refusal_names_a_remedy;
 mod every_test_file_is_in_the_suite;
 mod execute_method_names_what_was_missing;

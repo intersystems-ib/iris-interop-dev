@@ -55,7 +55,9 @@ impl SkillRegistry {
     pub async fn load_from_github_at(&mut self, raw_base: &str, owner_repo: &str) -> Result<()> {
         let raw_base = raw_base.trim_end_matches('/');
         let client = Client::builder()
-            .user_agent("iris-agentic-dev/0.3.1")
+            // #504: product and version only. This goes to GitHub, an outside service, so it carries
+            // neither IRIS_AGENT_LABEL nor the MCP client's name.
+            .user_agent(concat!("iris-interop-dev/", env!("CARGO_PKG_VERSION")))
             .build()?;
 
         let (owner, repo) = owner_repo

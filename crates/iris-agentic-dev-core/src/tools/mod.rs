@@ -5487,6 +5487,8 @@ pub struct IrisTools {
     /// and retry, which was reproducible on 0.13.0. Reopening now needs a restart, where an
     /// operator is present.
     write_gate_latched: Arc<std::sync::atomic::AtomicBool>,
+    /// #504: the shared client rebuilt once the MCP client's name is known; see `http_client`.
+    peer_client: Arc<std::sync::OnceLock<reqwest::Client>>,
     /// #625: the once-per-session redirect hints already shown on a successful `iris_execute`.
     shown_success_hints: Arc<std::sync::Mutex<HashSet<&'static str>>>,
     /// The PRUNED router. Both `list_tools` and `call_tool` read this one — see the
@@ -6340,6 +6342,7 @@ impl IrisTools {
             toolset,
             write_gate_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shown_success_hints: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            peer_client: Arc::new(std::sync::OnceLock::new()),
             tool_router: router,
         })
     }
@@ -6566,8 +6569,21 @@ impl IrisTools {
         conn.config_parse_error = None;
         tracing::info!("iris-agentic-dev: hot-reloaded connection from .iris-agentic-dev.toml");
     }
+    /// The shared Atelier client.
+    ///
+    /// #504: `self.client` is built at startup, before the MCP client has said who it is, so its
+    /// User-Agent has no client part. Once [`crate::iris::user_agent::client_known`], the client is
+    /// rebuilt ONCE with the full User-Agent. Nothing else changes: both clients keep their cookies
+    /// in the process's shared store (`IrisConnection::http_client`), so they ride the same CSP
+    /// session. If the rebuild fails the startup client is kept — a missing client part is a
+    /// smaller loss than a tool that cannot reach IRIS.
     fn http_client(&self) -> &reqwest::Client {
-        &self.client
+        if !crate::iris::user_agent::client_known() {
+            return &self.client;
+        }
+        self.peer_client.get_or_init(|| {
+            IrisConnection::http_client().unwrap_or_else(|_| (*self.client).clone())
+        })
     }
     /// Issue #2: telemetry keyed on Result::is_ok() undercounted failures —
     /// tool errors travel as Ok(CallToolResult{is_error: true}). This is the
@@ -12218,6 +12234,18 @@ impl ServerHandler for IrisTools {
             return self
                 .scratch_write_blocked_error(&request.name)
                 .map(Into::into);
+        }
+        // #504: the client's own `clientInfo` joins the User-Agent of every IRIS request from here
+        // on. Read at the first call rather than in `initialize`, so the default `initialize` (and
+        // its protocol negotiation) stays rmcp's own; set once, because a stdio session's client
+        // cannot change.
+        if !crate::iris::user_agent::client_known() {
+            if let Some(info) = context.peer.peer_info() {
+                crate::iris::user_agent::set_client(
+                    &info.client_info.name,
+                    &info.client_info.version,
+                );
+            }
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await

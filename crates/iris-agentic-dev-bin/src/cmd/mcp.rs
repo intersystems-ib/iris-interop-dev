@@ -194,6 +194,8 @@ fn not_combinable_toolset(value: &str, member: &str) -> String {
 
 impl McpCommand {
     pub async fn run(mut self) -> Result<()> {
+        // #504: requests to IRIS from this process say `(mcp; …)`, not `(cli)`.
+        iris_agentic_dev_core::iris::user_agent::set_mode_mcp();
         if let Some(ws) = self.flags_problem()? {
             self.workspace = ws;
         }

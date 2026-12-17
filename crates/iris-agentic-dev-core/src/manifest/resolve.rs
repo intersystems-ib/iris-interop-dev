@@ -171,7 +171,12 @@ pub async fn resolve_github_version_at(
         repo
     );
     let client = reqwest::Client::builder()
-        .user_agent("iris-agentic-dev/resolver")
+        // #504: product and version only (GitHub is an outside service; no label, no client).
+        .user_agent(concat!(
+            "iris-interop-dev/",
+            env!("CARGO_PKG_VERSION"),
+            " resolver"
+        ))
         .build()?;
 
     // #87: unauthenticated GitHub allows 60 requests/hour PER IP, shared by every job on a

@@ -191,6 +191,7 @@ pub async fn probe_atelier(
     // Bug 24: for the public API we still create a client here, but internal callers
     // (localhost scan, docker probe) reuse a shared client via probe_atelier_with_client.
     let client = reqwest::Client::builder()
+        .user_agent(crate::iris::user_agent::header())
         .timeout(Duration::from_millis(timeout_ms))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -348,6 +349,7 @@ async fn discover_iris_cascade(explicit: Option<IrisConnection>) -> IrisDiscover
     let namespace = std::env::var("IRIS_NAMESPACE").unwrap_or_else(|_| "USER".to_string());
 
     let scan_client = match reqwest::Client::builder()
+        .user_agent(crate::iris::user_agent::header())
         .timeout(Duration::from_millis(100))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -540,6 +542,7 @@ async fn probe_atelier_for_container(
     port_ss: Option<u16>,
 ) -> DiscoveryResult {
     let client = match reqwest::Client::builder()
+        .user_agent(crate::iris::user_agent::header())
         .timeout(Duration::from_millis(2000))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -686,6 +689,7 @@ async fn discover_via_docker() -> Option<IrisConnection> {
 
     // Bug 24: create a single shared HTTP client for all docker probes.
     let probe_client = match reqwest::Client::builder()
+        .user_agent(crate::iris::user_agent::header())
         .timeout(Duration::from_millis(500))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is

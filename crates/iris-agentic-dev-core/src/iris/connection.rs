@@ -1690,6 +1690,7 @@ impl IrisConnection {
         store: std::sync::Arc<crate::iris::csp_session::CspSessionStore>,
     ) -> anyhow::Result<reqwest::Client> {
         Ok(reqwest::Client::builder()
+            .user_agent(crate::iris::user_agent::header())
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
             .danger_accept_invalid_certs(tls_checks_off())
@@ -1743,6 +1744,8 @@ impl IrisConnection {
     /// The settings every Atelier client shares, before its cookie store is chosen.
     fn atelier_client_builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
+            // #504: every Atelier client says who it is; see `user_agent`.
+            .user_agent(crate::iris::user_agent::header())
             .timeout(std::time::Duration::from_secs(30))
             .danger_accept_invalid_certs(tls_checks_off())
             .tcp_keepalive(std::time::Duration::from_secs(20)) // prevent NAT/firewall from silently dropping idle connections (#44)
