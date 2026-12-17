@@ -96,7 +96,8 @@ impl Action {
 /// `the_advertised_enum_is_the_action_list` runs the mapping for every advertised value.
 pub fn parse_action(raw: &str) -> Option<Action> {
     match raw.trim().to_lowercase().as_str() {
-        "probe" => Some(Action::Probe),
+        // #627: `status` is what a caller reaches for first (2 cohort calls); probe is what it means.
+        "probe" | "status" => Some(Action::Probe),
         "list" => Some(Action::List),
         "test" => Some(Action::Test),
         "create" => Some(Action::Create),

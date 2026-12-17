@@ -634,6 +634,10 @@ pub struct GatewayQueryParams {
     /// "PG_COCINA"). This tool never accepts a host, user, or password: the credential stays in
     /// the IRIS gateway definition, which is the point — running `psql` by hand puts PGPASSWORD
     /// into the transcript and shell history.
+    ///
+    /// #627: may be omitted when the instance defines exactly ONE connection, which is then used
+    /// and named in `connection_defaulted`; with several, the refusal lists them.
+    #[serde(default)]
     pub connection: String,
     /// A read-only SELECT to run on the EXTERNAL database, in THAT database's SQL dialect (not
     /// IRIS SQL). Mutating statements are refused and never sent.
@@ -648,6 +652,46 @@ pub struct GatewayQueryParams {
     pub namespace: Option<String>,
 }
 
+/// #627: the one SQL Gateway connection this namespace defines, or why there is not exactly one (with
+/// the names, when they could be read). An unreadable list is said to be unreadable, never "none".
+async fn only_connection(
+    iris: &crate::iris::connection::IrisConnection,
+    client: &reqwest::Client,
+    namespace: &str,
+) -> Result<String, (String, Vec<String>)> {
+    use crate::tools::gateway_manage::{list_sql, parse_listing, GatewayListing};
+    let body = iris
+        .query(&list_sql(), vec![], namespace, client)
+        .await
+        .map_err(|e| {
+            (
+                format!("The connection list could not be read either ({e}), so none was chosen."),
+                vec![],
+            )
+        })?;
+    match parse_listing(&body) {
+        GatewayListing::Found { rows, .. } if rows.len() == 1 => Ok(rows[0].name.clone()),
+        GatewayListing::Found { rows, .. } => Err((
+            format!(
+                "This instance defines {} connections, so none was chosen: pass one of \
+                 `available_connections`.",
+                rows.len()
+            ),
+            rows.into_iter().map(|r| r.name).collect(),
+        )),
+        GatewayListing::Empty => Err((
+            "This instance defines no SQL Gateway connection; create one with \
+             iris_gateway_manage(action=create)."
+                .into(),
+            vec![],
+        )),
+        GatewayListing::Unavailable { detail } => Err((
+            format!("The connection list could not be read ({detail}), so none was chosen."),
+            vec![],
+        )),
+    }
+}
+
 pub async fn handle_gateway_query(
     iris: &crate::iris::connection::IrisConnection,
     client: &reqwest::Client,
@@ -657,12 +701,30 @@ pub async fn handle_gateway_query(
 
     let connection = p.connection.trim();
     if connection.is_empty() {
-        return crate::tools::envelope::fail_with(
-            "MISSING_PARAMS",
-            "'connection' is required — the NAME of a SQL Gateway connection configured on this \
-             IRIS instance. Nothing was run.",
-            serde_json::json!({ "namespace": namespace }),
-        );
+        // #627: the only connection is the one meant; several (or none) are a question for the
+        // caller, answered with the names so the retry is one step.
+        return match only_connection(iris, client, &namespace).await {
+            Ok(name) => {
+                let again = GatewayQueryParams {
+                    connection: name.clone(),
+                    ..p
+                };
+                let r = Box::pin(handle_gateway_query(iris, client, again)).await;
+                crate::tools::envelope::annotate(
+                    r,
+                    "connection_defaulted",
+                    serde_json::Value::String(name),
+                )
+            }
+            Err((why, names)) => crate::tools::envelope::fail_with(
+                "MISSING_PARAMS",
+                &format!(
+                    "'connection' is required — the NAME of a SQL Gateway connection configured \
+                     on this IRIS instance. {why} Nothing was run."
+                ),
+                serde_json::json!({ "namespace": namespace, "available_connections": names }),
+            ),
+        };
     }
     let sql = p.query.trim();
     if sql.is_empty() {

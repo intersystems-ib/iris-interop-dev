@@ -368,6 +368,8 @@ pub mod formal_spec;
 pub mod gateway;
 pub mod gateway_manage;
 // #532: globals for the `routines` profile — subscript handling and $DATA.
+#[cfg(test)]
+mod cohort_alias_tests;
 pub mod global;
 pub mod hl7_schema;
 pub mod info;
@@ -2714,7 +2716,44 @@ fn unknown_params_warning(unknown: &[String]) -> serde_json::Value {
 /// no IRIS connection, so this is unit-testable with nothing but a `LogStore` — no
 /// connection, no runtime. Mirrors `search::handle_iris_search`, which is already handed
 /// the store rather than `&self`.
+/// #627: `log_id="latest"` (2 cohort users) is the most recent entry this session stored. Resolved
+/// here, before every other rule, so the rest of the tool sees an ordinary id; the answer carries
+/// `resolved_from: "latest"` beside the real `log_id`. An empty store is LOG_NOT_FOUND that says the
+/// store is empty, not that some id is missing.
 fn get_log_impl(
+    store: &Arc<std::sync::Mutex<log_store::LogStore>>,
+    mut p: GetLogParams,
+) -> Result<CallToolResult, McpError> {
+    let is_latest = |v: &Option<String>| {
+        v.as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest"))
+    };
+    if !is_latest(&p.id) && !is_latest(&p.log_id) {
+        return get_log_impl_by_id(store, p);
+    }
+    let latest = store.lock().unwrap_or_else(|e| e.into_inner()).latest_id();
+    let Some(id) = latest else {
+        return envelope::fail_with(
+            "LOG_NOT_FOUND",
+            "log_id=\"latest\" names the most recent stored result, and this session has stored \
+             none (or all have expired). A tool stores one only when its result is too large to \
+             return inline; the response that did so carries its log_id.",
+            serde_json::json!({ "hint": GET_LOG_HINT }),
+        );
+    };
+    for slot in [&mut p.id, &mut p.log_id] {
+        if is_latest(slot) {
+            *slot = Some(id.clone());
+        }
+    }
+    envelope::annotate(
+        get_log_impl_by_id(store, p),
+        "resolved_from",
+        serde_json::Value::String("latest".into()),
+    )
+}
+
+fn get_log_impl_by_id(
     store: &Arc<std::sync::Mutex<log_store::LogStore>>,
     p: GetLogParams,
 ) -> Result<CallToolResult, McpError> {
