@@ -116,6 +116,14 @@ pub fn header() -> reqwest::header::HeaderValue {
     })
 }
 
+/// The ONLY way this crate starts a client that talks to IRIS: a reqwest builder that already carries
+/// [`header`]. Every IRIS client is built from it, so none can lose the header by being written
+/// without it; `every_reqwest_client_is_built_in_one_place` (tests/every_iris_request_says_who_sent_it.rs)
+/// refuses a `Client::builder()` anywhere else.
+pub fn iris_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(header())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

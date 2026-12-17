@@ -184,3 +184,76 @@ async fn the_mcp_server_names_its_mode_label_and_client() {
         describe(&rs)
     );
 }
+
+/// The structural half of #504. The behaviour test above can reach four builders; the discovery
+/// scans, the container probe and the exit-time logout are not reachable from a test without a
+/// Docker daemon or a process exit. So the header is put in ONE builder,
+/// `user_agent::iris_client_builder`, which the test above exercises, and this test refuses a
+/// reqwest client started anywhere else in production code. Measured by mutation: removing the header
+/// from any one of the seven hand-written builders this replaced left 4 of them green.
+///
+/// Comments and string literals are masked and `#[cfg(test)] mod`s removed, so a doc comment that
+/// names the construct cannot satisfy or trip it.
+#[test]
+fn every_reqwest_client_is_built_in_one_place() {
+    use crate::rust_source_scan::{mask_of, strip_test_mods};
+    // Files allowed to start their own client, and why. None of them talks to IRIS.
+    const ALLOWED: &[(&str, &str)] = &[
+        ("iris/user_agent.rs", "the one IRIS builder"),
+        ("skills/mod.rs", "GitHub; product token only, by design"),
+        ("manifest/resolve.rs", "GitHub; product token only, by design"),
+        ("generate.rs", "the LLM provider for the generate tools"),
+    ];
+    const STARTS: &[&str] = &["Client::builder()", "ClientBuilder::new()", "Client::new()"];
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .to_path_buf();
+    let mut files = Vec::new();
+    for krate in ["iris-agentic-dev-core", "iris-agentic-dev-bin"] {
+        collect_rs(&crates.join(krate).join("src"), &mut files);
+    }
+    assert!(files.len() > 20, "control: walked {} files", files.len());
+    let mut offenders = Vec::new();
+    let mut allowed_seen = Vec::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).expect("read");
+        let code: String = mask_of(&strip_test_mods(&text)).into_iter().collect();
+        let hits: usize = STARTS.iter().map(|s| code.matches(s).count()).sum();
+        if hits == 0 {
+            continue;
+        }
+        let rel = f
+            .strip_prefix(crates.join("iris-agentic-dev-core").join("src"))
+            .unwrap_or(f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if ALLOWED.iter().any(|(a, _)| *a == rel) {
+            allowed_seen.push(rel);
+        } else {
+            offenders.push(format!("{rel}: {hits}"));
+        }
+    }
+    // CONTROL: the scan finds the one builder that must exist, through the same mask.
+    assert!(
+        allowed_seen.iter().any(|r| r == "iris/user_agent.rs"),
+        "control: the scan did not find iris_client_builder's own Client::builder() — it would \
+         pass on anything (seen: {allowed_seen:?})"
+    );
+    assert!(
+        offenders.is_empty(),
+        "a reqwest client is started outside iris_client_builder, so its requests carry no \
+         User-Agent: {offenders:?}. Build it with crate::iris::user_agent::iris_client_builder()."
+    );
+}
+
+fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).expect("read_dir").flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_rs(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
