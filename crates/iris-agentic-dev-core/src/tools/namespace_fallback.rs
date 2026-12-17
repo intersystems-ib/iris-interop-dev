@@ -77,7 +77,14 @@ pub fn choose(
         return None;
     }
     if needs_interop(target) {
-        return interop.and_then(|l| l.first()).cloned();
+        // USER when it is interop-enabled, else the first one listed. Measured on IRIS for Health
+        // 2026.1: the first listed was HSCUSTOM, a system namespace a reader would not expect.
+        let list = interop?;
+        return list
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case("USER"))
+            .or_else(|| list.first())
+            .cloned();
     }
     // A `%` class: any namespace has it. USER when present (the conventional one), else the first
     // non-system namespace, else whatever is there.
@@ -222,6 +229,16 @@ mod tests {
             None
         );
         assert_eq!(choose("DONOTUSE", "Ens.Director", &avail, Some(&[])), None);
+        assert_eq!(
+            choose(
+                "DONOTUSE",
+                "EnsLib.X",
+                &avail,
+                Some(&s(&["HSCUSTOM", "USER"]))
+            ),
+            Some("USER".into()),
+            "USER is preferred when it is interop-enabled"
+        );
     }
 
     #[test]

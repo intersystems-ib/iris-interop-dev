@@ -149,6 +149,19 @@ const CASES: &[Case] = &[
         expect: Expect::Silent,
         pre330: true,
     },
+    // #625: a read that OPENS each row as an object is not one iris_query can replace.
+    Case {
+        what: "a SELECT whose rows are opened with %OpenId keeps the redirect off",
+        code: r#"set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT ID FROM Cocina.Menus") while rs.%Next() { set o=##class(Cocina.Menu).%OpenId(rs.ID) write o.Name,! }"#,
+        expect: Expect::Silent,
+        pre330: false,
+    },
+    Case {
+        what: "a SELECT whose rows are opened with %Open keeps the redirect off",
+        code: r#"set rs=##class(%SQL.Statement).%ExecDirect(,"SELECT ID FROM Cocina.Menus") while rs.%Next() { set o=##class(Cocina.Menu).%Open($lb(rs.ID)) write o.Name,! }"#,
+        expect: Expect::Silent,
+        pre330: false,
+    },
     // ── #330: Ens.Director → iris_production / iris_production_item ──────────────────────
     // These six share ONE hint by design; each row asserts that the hint names the action
     // for the Ens.Director entry point the snippet actually called.

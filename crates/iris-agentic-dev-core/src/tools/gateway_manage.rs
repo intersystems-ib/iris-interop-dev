@@ -2218,7 +2218,10 @@ mod tests {
         }
         // The control: something NOT advertised must not resolve, or the loop above would pass on a
         // parser that accepts everything.
-        assert_eq!(parse_action("status"), None);
+        // (`status` used to be this control. #627 made it a deliberate, unadvertised alias of probe,
+        // pinned in cohort_alias_tests; an alias is not an advertised value, so the distinctness
+        // check above is unaffected.)
+        assert_eq!(parse_action("stats"), None);
         assert_eq!(parse_action("drop"), None);
         assert_eq!(parse_action(""), None);
         // Case and surrounding space are the caller's, not the contract's.

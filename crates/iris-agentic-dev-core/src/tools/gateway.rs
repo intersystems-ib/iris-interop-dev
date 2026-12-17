@@ -635,8 +635,9 @@ pub struct GatewayQueryParams {
     /// the IRIS gateway definition, which is the point — running `psql` by hand puts PGPASSWORD
     /// into the transcript and shell history.
     ///
-    /// #627: may be omitted when the instance defines exactly ONE connection, which is then used
-    /// and named in `connection_defaulted`; with several, the refusal lists them.
+    /// May be omitted when the instance defines exactly ONE connection, which is then used and
+    /// named in `connection_defaulted`; with several, the refusal lists them.
+    // #627 (kept out of the doc comment above: that text is the advertised schema).
     #[serde(default)]
     pub connection: String,
     /// A read-only SELECT to run on the EXTERNAL database, in THAT database's SQL dialect (not

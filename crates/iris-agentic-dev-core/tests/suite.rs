@@ -75,6 +75,7 @@ mod credential_create_names_the_real_failure;
 mod discovery_tests;
 mod doc_put_runs_the_test;
 mod docs_are_not_silently_ignored;
+mod each_cohort_alias_reaches_iris;
 mod every_env_change_is_restored;
 mod every_iris_request_says_who_sent_it;
 mod every_refusal_names_a_remedy;
