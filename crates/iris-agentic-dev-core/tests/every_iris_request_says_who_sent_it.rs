@@ -201,7 +201,10 @@ fn every_reqwest_client_is_built_in_one_place() {
     const ALLOWED: &[(&str, &str)] = &[
         ("iris/user_agent.rs", "the one IRIS builder"),
         ("skills/mod.rs", "GitHub; product token only, by design"),
-        ("manifest/resolve.rs", "GitHub; product token only, by design"),
+        (
+            "manifest/resolve.rs",
+            "GitHub; product token only, by design",
+        ),
         ("generate.rs", "the LLM provider for the generate tools"),
     ];
     const STARTS: &[&str] = &["Client::builder()", "ClientBuilder::new()", "Client::new()"];
