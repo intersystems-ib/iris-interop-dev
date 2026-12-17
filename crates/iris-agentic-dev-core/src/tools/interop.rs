@@ -501,7 +501,7 @@ const INTEROP_PROBE_SQL: &str =
 /// Costs one round trip per namespace instead of one in total. That is acceptable here and
 /// nowhere else: this runs only after the pre-flight has already decided the answer is "no
 /// interop in this namespace", so it is a diagnostic on a path that has already failed.
-async fn list_interop_namespaces(
+pub(crate) async fn list_interop_namespaces(
     iris: &IrisConnection,
     client: &reqwest::Client,
 ) -> Option<String> {

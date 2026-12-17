@@ -375,6 +375,7 @@ pub mod int_frame;
 pub mod interop;
 pub mod line_edit;
 pub mod log_store;
+pub mod namespace_fallback;
 pub mod near_miss;
 pub mod production_xdata;
 pub mod prop_collision;
@@ -9853,6 +9854,21 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     ) -> Result<CallToolResult, McpError> {
         let iris = self.get_iris_reloaded().await?;
         let client = self.http_client();
+        // #627: a system-class pattern with `namespace` omitted and a default namespace the
+        // instance does not have reads from a namespace that has the classes, and says so.
+        if namespace_fallback::is_system_pattern(&p.query) && p.namespace.is_none() {
+            let default_ns = interop::resolve_namespace(None, Some(&iris));
+            if let Some(fb) =
+                namespace_fallback::decide(&iris, client, None, &default_ns, p.query.trim()).await
+            {
+                let again = SymbolsParams {
+                    namespace: Some(fb.used.clone()),
+                    ..p
+                };
+                let r = Box::pin(self.iris_symbols(Parameters(again))).await;
+                return namespace_fallback::annotate(r, &fb);
+            }
+        }
         // #398: ask for one more than wanted, so a truncated answer can say so.
         let (sql, params) = translate_symbols_query(probe_limit(p.limit), &p.query);
         let namespace = interop::resolve_namespace(p.namespace.as_deref(), Some(&iris));
@@ -9995,6 +10011,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     ) -> Result<CallToolResult, McpError> {
         // #211: Described is infallible, so a synonym the aliases do not cover
         // reaches HERE and gets this server's envelope, not rmcp's bare -32602.
+        let raw_args = p.0.clone();
         let p: IntrospectParams = match serde_json::from_value(p.0.clone()) {
             Ok(v) => v,
             Err(e) => {
@@ -10022,6 +10039,18 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         let class_name =
             expand_percent_class(&p.class_name).unwrap_or_else(|| p.class_name.clone());
         let expanded_from = (class_name != p.class_name).then(|| p.class_name.clone());
+        // #627: a system class with `namespace` omitted and a default namespace the instance does
+        // not have is read from a namespace that has it, and the answer says which.
+        if p.namespace.is_none() && namespace_fallback::is_system_class(&class_name) {
+            if let Some(fb) =
+                namespace_fallback::decide(&iris, client, None, &namespace, &class_name).await
+            {
+                let mut again = raw_args.clone();
+                again["namespace"] = serde_json::Value::String(fb.used.clone());
+                let r = Box::pin(self.docs_introspect(Parameters(Described::new(again)))).await;
+                return namespace_fallback::annotate(r, &fb);
+            }
+        }
         // #102 P0: both queries used to end in `.unwrap_or_default()`, so ANY failure —
         // a namespace that does not exist, a wrong password, a 500 — became
         // `{"success":true,"methods":null,"properties":null}`. A class that genuinely has no
