@@ -377,6 +377,7 @@ pub mod int_frame;
 pub mod interop;
 pub mod line_edit;
 pub mod log_store;
+pub mod method_braces;
 pub mod namespace_fallback;
 pub mod near_miss;
 pub mod production_xdata;

@@ -219,6 +219,7 @@ const REMEDIES: &[(&str, &str)] = &[
     ("TIMEOUT", "the operation did not finish inside its budget and may STILL be running on the server; check the instance's state, then raise timeout or narrow the work before retrying"),
     ("TOOL_NOT_IN_TOOLSET", "the tool exists in this build but the running toolset does not include it; restart the server with --toolset baseline (or IRIS_TOOLSET=baseline) if you need it"),
     ("TOO_BROAD", "the wildcard matched more documents than one request may queue and nothing ran; add the next package level to narrow it and proceed in parts"),
+    ("UNBALANCED_METHOD_BODY", "the line edit was refused before anything was written, because it would leave a method body's braces unbalanced and IRIS would then re-lay-out lines the edit did not send; send the opening and closing brace in the same call (one insert_lines with the whole block), or upload the finished class with iris_doc(mode=put)"),
     ("UNKNOWN_ACTION", "the action is not one this tool accepts; the payload lists the valid actions — resend with one of them"),
     ("UNKNOWN_SEGMENT_OR_CATEGORY", "the segment or category is not defined in that schema version; list what the version defines and use one of those names"),
     ("UNKNOWN_TOOL", "no tool of that name exists in this build; list the advertised tools and use one of those names, and check the build with check_config if you expected it to be there"),
