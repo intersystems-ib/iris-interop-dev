@@ -1281,7 +1281,7 @@ pub async fn interop_production_start_impl(
     // Bug 7: use params.namespace, not iris.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "state": "Running"}))
             } else {
@@ -1335,7 +1335,7 @@ pub async fn interop_production_stop_impl(
     // Bug 7: use params.namespace, not iris.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 // #205, the sibling literal with lower blast radius: an OK from
                 // StopProduction was reported as the asserted state "Stopped" without
@@ -1413,7 +1413,7 @@ pub async fn interop_production_update_impl(
     // Bug 7: use params.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "message": "Production updated"}))
             } else if let Some(hint) = production_not_registered_hint(raw) {
@@ -1465,7 +1465,7 @@ pub async fn interop_production_recover_impl(
     // Bug 7: use params.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 // #205: RecoverProduction() cleans up a TROUBLED instance; it does not start
                 // one, and it returns without acting at all when the production is not
@@ -2267,7 +2267,7 @@ Write "OK""#,
     );
     match exec_http(iris, &code, namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "item": item, "state": "restarted"}))
             } else if let Some(hint) = restart_disabled_hint(raw, item) {
@@ -2894,8 +2894,27 @@ pub const UPDATE_PRODUCTION_KEEPING_DEVICE: &str =
 /// This is belt to the generator's braces: `build_exec_class` now detects a moved device and
 /// returns `ERROR($DEVICE)` rather than a truncated success, so a site missed here is reported
 /// instead of silent. This makes the output survive rather than merely be accounted for.
+///
+/// The bracket ends with [`VERDICT_MARK`] on a line of its own, because the call can also WRITE: on
+/// the IRIS that CI runs, `StartProduction` printed `…: Production 'P' starting...` and `…started.`
+/// to the device, so the `OK` written after it arrived as `…started.OK` and a production that had
+/// started was reported as INTEROP_ERROR. Read the verdict with [`lifecycle_verdict`].
 pub fn restoring_device(stmts: &str) -> String {
-    format!("Set tIO=$IO {stmts} Use tIO")
+    format!("Set tIO=$IO {stmts} Use tIO Write !,\"{VERDICT_MARK}\"")
+}
+
+/// Written by [`restoring_device`] after the call's own output, so the verdict that follows it can be
+/// told apart from whatever the call printed.
+pub const VERDICT_MARK: &str = "<<iid-verdict>>";
+
+/// The verdict a lifecycle script wrote after its last [`VERDICT_MARK`]; the whole output when there
+/// is no mark (a script that reported before reaching the call, or one that aborted inside it, whose
+/// text is then exactly what the caller needs to see).
+pub fn lifecycle_verdict(out: &str) -> &str {
+    match out.rfind(VERDICT_MARK) {
+        Some(i) => out[i + VERDICT_MARK.len()..].trim(),
+        None => out.trim(),
+    }
 }
 
 /// #408: reports the class save AFTER the OK line, never before it.

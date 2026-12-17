@@ -594,7 +594,7 @@ If $$$ISERR(tSC) {{ Write "ERROR:NAMESPACE_EXISTS:"_$System.Status.GetErrorText(
     );
     match iris.execute_via_generator(&code, "%SYS", &client).await {
         Ok(out) => {
-            let out = out.trim();
+            let out = crate::tools::interop::lifecycle_verdict(&out);
             if out == "OK" {
                 ok_json(serde_json::json!({"success":true,"action":"create_namespace","name":name}))
             } else if let Some(msg) = out.strip_prefix("ERROR:NAMESPACE_EXISTS:") {
@@ -704,7 +704,7 @@ If $$$ISERR(tSC) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC
     );
     match iris.execute_via_generator(&code, "%SYS", &client).await {
         Ok(out) => {
-            let out = out.trim();
+            let out = crate::tools::interop::lifecycle_verdict(&out);
             if out == "OK" {
                 ok_json(serde_json::json!({"success":true,"action":"delete_namespace","name":name}))
             } else if let Some(msg) = out.strip_prefix("ERROR:NAMESPACE_NOT_FOUND:") {
