@@ -377,8 +377,10 @@ pub mod int_frame;
 pub mod interop;
 pub mod line_edit;
 pub mod log_store;
+pub mod method_braces;
 pub mod namespace_fallback;
 pub mod near_miss;
+pub mod post_compile;
 pub mod production_xdata;
 pub mod prop_collision;
 pub mod scm;
@@ -6656,7 +6658,7 @@ impl IrisTools {
     }
 
     #[tool(
-        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Several exact names compile in one call: 'Pkg.A.cls,Pkg.B.cls' or a JSON array (a list may not hold a wildcard or a file path). Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. No Python required. Required: `target`."
+        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Several exact names compile in one call: 'Pkg.A.cls,Pkg.B.cls' or a JSON array (a list may not hold a wildcard or a file path). Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. A successful compile of ONE document also says whether the compile rewrote its source (`source_changed`; for a persistent class the compiler adds Storage): when true, the stored text is in `content` (or behind `content_log_id`), and when the target was a local file, that file was updated as the VS Code extension does it — for a class only its Storage definitions, any other document whole — unless the file changed on disk meanwhile (`local_file` says which). `source_changed_unavailable` means it could not be determined, not that nothing changed. No Python required. Required: `target`."
     )]
     async fn iris_compile(
         &self,
@@ -6787,6 +6789,9 @@ impl IrisTools {
                         return err_json("UPLOAD_FAILED", msg);
                     }
                 }
+                // #458: the stored text before the compile, read by the same path as the one after it.
+                let source_before =
+                    doc::read_full_lines(&iris, client, &doc_name, &namespace).await;
                 // Compile via shared compile_document helper
                 let local_src = p.target.clone();
                 let cr = iris
@@ -6824,6 +6829,20 @@ impl IrisTools {
                 if !success {
                     return compile_failure_enriched(&doc_name, payload, &iris, client, &namespace)
                         .await;
+                }
+                // #458: what the compile changed, and the local file brought up to date with it.
+                let outcome = post_compile::compare(
+                    source_before,
+                    doc::read_full_lines(&iris, client, &doc_name, &namespace).await,
+                );
+                self.attach_post_compile(&mut payload, &outcome);
+                if let post_compile::PostCompile::Changed(lines) = &outcome {
+                    payload["local_file"] = post_compile::update_local_file(
+                        path,
+                        &content,
+                        lines,
+                        doc_name.to_ascii_lowercase().ends_with(".cls"),
+                    );
                 }
                 return ok_json(payload);
             }
@@ -6974,6 +6993,15 @@ impl IrisTools {
                 }
             })
             .collect();
+
+        // #458: one exact document — read its stored text before the compile, by the same path as
+        // the read after it, so the comparison sees only what the compile changed.
+        let single_doc = (!p.target.contains('*') && targets_with_ext.len() == 1)
+            .then(|| targets_with_ext[0].clone());
+        let source_before = match &single_doc {
+            Some(d) => Some(doc::read_full_lines(&iris, client, d, &namespace).await),
+            None => None,
+        };
 
         // Serialize compiles in-process and retry transient conflicts: Atelier 400s any overlapping
         // /action/compile (empty body), and a busy doc can 423/409. See tools::concurrency.
@@ -7236,7 +7264,36 @@ impl IrisTools {
         if !success {
             return compile_failure_enriched(&p.target, resp, &iris, client, &namespace).await;
         }
+        if let (Some(d), Some(before)) = (&single_doc, source_before) {
+            let after = doc::read_full_lines(&iris, client, d, &namespace).await;
+            self.attach_post_compile(&mut resp, &post_compile::compare(before, after));
+        }
         ok_json(resp)
+    }
+
+    /// #458: write the post-compile outcome into a compile response, storing a large text in the
+    /// log store behind `content_log_id`.
+    fn attach_post_compile(
+        &self,
+        resp: &mut serde_json::Value,
+        outcome: &post_compile::PostCompile,
+    ) {
+        post_compile::attach(resp, outcome, post_compile::inline_limit(), |text| {
+            let id = log_store::new_log_id();
+            // #301: a poisoned lock must not drop the entry while its id is handed out.
+            self.log_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .store(log_store::LogEntry {
+                    id: id.clone(),
+                    tool: "iris_compile".to_string(),
+                    created_at: std::time::Instant::now(),
+                    preview: vec![],
+                    full_result: serde_json::json!({ "content": text }),
+                    total_count: 1,
+                });
+            id
+        });
     }
 
     #[tool(

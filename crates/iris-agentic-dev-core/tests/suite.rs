@@ -38,6 +38,7 @@ mod process_env;
 mod rust_source_scan;
 
 mod a_bounded_answer_reports_what_it_withheld;
+mod a_compile_reports_what_it_changed;
 mod a_continuation_prompt_is_not_output;
 mod a_defaulted_password_is_reported;
 mod a_generator_failure_is_not_a_short_answer;
@@ -73,6 +74,7 @@ mod cli_compile_wildcard_guards;
 mod coverage_script_names;
 mod credential_create_names_the_real_failure;
 mod discovery_tests;
+mod doc_integrity_on_live_iris;
 mod doc_put_runs_the_test;
 mod docs_are_not_silently_ignored;
 mod each_cohort_alias_reaches_iris;

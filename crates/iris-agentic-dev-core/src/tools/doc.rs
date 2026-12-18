@@ -285,6 +285,12 @@ pub struct IrisDocParams {
     /// somewhere else. Required for delete_lines because a delete on the wrong line destroys content.
     #[serde(default)]
     pub expect: Option<String>,
+    /// insert_lines / delete_lines on a class: write the edit even though it leaves a method body
+    /// whose braces balanced with more `{` than `}` (or the reverse). Off by default: IRIS stores such
+    /// a body in its own layout and changes lines the edit did not send. Set it only when the braces
+    /// are counted wrong, for example braces inside embedded SQL or HTML.
+    #[serde(default, deserialize_with = "lenient::de_bool")]
+    pub allow_unbalanced: bool,
 }
 
 /// A blank/missing `name` on get/put/delete/head produces Atelier requests against
@@ -1211,6 +1217,18 @@ async fn handle_line_edit(
     let summary = line_edit::summarise(&before, &after, &op);
     let new_content = line_edit::join_lines(&after, trailing_newline);
 
+    // ── brace balance (#577) ────────────────────────────────────────────────────────────────
+    // Refused BEFORE the write: IRIS stores a method body whose braces it cannot match in its own
+    // layout, so writing this state damages lines the edit never sent, and the read-back below can
+    // only report that afterwards. Only a balanced-to-unbalanced transition is refused (see
+    // `method_braces`), so a body already off, or one the counter misreads, does not block an edit.
+    if name.to_ascii_lowercase().ends_with(".cls") && !p.allow_unbalanced {
+        let broken = crate::tools::method_braces::newly_unbalanced(&before, &after);
+        if !broken.is_empty() {
+            return unbalanced_refusal(&broken, before.len());
+        }
+    }
+
     // ── write ───────────────────────────────────────────────────────────────────────────────
     let written = write_with_scm(
         iris,
@@ -1247,6 +1265,18 @@ async fn handle_line_edit(
     let readback = read_back_after_edit(iris, client, &name, &ns, &after, p.compile).await;
     match &readback {
         line_edit::Readback::Verified => {}
+        line_edit::Readback::VerifiedExceptBlankLines {
+            first_line,
+            lines_intended,
+            lines_stored,
+        } => {
+            out["note"] = serde_json::Value::String(format!(
+                "IRIS stored every non-blank line as written but added or dropped blank lines from \
+                 line {first_line} on ({lines_intended} lines written, {lines_stored} stored; it keeps \
+                 one blank line between members). Line numbers after that point moved: re-read with \
+                 iris_doc(get) before the next positional edit."
+            ));
+        }
         line_edit::Readback::Unavailable { reason } => {
             out["warning"] = serde_json::Value::String(format!(
                 "The edit was written but the document could not be re-read to check what IRIS \
@@ -1278,6 +1308,41 @@ async fn handle_line_edit(
     ok_json(out)
 }
 
+/// The #577 refusal: which methods the edit would leave unbalanced, and how to send it instead.
+fn unbalanced_refusal(
+    broken: &[crate::tools::method_braces::MethodBraces],
+    lines_total: usize,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let describe = |m: &crate::tools::method_braces::MethodBraces| {
+        let how = match m.excess {
+            e if e > 0 => format!("{e} more `{{` than `}}`"),
+            e if e < 0 => format!("{} more `}}` than `{{`", -e),
+            _ => "a `}` that closes before its `{`".to_string(),
+        };
+        format!("{} (line {}): {how}", m.name, m.header_line)
+    };
+    let list: Vec<String> = broken.iter().map(describe).collect();
+    crate::tools::envelope::fail_with(
+        "UNBALANCED_METHOD_BODY",
+        &format!(
+            "Refused, nothing was written: after this edit the braces of {} no longer balance. IRIS \
+             stores a method body whose braces it cannot match in its own layout, which changes \
+             lines this edit did not send.",
+            list.join("; ")
+        ),
+        serde_json::json!({
+            "applied": false,
+            "lines_total": lines_total,
+            "unbalanced_methods": broken.iter().map(|m| serde_json::json!({
+                "name": m.name, "header_line": m.header_line, "excess_open": m.excess,
+            })).collect::<Vec<_>>(),
+            "hint": "Send the opening and the closing brace in the same call: one insert_lines \
+                     carrying the whole block, or a delete_lines that removes both. For a larger \
+                     change, upload the finished class with iris_doc(mode=put).",
+        }),
+    )
+}
+
 /// Re-read `name` and compare it with `intended`, the lines the edit wrote.
 ///
 /// Goes through `handle_get` with the same forced full, verbatim parameters as the edit's own read, so
@@ -1292,49 +1357,14 @@ async fn read_back_after_edit(
     compiled: bool,
 ) -> crate::tools::line_edit::Readback {
     use crate::tools::line_edit::{self, Readback};
-    let get_params: IrisDocParams = match serde_json::from_value(serde_json::json!({
-        "mode": "get", "name": name, "namespace": ns, "max_bytes": 0
-    })) {
-        Ok(p) => p,
-        Err(e) => {
+    let stored = match read_full_lines(iris, client, name, ns).await {
+        Ok(lines) => lines,
+        Err(why) => {
             return Readback::Unavailable {
-                reason: format!("the read-back request could not be built: {e}"),
+                reason: format!("the read-back {why}"),
             }
         }
     };
-    let got = match handle_get(iris, client, get_params).await {
-        Ok(g) => g,
-        Err(e) => {
-            return Readback::Unavailable {
-                reason: format!("the read-back call failed: {e:?}"),
-            }
-        }
-    };
-    let Some(payload) = result_payload(&got) else {
-        return Readback::Unavailable {
-            reason: "the read-back answered with no JSON payload".into(),
-        };
-    };
-    if payload["success"] != serde_json::Value::Bool(true) {
-        let why = payload["error"]
-            .as_str()
-            .or_else(|| payload["message"].as_str())
-            .unwrap_or("no reason given");
-        return Readback::Unavailable {
-            reason: format!("the read-back failed: {why}"),
-        };
-    }
-    if read_was_truncated(&payload) {
-        return Readback::Unavailable {
-            reason: "the read-back came back truncated".into(),
-        };
-    }
-    let Some(content) = payload["content"].as_str() else {
-        return Readback::Unavailable {
-            reason: "the read-back carried no `content`".into(),
-        };
-    };
-    let (stored, _) = line_edit::split_lines(content);
     if compiled {
         // A compile makes IRIS generate the Storage block; those lines are the server's own.
         return line_edit::compare_readback(
@@ -1343,6 +1373,41 @@ async fn read_back_after_edit(
         );
     }
     line_edit::compare_readback(intended, &stored)
+}
+
+/// The whole stored text of `name`, as lines, read through `handle_get` with the forced full,
+/// verbatim parameters, so it is the stored text and not a view of it. `Err` says why it could not be
+/// read (phrased to follow "the read-back" or "the read"), and is never an empty document.
+pub(crate) async fn read_full_lines(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    name: &str,
+    ns: &str,
+) -> Result<Vec<String>, String> {
+    let get_params: IrisDocParams = serde_json::from_value(serde_json::json!({
+        "mode": "get", "name": name, "namespace": ns, "max_bytes": 0
+    }))
+    .map_err(|e| format!("request could not be built: {e}"))?;
+    let got = handle_get(iris, client, get_params)
+        .await
+        .map_err(|e| format!("call failed: {e:?}"))?;
+    let Some(payload) = result_payload(&got) else {
+        return Err("answered with no JSON payload".into());
+    };
+    if payload["success"] != serde_json::Value::Bool(true) {
+        let why = payload["error"]
+            .as_str()
+            .or_else(|| payload["message"].as_str())
+            .unwrap_or("no reason given");
+        return Err(format!("failed: {why}"));
+    }
+    if read_was_truncated(&payload) {
+        return Err("came back truncated".into());
+    }
+    let Some(content) = payload["content"].as_str() else {
+        return Err("carried no `content`".into());
+    };
+    Ok(crate::tools::line_edit::split_lines(content).0)
 }
 
 /// Whether a `handle_get` payload came back paginated.
@@ -4041,14 +4106,14 @@ mod line_edit_mode_tests {
         d
     }
 
-    fn rt() -> tokio::runtime::Runtime {
+    pub(super) fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
     }
 
-    fn params(mode: &str) -> IrisDocParams {
+    pub(super) fn params(mode: &str) -> IrisDocParams {
         serde_json::from_value(serde_json::json!({
             "mode": mode, "name": "Demo.T.cls", "namespace": "APP"
         }))
@@ -4090,7 +4155,10 @@ mod line_edit_mode_tests {
     /// `Method A()` body is EMPTY, so the skeleton of it is byte-identical to its full source and
     /// the test would pass with the forcing deleted. A guard needs a fixture on which the thing it
     /// forbids would actually show.
-    async fn run_with_doc(src: String, p: IrisDocParams) -> (serde_json::Value, Vec<String>) {
+    pub(super) async fn run_with_doc(
+        src: String,
+        p: IrisDocParams,
+    ) -> (serde_json::Value, Vec<String>) {
         let server = MockServer::start().await;
         // #577: the edit now READS THE DOCUMENT BACK, so a GET that keeps answering the original text
         // after a PUT plays a server that discarded the write — and is reported as such. The document
@@ -4181,7 +4249,7 @@ mod line_edit_mode_tests {
 
     /// The document that gets written back must be the edited one — reconstructed from the `content`
     /// line array the PUT body carries.
-    fn written_doc(puts: &[String]) -> String {
+    pub(super) fn written_doc(puts: &[String]) -> String {
         // There are TWO PUTs: write_with_scm first PUTs a temp class (IrisDevTmp.Run*.cls) for its
         // source-control probe, then PUTs the document. Selecting by path rather than assuming one PUT —
         // asserting `len == 1` failed here and the cause was the SCM probe, not the edit.
@@ -5494,5 +5562,97 @@ mod checked_write_tests {
         assert!(reqs
             .iter()
             .all(|r| !r.headers.contains_key("if-none-match")));
+    }
+}
+
+/// #577: a line edit that would leave a method body's braces unbalanced is refused before anything is
+/// written, through the handler, on the same stateful mock the other line-edit tests use.
+#[cfg(test)]
+mod unbalanced_line_edit_tests {
+    use super::line_edit_mode_tests::{params, rt, run_with_doc, written_doc};
+
+    fn class() -> String {
+        [
+            "Class Demo.T Extends %RegisteredObject",
+            "{",
+            "",
+            "ClassMethod Run(x As %Integer)",
+            "{",
+            "    If x {",
+            "        Write 1",
+            "    }",
+            "    Quit",
+            "}",
+            "",
+            "}",
+            "",
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn deleting_one_brace_of_a_pair_is_refused_and_writes_nothing() {
+        rt().block_on(async {
+            let mut p = params("delete_lines");
+            p.at = Some(8);
+            p.expect = Some("    }".into());
+            let (v, puts) = run_with_doc(class(), p).await;
+            assert_eq!(v["error_code"], "UNBALANCED_METHOD_BODY", "{v}");
+            assert_eq!(v["applied"], false, "{v}");
+            assert_eq!(v["unbalanced_methods"][0]["name"], "Run", "{v}");
+            assert_eq!(v["unbalanced_methods"][0]["excess_open"], 1, "{v}");
+            assert!(
+                v["error"].as_str().unwrap_or("").contains("Run (line 4)"),
+                "{v}"
+            );
+            assert!(
+                !puts.iter().any(|b| b.contains("Demo.T")),
+                "a refused edit must not PUT the document: {puts:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn allow_unbalanced_writes_it() {
+        rt().block_on(async {
+            let mut p = params("delete_lines");
+            p.at = Some(8);
+            p.expect = Some("    }".into());
+            p.allow_unbalanced = true;
+            let (v, puts) = run_with_doc(class(), p).await;
+            assert_ne!(v["error_code"], "UNBALANCED_METHOD_BODY", "{v}");
+            let doc = written_doc(&puts);
+            assert!(
+                doc.contains("        Write 1\n    Quit"),
+                "the edit was written: {doc:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_whole_block_in_one_insert_is_written() {
+        rt().block_on(async {
+            let mut p = params("insert_lines");
+            p.at = Some(9);
+            p.lines = Some(vec![
+                "    If x=2 {".into(),
+                "        Write 2".into(),
+                "    }".into(),
+            ]);
+            let (v, puts) = run_with_doc(class(), p).await;
+            assert_eq!(v["success"], true, "{v}");
+            assert!(written_doc(&puts).contains("        Write 2"), "{puts:?}");
+        });
+    }
+
+    #[test]
+    fn half_a_block_in_one_insert_is_refused() {
+        rt().block_on(async {
+            let mut p = params("insert_lines");
+            p.at = Some(9);
+            p.lines = Some(vec!["    If x=2 {".into(), "        Write 2".into()]);
+            let (v, _) = run_with_doc(class(), p).await;
+            assert_eq!(v["error_code"], "UNBALANCED_METHOD_BODY", "{v}");
+        });
     }
 }

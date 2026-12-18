@@ -322,11 +322,19 @@ pub enum Readback {
     },
     /// The read-back could not be done, so nothing is known about what was stored.
     Unavailable { reason: String },
+    /// The stored text equals the written text once blank lines are set aside: every non-blank line
+    /// is stored byte for byte and in order, but IRIS added or dropped blank lines (it normalises the
+    /// spacing between members). Counts as verified; the line numbers from `first_line` on moved.
+    VerifiedExceptBlankLines {
+        first_line: usize,
+        lines_intended: usize,
+        lines_stored: usize,
+    },
 }
 
 impl Readback {
     pub fn is_verified(&self) -> bool {
-        matches!(self, Self::Verified)
+        matches!(self, Self::Verified | Self::VerifiedExceptBlankLines { .. })
     }
 }
 
@@ -386,6 +394,18 @@ pub fn compare_readback(intended: &[String], stored: &[String]) -> Readback {
     let s_mid = &stored[prefix..stored.len() - suffix];
     if i_mid.is_empty() && s_mid.is_empty() {
         return Readback::Verified;
+    }
+    // #577 (owner's decision): a difference made only of blank lines is not damage. Blank means empty
+    // or whitespace-only; every other line must still match exactly, in order.
+    let non_blank = |v: &[String]| -> Vec<String> {
+        v.iter().filter(|l| !l.trim().is_empty()).cloned().collect()
+    };
+    if non_blank(i_mid) == non_blank(s_mid) {
+        return Readback::VerifiedExceptBlankLines {
+            first_line: prefix + 1,
+            lines_intended: intended.len(),
+            lines_stored: stored.len(),
+        };
     }
     Readback::Differs {
         first_line: prefix + 1,

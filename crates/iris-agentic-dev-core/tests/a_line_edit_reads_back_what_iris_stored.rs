@@ -70,6 +70,8 @@ enum Server {
     StorageOnCompile,
     /// Both: the two measured rewrites AND a generated Storage block on compile.
     ManglingAndStorageOnCompile,
+    /// Stores every line as sent but adds a blank line after the class's opening brace.
+    AddsBlankLine,
 }
 
 struct Doc {
@@ -105,6 +107,9 @@ impl Respond for Shared {
                         }
                     })
                     .collect();
+            }
+            if self.0.mode == Server::AddsBlankLine {
+                lines.insert(2, String::new());
             }
             lines.push(String::new()); // the measured trailing blank line
             *self.0.stored.lock().unwrap() = lines;
@@ -199,9 +204,30 @@ async fn edit(mode: Server, params: serde_json::Value) -> serde_json::Value {
 }
 
 fn insert_elseif() -> serde_json::Value {
-    // before `    Quit tStatus` (line 13)
-    serde_json::json!({"mode": "insert_lines", "at": 13,
+    // before the `    }` that closes the If (line 12), so the inserted `} ElseIf … {` continues the
+    // chain and the body stays balanced. At line 13 the same lines leave a `}` that closes nothing,
+    // which #577's guard refuses before writing (`the_issues_own_edit_is_refused_before_it_is_written`);
+    // these tests are about what the read-back reports once a write HAS landed.
+    serde_json::json!({"mode": "insert_lines", "at": 12,
         "lines": ["    } ElseIf tNotSent {", "        Set tStatus = \"none\""]})
+}
+
+/// #577's prevention: the edit as the issue sent it (after the If's closing brace, so its `}` closes
+/// nothing) is refused before anything is written, so there is nothing for the server to mangle.
+#[tokio::test]
+async fn the_issues_own_edit_is_refused_before_it_is_written() {
+    let v = edit(
+        Server::Mangling,
+        serde_json::json!({"mode": "insert_lines", "at": 13,
+            "lines": ["    } ElseIf tNotSent {", "        Set tStatus = \"none\""]}),
+    )
+    .await;
+    assert_eq!(v["error_code"], "UNBALANCED_METHOD_BODY", "{v}");
+    assert_eq!(v["applied"], false, "{v}");
+    assert!(
+        v.get("readback").is_none(),
+        "nothing was written, so nothing was read back: {v}"
+    );
 }
 
 fn delete_a_line() -> serde_json::Value {
@@ -260,6 +286,25 @@ async fn delete_lines_reports_a_rewrite_too() {
     assert_eq!(v["applied"], true, "{v}");
     assert_eq!(v["readback"]["status"], "differs", "{v}");
     assert_eq!(v["readback"]["first_line"], 7, "{v}");
+}
+
+/// #577, owner's decision: a server that only adds or drops BLANK lines stored the edit; the answer
+/// is a success that says the line numbers moved, not STORED_TEXT_DIFFERS.
+#[tokio::test]
+async fn a_blank_line_change_is_a_success_with_a_note() {
+    let v = edit(Server::AddsBlankLine, insert_elseif()).await;
+    assert_eq!(v["success"], true, "{v}");
+    assert_eq!(
+        v["readback"]["status"], "verified_except_blank_lines",
+        "{v}"
+    );
+    // The added blank goes after the class's `{` (line 2), next to the fixture's own blank line 3,
+    // so the two texts first differ at line 4.
+    assert_eq!(v["readback"]["first_line"], 4, "{v}");
+    assert!(
+        v["note"].as_str().unwrap_or("").contains("re-read"),
+        "the note says the numbers moved: {v}"
+    );
 }
 
 /// THIRD CASE. A read-back that could not run is not a verification: it must neither say
@@ -360,16 +405,38 @@ mod compare {
         }
     }
 
-    /// Trailing blank lines are the server's habit, not a difference; a blank in the MIDDLE is.
+    /// Trailing blank lines are the server's habit and are not reported at all. Since the owner's
+    /// #577 decision a blank line added or dropped in the MIDDLE is verified too, but SAYS so, because
+    /// the line numbers after it moved.
     #[test]
-    fn only_trailing_blank_lines_are_ignored() {
+    fn blank_lines_are_verified_and_a_middle_one_is_reported() {
         assert_eq!(
             compare_readback(&l(&["a", "b"]), &l(&["a", "b", "", ""])),
             Readback::Verified
         );
-        assert!(matches!(
+        assert_eq!(
             compare_readback(&l(&["a", "b"]), &l(&["a", "", "b"])),
+            Readback::VerifiedExceptBlankLines {
+                first_line: 2,
+                lines_intended: 2,
+                lines_stored: 3
+            }
+        );
+        // whitespace-only counts as blank, on either side
+        assert!(compare_readback(&l(&["a", "  ", "b"]), &l(&["a", "b"])).is_verified());
+    }
+
+    /// CONTROL: a blank-line change next to a real one is still a difference.
+    #[test]
+    fn a_blank_line_does_not_hide_a_changed_line_beside_it() {
+        assert!(matches!(
+            compare_readback(&l(&["a", "    b", "c"]), &l(&["a", "", "b", "c"])),
             Readback::Differs { first_line: 2, .. }
+        ));
+        // ... or a reordering of non-blank lines
+        assert!(matches!(
+            compare_readback(&l(&["a", "b", "", "c"]), &l(&["a", "c", "", "b"])),
+            Readback::Differs { .. }
         ));
     }
 
