@@ -36,8 +36,11 @@
 mod process_env;
 #[path = "support/rust_source_scan.rs"]
 mod rust_source_scan;
+#[path = "support/scm_mock.rs"]
+mod scm_mock;
 
 mod a_bounded_answer_reports_what_it_withheld;
+mod a_class_that_does_not_compile_is_rolled_back;
 mod a_compile_reports_what_it_changed;
 mod a_continuation_prompt_is_not_output;
 mod a_defaulted_password_is_reported;
@@ -50,6 +53,7 @@ mod a_long_suite_is_started_once;
 mod a_moved_device_is_not_an_empty_output;
 mod a_named_cause_outranks_the_generic_hint;
 mod a_named_target_never_gets_an_invented_password;
+mod a_read_is_asked_again_when_the_connection_breaks;
 mod a_read_setting_cannot_be_written_back;
 mod a_refused_document_is_not_a_stored_one;
 mod a_refused_skills_write_is_not_a_stored_one;

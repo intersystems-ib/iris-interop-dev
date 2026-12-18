@@ -2941,17 +2941,25 @@ pub enum ClassEditRequest<'a> {
 
 /// Read the production class and plan the one-element edit. `Err` carries why the class cannot be
 /// edited as text (unreadable, or not a production definition this edit understands).
+/// #596: a planned class edit, with the text it was planned from (the restore point when the edit
+/// does not compile) and whether source control already cleared the write.
+#[derive(Debug, Clone)]
+pub struct ClassPlan {
+    pub edit: crate::tools::production_xdata::XDataEdit,
+    pub original: String,
+    pub scm_cleared: bool,
+}
+
 pub async fn plan_class_edit(
     iris: &IrisConnection,
     client: &reqwest::Client,
     namespace: &str,
     production: &str,
     request: &ClassEditRequest<'_>,
-) -> Result<crate::tools::production_xdata::XDataEdit, crate::tools::production_xdata::ClassEditError>
-{
+) -> Result<ClassPlan, crate::tools::production_xdata::ClassEditError> {
     use crate::tools::production_xdata as px;
     let text = px::read_class_text(iris, client, production, namespace).await?;
-    match request {
+    let edit = match request {
         ClassEditRequest::Add(item) => px::plan_add(&text, item),
         ClassEditRequest::Remove(name) => px::plan_remove(&text, name),
         ClassEditRequest::SetEnabled(name, on) => px::plan_set_enabled(&text, name, *on),
@@ -2959,7 +2967,40 @@ pub async fn plan_class_edit(
             px::plan_set_settings(&text, name, settings)
         }
     }
-    .map_err(px::ClassEditError::Unusable)
+    .map_err(px::ClassEditError::Unusable)?;
+    Ok(ClassPlan {
+        edit,
+        original: text,
+        scm_cleared: false,
+    })
+}
+
+/// #596: the production class is a document like any other, so its write passes the same
+/// source-control pre-check `iris_doc put` does ([`crate::tools::doc::scm_write_gate`]). `Err` is why
+/// it may not be written now.
+async fn class_write_cleared(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    production: &str,
+) -> Result<(), (&'static str, String)> {
+    use crate::tools::doc::Precheck;
+    let doc = crate::tools::production_xdata::class_doc_name(production);
+    match crate::tools::doc::scm_write_gate(iris, client, ns, &doc).await {
+        Precheck::Proceed { .. } => Ok(()),
+        Precheck::Confirm(msg) => Err((
+            "SCM_CHECKOUT_REQUIRED",
+            format!(
+                "{doc} is under source control and is not checked out to you{}",
+                if msg.is_empty() {
+                    String::new()
+                } else {
+                    format!(". The provider says: {msg}")
+                }
+            ),
+        )),
+        Precheck::Refuse(code, detail) => Err((code, detail)),
+    }
 }
 
 /// #578: the envelope's account of the class step, beside `class_saved`.
@@ -2979,6 +3020,14 @@ pub fn attach_class_outcome(
         }
         ClassOutcome::NotSaved(_) => {
             env["class_edit"] = serde_json::json!("not_written");
+        }
+        // Answered as failures by `complete_item_mutation`; named here so the envelope can never
+        // describe them as something else.
+        ClassOutcome::RolledBack(_) => {
+            env["class_edit"] = serde_json::json!("rolled_back");
+        }
+        ClassOutcome::NotRestored { .. } => {
+            env["class_edit"] = serde_json::json!("not_restored");
         }
     }
 }
@@ -3300,15 +3349,35 @@ async fn preflight_class_edit(
     ns: &str,
     params: &ProductionItemParams,
     request: &ClassEditRequest<'_>,
-) -> Result<
-    Option<crate::tools::production_xdata::XDataEdit>,
-    Result<rmcp::model::CallToolResult, McpError>,
-> {
+) -> Result<Option<ClassPlan>, Result<rmcp::model::CallToolResult, McpError>> {
     let Some(production) = params.production.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
     match plan_class_edit(iris, client, ns, production, request).await {
-        Ok(plan) => Ok(Some(plan)),
+        Ok(mut plan) => {
+            // #596: source control is asked BEFORE the configuration is saved, so a class that may
+            // not be written now leaves nothing changed.
+            if matches!(
+                plan.edit,
+                crate::tools::production_xdata::XDataEdit::Edited(_)
+            ) {
+                if let Err((code, why)) = class_write_cleared(iris, client, ns, production).await {
+                    return Err(crate::tools::envelope::fail_with(
+                        code,
+                        &format!("Nothing was changed: {why}"),
+                        serde_json::json!({
+                            "production": production,
+                            "namespace": ns,
+                            "action": &params.action,
+                            "item": &params.item,
+                            "changed": false,
+                        }),
+                    ));
+                }
+                plan.scm_cleared = true;
+            }
+            Ok(Some(plan))
+        }
         // A 404 cannot tell "no such production" from "a production with no class". The generator
         // answers the first with its own error, and the class step reports the second afterwards.
         Err(crate::tools::production_xdata::ClassEditError::ClassMissing(_)) => Ok(None),
@@ -3338,16 +3407,25 @@ async fn finish_item_mutation(
     client: &reqwest::Client,
     ns: &str,
     production: &str,
-    pre: Option<crate::tools::production_xdata::XDataEdit>,
+    pre: Option<ClassPlan>,
     request: &ClassEditRequest<'_>,
 ) -> crate::tools::production_xdata::ClassOutcome {
-    use crate::tools::production_xdata::{apply_plan, ClassOutcome};
+    use crate::tools::production_xdata::{apply_plan, ClassOutcome, XDataEdit};
     let plan = match pre {
         Some(p) => Ok(p),
         None => plan_class_edit(iris, client, ns, production, request).await,
     };
     match plan {
-        Ok(p) => apply_plan(iris, client, production, ns, p).await,
+        Ok(p) => {
+            // #596: the production was named by IRIS only after the save, so the preflight could
+            // not ask source control. Ask now; a refusal leaves the class as it was.
+            if !p.scm_cleared && matches!(p.edit, XDataEdit::Edited(_)) {
+                if let Err((code, why)) = class_write_cleared(iris, client, ns, production).await {
+                    return ClassOutcome::NotSaved(format!("{code}: {why}"));
+                }
+            }
+            apply_plan(iris, client, production, ns, p.edit, &p.original).await
+        }
         Err(why) => ClassOutcome::NotSaved(why.reason().to_string()),
     }
 }
@@ -3364,13 +3442,58 @@ pub async fn complete_item_mutation(
     ns: &str,
     production: &str,
     running: bool,
-    pre: Option<crate::tools::production_xdata::XDataEdit>,
+    pre: Option<ClassPlan>,
     request: &ClassEditRequest<'_>,
 ) -> Result<
     crate::tools::production_xdata::ClassOutcome,
     Result<rmcp::model::CallToolResult, McpError>,
 > {
+    use crate::tools::production_xdata::{class_doc_name, ClassOutcome};
     let outcome = finish_item_mutation(iris, client, ns, production, pre, request).await;
+    // #596: an edit whose class did not compile is undone, and the action answered as failed. No
+    // live update follows either way: rolled back, there is nothing to apply; not restored, the
+    // production cannot be opened.
+    let doc = class_doc_name(production);
+    match &outcome {
+        ClassOutcome::RolledBack(why) => {
+            return Err(crate::tools::envelope::fail_with(
+                "CLASS_COMPILE_FAILED",
+                &format!(
+                    "Nothing was changed: the edited {doc} did not compile ({why}), so its previous \
+                     text was written back and compiled, which also restored the configuration."
+                ),
+                serde_json::json!({
+                    "production": production,
+                    "namespace": ns,
+                    "changed": false,
+                    "restored": true,
+                }),
+            ));
+        }
+        ClassOutcome::NotRestored {
+            why,
+            restore,
+            previous_text,
+        } => {
+            return Err(crate::tools::envelope::fail_with(
+                "CLASS_COMPILE_FAILED_NOT_RESTORED",
+                &format!(
+                    "The edited {doc} did not compile ({why}), and writing its previous text back \
+                     failed too ({restore}). {doc} now holds text that does not compile, so the \
+                     production cannot be opened until it compiles; its previous text is in \
+                     `previous_text`."
+                ),
+                serde_json::json!({
+                    "production": production,
+                    "namespace": ns,
+                    "changed": true,
+                    "restored": false,
+                    "previous_text": previous_text,
+                }),
+            ));
+        }
+        _ => {}
+    }
     if running {
         if let Some(e) = apply_live_update(iris, client, ns, production).await {
             return Err(e);
@@ -3578,7 +3701,10 @@ pub async fn interop_production_item_impl(
             };
             let code =
                 build_get_settings_batch_code(params.production.as_deref().unwrap_or(""), &names);
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     let out = out.trim();
                     if let Some(msg) = out.strip_prefix("ERROR:NO_PRODUCTION:") {
@@ -3605,7 +3731,10 @@ pub async fn interop_production_item_impl(
         // them and collected ITEM_NOT_FOUND. Same ObjectScript as status full=true.
         "list" => {
             let code = build_list_items_code(params.production.as_deref().unwrap_or(""));
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     let t = out.trim();
                     if let Some(msg) = t.strip_prefix("ERROR:NO_PRODUCTION:") {
@@ -4300,7 +4429,10 @@ pub async fn interop_lookup_manage_impl(
     match action {
         "list_tables" => {
             let code = build_lookup_list_tables_code();
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     // #394: a malformed reply is a server fault, not a shorter list of tables.
                     let tables: Vec<String> = match parse_length_prefixed_entries(&out) {
@@ -4341,7 +4473,10 @@ pub async fn interop_lookup_manage_impl(
                 }
             };
             let code = build_lookup_get_code(&table, &key);
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     let out = out.trim();
                     // #386: a stored "" is a value; a marker-less reply is a failed program.
@@ -4423,7 +4558,10 @@ If $$$ISERR(tSC) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC
                 None => return err_json("INVALID_PARAMS", "list_keys requires table"),
             };
             let code = build_lookup_list_keys_code(&table);
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     if let Some(msg) = out.trim().strip_prefix("ERROR:TABLE_NOT_FOUND:") {
                         return err_json("TABLE_NOT_FOUND", msg);
@@ -4507,7 +4645,10 @@ Set tOut="" While 'tStream.AtEnd {{ Set tOut=tOut_tStream.Read(32000) }}
 Write tOut"#,
                 t = table
             );
-            match iris.execute_via_generator(&code, ns, &client).await {
+            match iris
+                .execute_via_generator_read_only(&code, ns, &client)
+                .await
+            {
                 Ok(out) => {
                     let out = out.trim();
                     if let Some(msg) = out.strip_prefix("ERROR:TABLE_NOT_FOUND:") {
@@ -4605,7 +4746,7 @@ pub async fn interop_autostart_get_impl(
     // Read ^Ens.AutoStart directly — GetAutoStart() does not exist
     let code = r#"Write $GET(^Ens.AutoStart)"#;
     match iris
-        .execute_via_generator(code, &params.namespace, &client)
+        .execute_via_generator_read_only(code, &params.namespace, &client)
         .await
     {
         Ok(out) => {
@@ -5061,7 +5202,7 @@ pub async fn handle_iris_message_body(
     let code = build_message_body_code(message_id, max_bytes);
 
     match iris
-        .execute_via_generator(&code, &params.namespace, &client)
+        .execute_via_generator_read_only(&code, &params.namespace, &client)
         .await
     {
         Ok(out) => {
@@ -5253,7 +5394,7 @@ pub async fn handle_iris_business_rule_info(
 
     let exists_code = r#"Write ##class(%Dictionary.ClassDefinition).%ExistsId("Ens.Rule.RuleSet")"#;
     match iris
-        .execute_via_generator(exists_code, &params.namespace, &client)
+        .execute_via_generator_read_only(exists_code, &params.namespace, &client)
         .await
     {
         Ok(out) if out.trim() == "0" => {
@@ -5409,7 +5550,7 @@ For i=1:1:count {{
                 rule_id_expr = os_str_expr(&rule_id)
             );
             match iris
-                .execute_via_generator(&code, &params.namespace, &client)
+                .execute_via_generator_read_only(&code, &params.namespace, &client)
                 .await
             {
                 Ok(out) => {
@@ -5503,7 +5644,10 @@ pub async fn handle_iris_production_diff(
         p.clone()
     } else {
         let status_code = r#"Set sc=##class(Ens.Director).GetProductionStatus(.n,.s) If $System.Status.IsError(sc)||(n="") { Write "ERROR:NO_PRODUCTION" } Else { Write n }"#;
-        match iris.execute_via_generator(status_code, ns, &client).await {
+        match iris
+            .execute_via_generator_read_only(status_code, ns, &client)
+            .await
+        {
             Ok(out) => {
                 let out = out.trim().to_string();
                 if out.starts_with("ERROR:NO_PRODUCTION") {
@@ -5544,7 +5688,10 @@ If $System.Status.IsError(sc)||('isInSC) {{ Write "NO_SCM" }} Else {{ Write "IN_
         r#"Write ##class(%Dictionary.ClassDefinition).%ExistsId({prod_expr})"#,
         prod_expr = os_str_expr(&prod_name)
     );
-    match iris.execute_via_generator(&exists_code, ns, &client).await {
+    match iris
+        .execute_via_generator_read_only(&exists_code, ns, &client)
+        .await
+    {
         Ok(out) if out.trim() == "0" => {
             return err_json(
                 "PRODUCTION_NOT_FOUND",

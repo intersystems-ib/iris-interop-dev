@@ -1834,7 +1834,7 @@ pub(crate) fn scm_precheck_code_for_test(doc: &str, username: &str, password: &s
 
 /// What the pre-write probe's output means for the write that is about to happen.
 #[derive(Debug, PartialEq)]
-enum Precheck {
+pub(crate) enum Precheck {
     /// Write. `we_hold_checkout` is true only where the probe CONFIRMED we hold the document —
     /// never for "there is no source control", because then there is no checkout to cache.
     Proceed { we_hold_checkout: bool },
@@ -1952,55 +1952,25 @@ async fn write_with_scm(
     // Whether the probe told us the doc is already writable by us (PROCEED / already checked out).
     // Only such a "we hold it" outcome is safe to cache — NOT "no source control at all",
     // where there is no checkout to remember.
-    let scm_check = scm_precheck_code(name, &iris.username, &iris.password);
-    // #418: the `Err` arm. This was `if let Ok(out) = …`, so a transport failure, a 401 or a
-    // timeout skipped the whole block and the write went ahead — the same defect #342 fixed at the
-    // SIBLING call site, left standing here because the two paths know different things.
-    //
-    // It is settled in the refusing direction, and the deciding argument is NOT symmetry with the
-    // sibling. It is that this repo already has the answer on record, as the reviewed remedy for
-    // `SCM_UNAVAILABLE`: *"this means UNKNOWN, not 'not under source control' — check the provider
-    // is configured before treating the document as free."* A probe that could not run produces
-    // exactly that state, and writing on it treats unknown as free.
-    //
-    // What this costs, stated plainly because it is a real behaviour change: on an instance where
-    // `execute_via_generator` cannot run — it PUTs and compiles a scratch class, so a caller
-    // without that privilege is the case — `iris_doc put` now refuses where it previously wrote.
-    // It refuses WITH the transport error, so the cause is in front of whoever hit it, which the
-    // silent write never was. The affordable error is the one you can read.
-    let we_hold_checkout = match iris.execute_via_generator(&scm_check, ns, client).await {
-        Err(e) => {
-            return err_json(
-                crate::tools::scm::scm_error_code(&e.to_string()),
-                &format!(
-                    "The pre-write source-control check could not run: {e}. Nothing was written. \
-                     A check that did not run is not a document that needs no checkout — if this \
-                     namespace has a source-control provider, writing now would put the document \
-                     outside it. Resolve the error above, or check the document out explicitly \
-                     with iris_source_control(action=checkout) and retry."
-                ),
+    let we_hold_checkout = match scm_write_gate(iris, client, ns, name).await {
+        Precheck::Proceed { we_hold_checkout } => we_hold_checkout,
+        Precheck::Confirm(msg) => {
+            let eid = elicitation_store.insert(
+                name,
+                crate::elicitation::ElicitationAction::Put,
+                Some(content.to_string()),
+                None,
+                ns.to_string(),
             );
+            return ok_json(serde_json::json!({
+                "success": false,
+                "elicitation_required": true,
+                "elicitation_id": eid,
+                "message": if msg.is_empty() { format!("{} requires checkout. Check out and write?", name) } else { msg.to_string() },
+                "options": ["yes", "no"],
+            }));
         }
-        Ok(out) => match precheck_verdict(out.trim(), name) {
-            Precheck::Proceed { we_hold_checkout } => we_hold_checkout,
-            Precheck::Confirm(msg) => {
-                let eid = elicitation_store.insert(
-                    name,
-                    crate::elicitation::ElicitationAction::Put,
-                    Some(content.to_string()),
-                    None,
-                    ns.to_string(),
-                );
-                return ok_json(serde_json::json!({
-                    "success": false,
-                    "elicitation_required": true,
-                    "elicitation_id": eid,
-                    "message": if msg.is_empty() { format!("{} requires checkout. Check out and write?", name) } else { msg.to_string() },
-                    "options": ["yes", "no"],
-                }));
-            }
-            Precheck::Refuse(code, detail) => return err_json(code, &detail),
-        },
+        Precheck::Refuse(code, detail) => return err_json(code, &detail),
     };
 
     let result = do_write(
@@ -2019,6 +1989,47 @@ async fn write_with_scm(
         checkout_cache.mark(ns, name);
     }
     Ok(result)
+}
+
+/// The pre-write source-control decision, for every writer of a document: `iris_doc put` (through
+/// [`write_with_scm`]) and, since #596, the production-class write of `iris_production_item`. One
+/// function, so the two cannot come to disagree about when a write needs a checkout.
+///
+/// #418: the `Err` arm. This was `if let Ok(out) = …`, so a transport failure, a 401 or a
+/// timeout skipped the whole block and the write went ahead — the same defect #342 fixed at the
+/// SIBLING call site, left standing here because the two paths know different things.
+///
+/// It is settled in the refusing direction, and the deciding argument is NOT symmetry with the
+/// sibling. It is that this repo already has the answer on record, as the reviewed remedy for
+/// `SCM_UNAVAILABLE`: *"this means UNKNOWN, not 'not under source control' — check the provider
+/// is configured before treating the document as free."* A probe that could not run produces
+/// exactly that state, and writing on it treats unknown as free.
+///
+/// What this costs, stated plainly because it is a real behaviour change: on an instance where
+/// `execute_via_generator` cannot run — it PUTs and compiles a scratch class, so a caller
+/// without that privilege is the case — `iris_doc put` now refuses where it previously wrote.
+/// It refuses WITH the transport error, so the cause is in front of whoever hit it, which the
+/// silent write never was. The affordable error is the one you can read.
+pub(crate) async fn scm_write_gate(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    ns: &str,
+    name: &str,
+) -> Precheck {
+    let scm_check = scm_precheck_code(name, &iris.username, &iris.password);
+    match iris.execute_via_generator(&scm_check, ns, client).await {
+        Err(e) => Precheck::Refuse(
+            crate::tools::scm::scm_error_code(&e.to_string()),
+            format!(
+                "The pre-write source-control check could not run: {e}. Nothing was written. \
+                 A check that did not run is not a document that needs no checkout — if this \
+                 namespace has a source-control provider, writing now would put the document \
+                 outside it. Resolve the error above, or check the document out explicitly \
+                 with iris_source_control(action=checkout) and retry."
+            ),
+        ),
+        Ok(out) => precheck_verdict(out.trim(), name),
+    }
 }
 
 /// Inspect a `do_write` result and report whether the write succeeded (JSON `success:true`).

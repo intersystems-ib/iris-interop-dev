@@ -102,7 +102,10 @@ If $$$ISERR(tSC) { Write "ERROR:"_$System.Status.GetErrorText(tSC) Quit }
 While tRS.Next() {
   Write tRS.Get("Directory"),"|",tRS.Get("Mounted"),"|",tRS.Get("Size"),"|",tRS.Get("MaxSize"),!
 }"#;
-    match iris.execute_via_generator(code, "%SYS", &client).await {
+    match iris
+        .execute_via_generator_read_only(code, "%SYS", &client)
+        .await
+    {
         Ok(out) => {
             let databases = match parse_database_listing(&out) {
                 DatabaseListing::Rows(rows) => rows,
@@ -315,7 +318,10 @@ pub async fn admin_list_user_roles_impl(
 If $$$ISERR(tSC) {{ Write "ERROR:USER_NOT_FOUND:User not found: "_{un} Quit }}
 Write $GET(props("Roles"))"#
     );
-    match iris.execute_via_generator(&code, "%SYS", &client).await {
+    match iris
+        .execute_via_generator_read_only(&code, "%SYS", &client)
+        .await
+    {
         Ok(out) => {
             let out = out.trim();
             let roles = match parse_user_roles(out) {
@@ -358,7 +364,10 @@ Set en=$GET(props("Enabled"))
 Set tp=$SELECT(dc'="":"REST",1:"CSP")
 Write ns_"|"_dc_"|"_en_"|"_tp"#
     );
-    match iris.execute_via_generator(&code, "%SYS", &client).await {
+    match iris
+        .execute_via_generator_read_only(&code, "%SYS", &client)
+        .await
+    {
         Ok(out) => {
             let out = out.trim();
             if let Some(msg) = out.strip_prefix("ERROR:WEBAPP_NOT_FOUND:") {
@@ -412,7 +421,10 @@ pub async fn admin_check_permission_impl(
     );
     // Get the current username from env for reporting
     let current_user = std::env::var("IRIS_USERNAME").unwrap_or_else(|_| "_SYSTEM".into());
-    match iris.execute_via_generator(&code, "%SYS", &client).await {
+    match iris
+        .execute_via_generator_read_only(&code, "%SYS", &client)
+        .await
+    {
         Ok(out) => {
             let granted = out.trim() == "GRANTED";
             ok_json(serde_json::json!({

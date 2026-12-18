@@ -956,6 +956,43 @@ pub async fn store_class_text(
     namespace: &str,
     text: &str,
 ) -> Result<(), String> {
+    write_class_text(iris, client, production, namespace, text)
+        .await
+        .map_err(|e| e.reason().to_string())
+}
+
+/// #596: why a class write did not end in a compiled class. The three cases call for different
+/// things: only a class that is STORED and DOES NOT COMPILE may be rolled back. One whose compile
+/// did not answer may still be compiling, and writing the old text over it would race that compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassWriteError {
+    /// Nothing was stored: the class is as it was.
+    NotStored(String),
+    /// Stored, and the compile answered with errors.
+    DoesNotCompile(String),
+    /// Stored or maybe stored, and whether it compiled is not known.
+    Uncertain(String),
+}
+
+impl ClassWriteError {
+    pub fn reason(&self) -> &str {
+        match self {
+            ClassWriteError::NotStored(r)
+            | ClassWriteError::DoesNotCompile(r)
+            | ClassWriteError::Uncertain(r) => r,
+        }
+    }
+}
+
+/// [`store_class_text`], with the outcome kept apart by kind (#596).
+pub async fn write_class_text(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    production: &str,
+    namespace: &str,
+    text: &str,
+) -> Result<(), ClassWriteError> {
+    use ClassWriteError::{DoesNotCompile, NotStored, Uncertain};
     let name = class_doc_name(production);
     let lines: Vec<&str> = text.lines().collect();
     let url = iris.versioned_ns_url(
@@ -976,28 +1013,33 @@ pub async fn store_class_text(
     .map_err(|e| {
         if crate::tools::concurrency::may_have_reached_iris(&e) {
             // #598: it may have been stored; it was not sent again.
-            crate::tools::concurrency::unanswered(&format!("the write of {name}"), &e)
+            Uncertain(crate::tools::concurrency::unanswered(
+                &format!("the write of {name}"),
+                &e,
+            ))
         } else {
-            format!("the write of {name} did not reach IRIS: {e}")
+            NotStored(format!("the write of {name} did not reach IRIS: {e}"))
         }
     })?;
     if !resp.status().is_success() {
-        return Err(format!(
+        return Err(NotStored(format!(
             "the write of {name} was refused: HTTP {}; the class is unchanged",
             resp.status()
-        ));
+        )));
     }
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     match classify_document_write(&body) {
         DocumentWrite::Stored => {}
         DocumentWrite::Refused(why) => {
-            return Err(format!("{name} was refused and not stored: {why}"));
+            return Err(NotStored(format!(
+                "{name} was refused and not stored: {why}"
+            )));
         }
         DocumentWrite::Unreported => {
-            return Err(format!(
+            return Err(Uncertain(format!(
                 "the server answered the write of {name} with no outcome, so whether it is stored \
                  is unknown"
-            ));
+            )));
         }
     }
     let compile_url = iris.versioned_ns_url(namespace, "/action/compile?flags=cuk");
@@ -1015,27 +1057,31 @@ pub async fn store_class_text(
     .await
     .map_err(|e| {
         if crate::tools::concurrency::may_have_reached_iris(&e) {
-            format!(
+            Uncertain(format!(
                 "{name} was stored, and {}",
                 crate::tools::concurrency::unanswered("its compile", &e)
-            )
+            ))
         } else {
-            format!("{name} was stored but the compile did not reach IRIS: {e}")
+            // Stored, not compiled: no compile ran, so nothing is racing a restore — but nothing
+            // says the text does not compile either, so it is not rolled back as if it did not.
+            Uncertain(format!(
+                "{name} was stored but the compile did not reach IRIS: {e}"
+            ))
         }
     })?;
     if !resp.status().is_success() {
-        return Err(format!(
+        return Err(Uncertain(format!(
             "{name} was stored but its compile answered HTTP {}",
             resp.status()
-        ));
+        )));
     }
     // An answer that is not JSON has not said the class compiled. `unwrap_or_default()` here would
     // turn it into `null`, which has no errors in it, which reads as a clean compile.
     let body: serde_json::Value = resp.json().await.map_err(|e| {
-        format!(
+        Uncertain(format!(
             "{name} was stored but the compile's answer was not JSON ({e}), so whether it \
              compiled is unknown"
-        )
+        ))
     })?;
     let console: Vec<String> = body["console"]
         .as_array()
@@ -1049,10 +1095,10 @@ pub async fn store_class_text(
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(format!(
+        Err(DoesNotCompile(format!(
             "{name} was stored but does not compile: {}",
             errors.join("; ")
-        ))
+        )))
     }
 }
 
@@ -1065,6 +1111,18 @@ pub enum ClassOutcome {
     AlreadyInStep(String),
     /// The configuration changed and the class did not. Carries why.
     NotSaved(String),
+    /// #596: the edited class did not compile, so the text read before the edit was written back
+    /// and compiled. That compile replays the XData into the configuration, so the configuration is
+    /// back too (measured on 2026.1: a configuration the failed compile had left unopenable was the
+    /// pre-edit one again). Nothing the action did remains. Carries the compile errors.
+    RolledBack(String),
+    /// #596: the edited class did not compile, AND writing the previous text back failed. The
+    /// class holds text that does not compile, so the production cannot be opened.
+    NotRestored {
+        why: String,
+        restore: String,
+        previous_text: String,
+    },
 }
 
 impl ClassOutcome {
@@ -1072,26 +1130,41 @@ impl ClassOutcome {
     pub fn error(&self) -> Option<&str> {
         match self {
             ClassOutcome::Saved | ClassOutcome::AlreadyInStep(_) => None,
-            ClassOutcome::NotSaved(r) => Some(r),
+            ClassOutcome::NotSaved(r) | ClassOutcome::RolledBack(r) => Some(r),
+            ClassOutcome::NotRestored { why, .. } => Some(why),
         }
     }
 }
 
 /// Apply a plan that was computed from the class text.
+///
+/// `original` is the class text the plan was computed from. #596: when the edit stores and does not
+/// compile, that text is written back, which also puts the configuration back.
 pub async fn apply_plan(
     iris: &IrisConnection,
     client: &reqwest::Client,
     production: &str,
     namespace: &str,
     plan: XDataEdit,
+    original: &str,
 ) -> ClassOutcome {
     match plan {
         XDataEdit::NoChange(why) => ClassOutcome::AlreadyInStep(why),
         XDataEdit::Conflict(why) => ClassOutcome::NotSaved(why),
         XDataEdit::Edited(text) => {
-            match store_class_text(iris, client, production, namespace, &text).await {
+            match write_class_text(iris, client, production, namespace, &text).await {
                 Ok(()) => ClassOutcome::Saved,
-                Err(why) => ClassOutcome::NotSaved(why),
+                Err(ClassWriteError::DoesNotCompile(why)) => {
+                    match write_class_text(iris, client, production, namespace, original).await {
+                        Ok(()) => ClassOutcome::RolledBack(why),
+                        Err(restore) => ClassOutcome::NotRestored {
+                            why,
+                            restore: restore.reason().to_string(),
+                            previous_text: original.to_string(),
+                        },
+                    }
+                }
+                Err(other) => ClassOutcome::NotSaved(other.reason().to_string()),
             }
         }
     }

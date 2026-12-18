@@ -1149,7 +1149,10 @@ pub async fn handle_iris_debug(
             // `logs` key at all: a present `[]` beside `success: false` is how a caller turns a
             // failure straight back into the negative fact this is fixing.
             let code = crate::tools::error_log::build_error_log_code(p.limit);
-            let read = match iris.execute_via_generator(&code, &namespace, client).await {
+            let read = match iris
+                .execute_via_generator_read_only(&code, &namespace, client)
+                .await
+            {
                 Ok(output) => crate::tools::error_log::parse_error_log_output(&output),
                 // A transport or generator failure is a failed READ, not an empty log — the same
                 // discrimination, one layer out.
@@ -1177,7 +1180,10 @@ pub async fn handle_iris_debug(
         }
         "capture" => {
             let code = "set err=$ZERROR write \"error:\"_err,! set loc=$ZPOSITION write \"position:\"_loc,!";
-            match iris.execute_via_generator(code, &namespace, client).await {
+            match iris
+                .execute_via_generator_read_only(code, &namespace, client)
+                .await
+            {
                 Ok(output) => {
                     ok_json(serde_json::json!({"success": true, "capture": output.trim()}))
                 }
@@ -1216,7 +1222,10 @@ pub async fn handle_iris_debug(
                 "set map=\"\" set line=1 do {{set int=##class(%Studio.Debugger).MapToINT({cls},line,.intline) if int=\"\" quit set map=map_line_\"->\"_intline_\",\" set line=line+1 }} while 1 write map",
                 cls = crate::objectscript::os_str_expr(cls)
             );
-            match iris.execute_via_generator(&code, &namespace, client).await {
+            match iris
+                .execute_via_generator_read_only(&code, &namespace, client)
+                .await
+            {
                 Ok(output) => {
                     let out = output.trim();
                     // A wrapper abort is not a mapping, whatever field it lands in.
@@ -1617,7 +1626,7 @@ if rs.%Next() {{
     );
 
     let output = match iris
-        .execute_via_generator(&lookup_code, &namespace, client)
+        .execute_via_generator_read_only(&lookup_code, &namespace, client)
         .await
     {
         Ok(v) => v,

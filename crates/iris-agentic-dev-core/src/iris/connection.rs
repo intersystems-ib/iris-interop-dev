@@ -220,6 +220,14 @@ pub(crate) fn retryable_attempt(err: &anyhow::Error) -> bool {
     // #576: a request that may have STARTED the user's code is never repeated. The transport
     // text below ("error sending request") is exactly what a client timeout on the request that
     // runs a 40 s suite looks like, so reading the text alone re-sent the suite every 30 s.
+    //
+    // #599: a caller that declared itself read-only gets its dropped connection back as a
+    // `ReadInterrupted`, decided by the type and never by its text. A broken connection is
+    // repeated (the code changes nothing); a read that ran out of time is not, because asking
+    // again would most likely run out of time again and triple the wait.
+    if let Some(read) = err.downcast_ref::<ReadInterrupted>() {
+        return read.connection_broke;
+    }
     if run_may_still_be_going(err) {
         return false;
     }
@@ -282,6 +290,78 @@ fn run_may_still_be_going_error(
             .to_string()
     };
     anyhow::Error::new(RunMayStillBeGoing { text })
+}
+
+/// #599: who is asking the generator to run code. Only a caller that runs code the USER wrote, or
+/// that changes something, needs the #576 rule that a request which reached IRIS is never sent
+/// twice. A read declares itself with [`IrisConnection::execute_via_generator_read_only`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunKind {
+    /// Runs user code or writes: never repeated once the run request is sent.
+    UserCode,
+    /// Reads only, so repeating it is safe.
+    ReadOnly,
+}
+
+/// #599: a read-only call's run request got no usable reply. Unlike [`RunMayStillBeGoing`] it
+/// says nothing about code still running, because the code changes nothing.
+#[derive(Debug)]
+pub struct ReadInterrupted {
+    pub text: String,
+    /// True when the connection broke (repeated); false when the wait ran out (not repeated).
+    pub connection_broke: bool,
+}
+
+impl std::fmt::Display for ReadInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ReadInterrupted {}
+
+/// Type a transport failure on a read-only call's run request. A refused connection never reached
+/// IRIS, so it keeps its ordinary (retryable) form, as it does for [`run_may_still_be_going_error`].
+fn read_interrupted_error(
+    e: reqwest::Error,
+    run_timeout: Option<std::time::Duration>,
+) -> anyhow::Error {
+    if e.is_connect() {
+        return anyhow::Error::new(e);
+    }
+    if e.is_timeout() {
+        let wait = match run_timeout {
+            Some(t) => format!("within {}s", t.as_secs()),
+            None => "within the client's default wait".to_string(),
+        };
+        return anyhow::Error::new(ReadInterrupted {
+            text: format!(
+                "IRIS gave no reply {wait} to this read-only call. The call changes nothing, so \
+                 asking again is safe; it was not repeated automatically because a read that ran \
+                 out of time would most likely run out again"
+            ),
+            connection_broke: false,
+        });
+    }
+    anyhow::Error::new(ReadInterrupted {
+        text: "the connection to IRIS broke during this read-only call, and asking again (up to 3 \
+               attempts in all) did not get an answer either. The call changes nothing, so asking \
+               again later is safe"
+            .to_string(),
+        connection_broke: true,
+    })
+}
+
+/// The error for a failed run request, by who asked (#599).
+fn run_request_error(
+    e: reqwest::Error,
+    run_timeout: Option<std::time::Duration>,
+    kind: RunKind,
+) -> anyhow::Error {
+    match kind {
+        RunKind::UserCode => run_may_still_be_going_error(e, run_timeout),
+        RunKind::ReadOnly => read_interrupted_error(e, run_timeout),
+    }
 }
 
 /// What a TIMEOUT envelope says about a run that may still be going.
@@ -1003,6 +1083,38 @@ impl IrisConnection {
         client: &reqwest::Client,
         run_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<String> {
+        self.generator_with_retry(code, namespace, client, run_timeout, RunKind::UserCode)
+            .await
+    }
+
+    /// [`Self::execute_via_generator`] for a caller whose code only READS (#599).
+    ///
+    /// The difference is what happens when the connection breaks after the run request was sent.
+    /// For user code that is a [`RunMayStillBeGoing`] and is never repeated (#576). A read changes
+    /// nothing, so the same bounded retry the PUT and compile steps get applies to it too, and its
+    /// final error says so instead of saying the code may still be running. A read that runs out of
+    /// time is still not repeated.
+    ///
+    /// Declaring a caller read-only is a claim about the code it sends: use it only where that code
+    /// changes nothing in IRIS and runs no code the user or a provider wrote.
+    pub async fn execute_via_generator_read_only(
+        &self,
+        code: &str,
+        namespace: &str,
+        client: &reqwest::Client,
+    ) -> anyhow::Result<String> {
+        self.generator_with_retry(code, namespace, client, None, RunKind::ReadOnly)
+            .await
+    }
+
+    async fn generator_with_retry(
+        &self,
+        code: &str,
+        namespace: &str,
+        client: &reqwest::Client,
+        run_timeout: Option<std::time::Duration>,
+        kind: RunKind,
+    ) -> anyhow::Result<String> {
         let delays = [
             std::time::Duration::from_millis(100),
             std::time::Duration::from_millis(200),
@@ -1012,7 +1124,7 @@ impl IrisConnection {
 
         for (attempt, delay) in delays.iter().enumerate() {
             match self
-                .execute_via_generator_once(code, namespace, client, run_timeout)
+                .execute_via_generator_once(code, namespace, client, run_timeout, kind)
                 .await
             {
                 Ok(output) => {
@@ -1052,6 +1164,7 @@ impl IrisConnection {
         namespace: &str,
         client: &reqwest::Client,
         run_timeout: Option<std::time::Duration>,
+        kind: RunKind,
     ) -> anyhow::Result<String> {
         let id: String = uuid::Uuid::new_v4()
             .simple()
@@ -1171,7 +1284,7 @@ impl IrisConnection {
         }
         let query_resp = match query_req.send().await {
             Ok(r) => r,
-            Err(e) => return Err(run_may_still_be_going_error(e, run_timeout)),
+            Err(e) => return Err(run_request_error(e, run_timeout, kind)),
         };
         // #362: this was `query_resp.json().await.unwrap_or_default()` indexed into
         // `result.content[0].result` with `unwrap_or("")`. A SqlProc that fails at RUNTIME answers
@@ -1189,7 +1302,7 @@ impl IrisConnection {
         let query_status = query_resp.status();
         let query_text = match query_resp.text().await {
             Ok(t) => t,
-            Err(e) => return Err(run_may_still_be_going_error(e, run_timeout)),
+            Err(e) => return Err(run_request_error(e, run_timeout, kind)),
         };
         let output = match interpret_query_response(query_status, &query_text) {
             // A successful SELECT with an empty value IS a script that wrote nothing — but a

@@ -517,7 +517,7 @@ pub(crate) mod through_the_binary {
         call_with_env(port, tool, args, wait, &[])
     }
 
-    fn call_with_env(
+    pub(crate) fn call_with_env(
         port: u16,
         tool: &str,
         args: serde_json::Value,

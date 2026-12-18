@@ -562,7 +562,7 @@ async fn hl7_available(
     namespace: &str,
 ) -> Result<bool, String> {
     match iris
-        .execute_via_generator(build_availability_code(), namespace, client)
+        .execute_via_generator_read_only(build_availability_code(), namespace, client)
         .await
     {
         Ok(out) => Ok(out.trim() == "1"),
@@ -591,7 +591,7 @@ pub async fn handle_hl7_schema_list(
     }
 
     let out = match iris
-        .execute_via_generator(build_categories_code(), &namespace, client)
+        .execute_via_generator_read_only(build_categories_code(), &namespace, client)
         .await
     {
         Ok(v) => v,
@@ -663,7 +663,10 @@ pub async fn handle_hl7_schema_inspect(
         Some(seg) => build_fields_code(version, seg),
         None => build_segments_code(version),
     };
-    let out = match iris.execute_via_generator(&code, &namespace, client).await {
+    let out = match iris
+        .execute_via_generator_read_only(&code, &namespace, client)
+        .await
+    {
         Ok(v) => v,
         Err(e) => {
             return crate::tools::envelope::transport_fail(

@@ -8527,10 +8527,19 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             global::GlobalPlan::Write(w) => (w.action, w.name.clone(), w.code.clone()),
         };
 
-        let output = match iris
-            .execute_via_generator(&plan_code, &namespace, client)
-            .await
-        {
+        // #599: the one difference the transport is allowed to make. A read is repeated when the
+        // connection breaks; a write is never sent twice.
+        let sent = match &plan {
+            global::GlobalPlan::Read(_) => {
+                iris.execute_via_generator_read_only(&plan_code, &namespace, client)
+                    .await
+            }
+            global::GlobalPlan::Write(_) => {
+                iris.execute_via_generator(&plan_code, &namespace, client)
+                    .await
+            }
+        };
+        let output = match sent {
             Ok(o) => o,
             Err(e) => {
                 self.record_call("iris_global", false);
@@ -8630,7 +8639,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         };
 
         let output = match iris
-            .execute_via_generator(&plan.code, &namespace, client)
+            .execute_via_generator_read_only(&plan.code, &namespace, client)
             .await
         {
             Ok(o) => o,
@@ -9306,7 +9315,10 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
             );
         }
         let code = stream_inspect::build_inspect_code(&id, p.max_chars);
-        let out = match iris.execute_via_generator(&code, &namespace, client).await {
+        let out = match iris
+            .execute_via_generator_read_only(&code, &namespace, client)
+            .await
+        {
             Ok(out) => out,
             Err(e) => {
                 self.record_call("stream_inspect", false);
@@ -15305,7 +15317,11 @@ mod tool_annotation_tests {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("read source file");
-            if src.contains(".execute_via_generator(") {
+            // #599: a read-only caller PUTs and compiles the same scratch class, so its spelling
+            // counts too.
+            if src.contains(".execute_via_generator(")
+                || src.contains(".execute_via_generator_read_only(")
+            {
                 found.push(
                     path.file_name()
                         .expect("file name")
