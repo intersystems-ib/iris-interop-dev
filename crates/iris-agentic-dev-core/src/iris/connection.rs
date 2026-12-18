@@ -605,11 +605,18 @@ pub(crate) fn captured_output(body: &serde_json::Value) -> CapturedOutput {
 /// Detected at probe time via `^%SYS("SystemMode")` SQL query.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum SystemMode {
-    Live,        // "Live" — lock write tools
-    Development, // "Development" — allow write tools
-    Test,        // "Test" — allow write tools
+    Live,        // "LIVE" — lock write tools
+    Development, // "DEVELOPMENT" — allow write tools
+    Test,        // "TEST" — allow write tools
+    /// "FAILOVER": a mirror failover or DR member, not a development system. Locks write tools,
+    /// as LIVE does; #622 already refuses a TestProduction on both.
+    Failover,
     #[default]
-    Unknown, // null/empty — apply namespace heuristic
+    Unknown, // not set, or a wording IRIS does not document — apply namespace heuristic
+    /// The read itself failed (HTTP error, SQL error, no reply). The gate treats it as `Unknown`,
+    /// so who may write is unchanged, but it is reported as what it is: a mode nobody read is not
+    /// a mode that is unset (#320's accepted residual, now visible in `check_config`).
+    Unreadable,
 }
 
 /// Which version of the Atelier REST API to use.
@@ -954,20 +961,17 @@ impl IrisConnection {
             }))
             .send()
             .await;
-        let mode = match resp {
+        let (status, body) = match resp {
             Ok(r) => {
-                if let Ok(body) = r.json::<serde_json::Value>().await {
-                    body["result"]["content"][0]["Value"]
-                        .as_str()
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                }
+                let status = r.status().as_u16();
+                (status, r.json::<serde_json::Value>().await.ok())
             }
-            Err(_) => String::new(),
+            Err(e) => {
+                tracing::warn!("SystemMode could not be read: {e}");
+                return SystemMode::Unreadable;
+            }
         };
-        system_mode_from_global(&mode)
+        system_mode_from_reply(status, body.as_ref())
     }
 
     /// Execute ObjectScript code via the write-compile-query cycle (pure HTTP, no docker).
@@ -1987,6 +1991,33 @@ pub fn tls_checks_off() -> bool {
         })
 }
 
+/// Read the SystemMode query's reply. Measured on IRIS 2026.1: an unset `^%SYS("SystemMode")`
+/// answers HTTP 200 with no error and ZERO rows, and a set one answers one row carrying `Value`.
+/// So zero rows is a real "not set", and anything that is not a clean 2xx with a `content` array
+/// is a read that failed, which must not be reported as "not set".
+pub(crate) fn system_mode_from_reply(status: u16, body: Option<&serde_json::Value>) -> SystemMode {
+    let Some(body) = body else {
+        tracing::warn!("SystemMode could not be read: HTTP {status} with no JSON body");
+        return SystemMode::Unreadable;
+    };
+    let errors = body["status"]["errors"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let Some(rows) = body["result"]["content"].as_array() else {
+        tracing::warn!("SystemMode could not be read: HTTP {status}, no rows array: {body}");
+        return SystemMode::Unreadable;
+    };
+    if !(200..300).contains(&status) || errors {
+        tracing::warn!("SystemMode could not be read: HTTP {status}: {body}");
+        return SystemMode::Unreadable;
+    }
+    match rows.first() {
+        None => SystemMode::Unknown,
+        Some(row) => system_mode_from_global(row["Value"].as_str().unwrap_or_default()),
+    }
+}
+
 /// Map a raw `^%SYS("SystemMode")` value onto a [`SystemMode`].
 ///
 /// Split out of `detect_system_mode` so the mapping is testable without an HTTP mock: #320 lived
@@ -2010,20 +2041,18 @@ fn system_mode_from_global(raw: &str) -> SystemMode {
         "LIVE" => SystemMode::Live,
         "DEVELOPMENT" => SystemMode::Development,
         "TEST" => SystemMode::Test,
+        "FAILOVER" => SystemMode::Failover,
         // Deliberately PERMISSIVE, and deliberately not split any further.
         //
         // Anything we do not recognise — a wording no one documented (`"DEV ENVIRONMENT"` is a real
-        // observed value), or an empty string because the query failed — lands here and falls back
-        // to the namespace heuristic rather than refusing to write. A throwaway container usually
-        // has no SystemMode set at all, so failing closed on an unrecognised mode would break the
-        // common case to protect an uncommon one.
+        // observed value), or an empty value — lands here and falls back to the namespace
+        // heuristic rather than refusing to write. A throwaway container usually has no SystemMode
+        // set at all, so failing closed on an unrecognised mode would break the common case to
+        // protect an uncommon one.
         //
-        // That means an UNREADABLE mode is currently indistinguishable from an UNRECOGNISED one,
-        // which is the negative-fact shape catalogued in #310 and is a known, accepted residual
-        // here: the namespace heuristic still refuses a production-looking namespace either way.
-        // `FAILOVER` is a documented fourth value that lands in this arm and stays writable; a
-        // mirror failover member is not a throwaway container, so blocking it is worth doing, but
-        // it is an addition rather than a normalisation and is left to its own change.
+        // A read that FAILED no longer arrives here: [`system_mode_from_reply`] makes it
+        // [`SystemMode::Unreadable`]. The gate still treats the two alike, but `check_config` can
+        // now tell them apart. `FAILOVER`, the fourth documented value, is matched above.
         _ => SystemMode::Unknown,
     }
 }
@@ -2139,9 +2168,11 @@ pub(crate) fn write_allowed_with(
         return true;
     }
     match system_mode {
-        SystemMode::Live => false,
+        SystemMode::Live | SystemMode::Failover => false,
         SystemMode::Development | SystemMode::Test => true,
-        SystemMode::Unknown => !is_production_namespace(namespace),
+        // Unreadable behaves as Unknown, deliberately: failing closed would refuse writes to every
+        // instance whose user cannot read %SYS, which is a decision for its own change.
+        SystemMode::Unknown | SystemMode::Unreadable => !is_production_namespace(namespace),
     }
 }
 
@@ -2514,6 +2545,71 @@ mod system_mode_tests {
         assert!(conn("APP", system_mode_from_global("TEST")).is_write_allowed());
     }
 
+    /// FAILOVER is read as its own mode and locks writes in every namespace, as LIVE does.
+    #[test]
+    fn failover_locks_writes_like_live() {
+        std::env::remove_var("IRIS_ALLOW_PROD");
+        for raw in ["FAILOVER", "failover", " Failover "] {
+            assert_eq!(
+                system_mode_from_global(raw),
+                SystemMode::Failover,
+                "{raw:?}"
+            );
+            assert!(
+                !conn("APP", system_mode_from_global(raw)).is_write_allowed(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// Measured reply shapes of the SystemMode query: zero rows is "not set", one row is a value,
+    /// and every failed read is Unreadable, never "not set".
+    #[test]
+    fn the_mode_reply_tells_unset_from_unreadable() {
+        let ok = |content: serde_json::Value| serde_json::json!({"status": {"errors": []}, "console": [], "result": {"content": content}});
+        assert_eq!(
+            system_mode_from_reply(200, Some(&ok(serde_json::json!([{"Value": "LIVE"}])))),
+            SystemMode::Live
+        );
+        assert_eq!(
+            system_mode_from_reply(200, Some(&ok(serde_json::json!([])))),
+            SystemMode::Unknown
+        );
+        assert_eq!(system_mode_from_reply(401, None), SystemMode::Unreadable);
+        assert_eq!(
+            system_mode_from_reply(500, Some(&ok(serde_json::json!([])))),
+            SystemMode::Unreadable
+        );
+        let sql_error = serde_json::json!({"status": {"errors": [{"error": "ERROR #5540"}]},
+                                           "result": {"content": []}});
+        assert_eq!(
+            system_mode_from_reply(200, Some(&sql_error)),
+            SystemMode::Unreadable
+        );
+        assert_eq!(
+            system_mode_from_reply(200, Some(&serde_json::json!({"result": {}}))),
+            SystemMode::Unreadable
+        );
+        std::env::remove_var("IRIS_ALLOW_PROD");
+        assert!(conn("APP", SystemMode::Unreadable).is_write_allowed());
+        assert!(!conn("PROD", SystemMode::Unreadable).is_write_allowed());
+    }
+
+    /// A read that never got an answer is Unreadable, not "not set". Port 9 refuses on every
+    /// machine, so the request fails at the transport.
+    #[tokio::test]
+    async fn a_mode_read_that_gets_no_answer_is_unreadable() {
+        let c = IrisConnection::new(
+            "http://127.0.0.1:9",
+            "USER",
+            "_SYSTEM",
+            "SYS",
+            DiscoverySource::ExplicitFlag,
+        );
+        let client = reqwest::Client::new();
+        assert_eq!(c.detect_system_mode(&client).await, SystemMode::Unreadable);
+    }
+
     /// Pins the decision recorded on #320: an unrecognised mode stays PERMISSIVE. A throwaway
     /// container often reports a wording nobody documented, or nothing at all, and refusing to write
     /// to it would break the common case. The namespace heuristic remains the backstop — which is
@@ -2521,7 +2617,7 @@ mod system_mode_tests {
     #[test]
     fn an_unrecognised_mode_stays_permissive_but_keeps_the_namespace_backstop() {
         std::env::remove_var("IRIS_ALLOW_PROD");
-        for raw in ["DEV ENVIRONMENT", "FAILOVER", "", "   ", "whatever"] {
+        for raw in ["DEV ENVIRONMENT", "", "   ", "whatever"] {
             assert_eq!(
                 system_mode_from_global(raw),
                 SystemMode::Unknown,

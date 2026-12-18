@@ -44,6 +44,7 @@ mod a_defaulted_password_is_reported;
 mod a_generator_failure_is_not_a_short_answer;
 mod a_lean_payload_still_says_what_it_dropped;
 mod a_line_edit_reads_back_what_iris_stored;
+mod a_live_instance_refuses_writes_on_every_discovery_path;
 mod a_long_suite_is_started_once;
 mod a_moved_device_is_not_an_empty_output;
 mod a_named_cause_outranks_the_generic_hint;
