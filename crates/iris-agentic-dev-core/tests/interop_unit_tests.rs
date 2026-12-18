@@ -1161,7 +1161,7 @@ mod set_settings_target_resolution {
             "jdbc:postgresql://h:5432/d".into(),
         );
         settings.insert("TargetConfigNames".to_string(), "Router.In".into());
-        let code = build_set_settings_code("My.Production", "BO.WriteToSQL", &settings, true);
+        let code = build_set_settings_code("My.Production", "BO.WriteToSQL", &settings);
 
         // Looked up AND created against the resolved target, with the prefix stripped.
         assert!(
@@ -1195,7 +1195,7 @@ mod set_settings_target_resolution {
         ] {
             settings.insert(k.to_string(), v.to_string());
         }
-        let code = build_set_settings_code("", "BO.WriteToSQL", &settings, true);
+        let code = build_set_settings_code("", "BO.WriteToSQL", &settings);
         for name in ["DSN", "JGService", "Credentials"] {
             assert!(
                 code.contains(&format!(r#"Set tS.Name="{name}" Set tS.Target="Adapter""#)),
@@ -1217,7 +1217,7 @@ mod set_settings_target_resolution {
             let mut one = HashMap::new();
             one.insert(key.to_string(), "v".to_string());
             let add = build_add_item_code("P", "I", "C", true, None, None, &one);
-            let set = build_set_settings_code("P", "I", &one, false);
+            let set = build_set_settings_code("P", "I", &one);
             let fragment = format!(r#"Set tS.Name="{want_name}" Set tS.Target="{want_target}""#);
             assert!(add.contains(&fragment), "add disagreed for {key}:\n{add}");
             assert!(

@@ -52,7 +52,7 @@ fn every_item_lookup_walks_the_config_items() {
         ),
         (
             "set_settings",
-            build_set_settings_code("P", "My.Item", &settings(), false),
+            build_set_settings_code("P", "My.Item", &settings()),
             vec!["My.Item"],
         ),
         (

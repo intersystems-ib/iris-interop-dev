@@ -227,24 +227,11 @@ fn the_verdict_is_read_after_the_calls_own_output() {
 /// `Use tIO` after the `Write` restores a device whose output has already been thrown away.
 #[test]
 fn every_production_item_builder_restores_the_device_before_reporting() {
-    let built: Vec<(&str, String)> = vec![
-        (
-            "set_enabled",
-            interop::build_set_enabled_code("My.Prod", "MyItem", true),
-        ),
-        // #578: `add`/`remove` no longer call UpdateProduction themselves; the live update that
-        // follows their class edit is its own builder, and it is the one that must be bracketed.
-        ("apply_update", interop::build_apply_update_code("My.Prod")),
-        (
-            "set_settings",
-            interop::build_set_settings_code(
-                "My.Prod",
-                "MyItem",
-                &std::collections::HashMap::new(),
-                true,
-            ),
-        ),
-    ];
+    // #578, #595: no item action calls UpdateProduction itself any more (`add`, `remove`,
+    // `enable`, `disable`, `set_settings`); the live update that follows their class edit is its
+    // own builder, and it is the one that must be bracketed.
+    let built: Vec<(&str, String)> =
+        vec![("apply_update", interop::build_apply_update_code("My.Prod"))];
     let mut checked = 0;
     for (name, code) in &built {
         let call = code

@@ -2848,28 +2848,6 @@ If '$IsObject(tProd) {{ Write "ERROR:INTEROP_ERROR:Cannot open production "_tPro
     )
 }
 
-/// #408: the ObjectScript that writes the production CLASS back after the extent was
-/// saved — the step the Portal performs via `SaveToClass()`, and the one every mutating
-/// action here omitted.
-///
-/// `%Save()` writes the extent (`Ens_Config.Item`), which is the LIVE configuration.
-/// The class's `XData ProductionDefinition` keeps the old item list. Staleness is the
-/// mild half of that. The sharp half, measured on IRIS for Health 2026.1: the XData is
-/// what a **compile** of the production class replays into the extent, so recompiling
-/// the stale class DELETED a just-added item from the live configuration —
-///
-/// ```text
-/// after Items.Insert + %Save()   extent [Added, First, Ghost]   XData 2 items
-/// recompile the stale class      extent [Added, First]          XData 2 items
-/// ```
-///
-/// with no error and `success: true` already reported. And the skills plugin's drift
-/// guidance ("iris_doc get the production class and write it to src/") writes that
-/// stale class to disk first, making it the source of truth.
-///
-/// Emitted after `%Save()` succeeded and before `UpdateProduction` — the Portal's order.
-pub const PRODUCTION_CLASS_SAVE: &str = "Set tSCC=tProd.SaveToClass()\nSet tClsErr=\"\" If $$$ISERR(tSCC) { Set tClsErr=$System.Status.GetErrorText(tSCC) }\n";
-
 /// #437: `Ens.Director.UpdateProduction`, bracketed so it cannot take the current device with it.
 ///
 /// Every call site writes its own verdict (`OK`, `ERROR:UPDATE_FAILED:…`) on the very next
@@ -2917,43 +2895,8 @@ pub fn lifecycle_verdict(out: &str) -> &str {
     }
 }
 
-/// #408: reports the class save AFTER the OK line, never before it.
-///
-/// Two reasons for the order. A `%Status` chain's text is multi-line, so a marker written
-/// first would push the OK line past where the reader looks — the truncation #347 fixed
-/// elsewhere. And a class that could not be saved is NOT a failed action: by the time this
-/// runs the live change has landed, so reporting failure would tell the caller to retry a
-/// mutation that already happened.
-pub const PRODUCTION_CLASS_SAVE_REPORT: &str =
-    "\nIf tClsErr'=\"\" { Write !,\"CLASS_NOT_SAVED:\"_tClsErr }";
-
-/// #408: splits a mutating action's output into the line the existing parsers read and the
-/// class-save reason that may follow it.
-///
-/// The reason is everything after the marker, so a multi-line `%Status` chain survives
-/// whole. `None` means the class WAS saved: the marker is written only on failure, so its
-/// absence is a positive statement rather than a missing field. An empty reason still
-/// returns `Some`, because decaying to `None` would report a class that was not saved as
-/// saved.
-pub fn read_class_save_marker(out: &str) -> (&str, Option<&str>) {
-    const MARKER: &str = "CLASS_NOT_SAVED:";
-    match out.find(MARKER) {
-        None => (out.trim(), None),
-        Some(i) => {
-            let reason = out[i + MARKER.len()..].trim();
-            (
-                out[..i].trim(),
-                Some(if reason.is_empty() {
-                    "(no reason reported)"
-                } else {
-                    reason
-                }),
-            )
-        }
-    }
-}
-
-/// #578: what `add` and `remove` end with. They no longer call `SaveToClass()` (which regenerates
+/// #578, #595: what the mutating item actions end with (`add`, `remove`, `enable`, `disable`,
+/// `set_settings`). They no longer call `SaveToClass()` (which regenerates
 /// the whole XData, dropping its comments), and they no longer call `UpdateProduction` either: the
 /// class is edited from Rust between the two, so the order #408 kept — class first, then the live
 /// update — needs the update to be a separate step. This one reports the name and, on a second
@@ -2990,6 +2933,10 @@ Write "OK:"_tProdName"#,
 pub enum ClassEditRequest<'a> {
     Add(&'a crate::tools::production_xdata::NewItem),
     Remove(&'a str),
+    /// #595: the item's `Enabled` attribute.
+    SetEnabled(&'a str, bool),
+    /// #595: the item's `<Setting>` children, as `(target, name, value)`.
+    SetSettings(&'a str, &'a [(String, String, String)]),
 }
 
 /// Read the production class and plan the one-element edit. `Err` carries why the class cannot be
@@ -3007,6 +2954,10 @@ pub async fn plan_class_edit(
     match request {
         ClassEditRequest::Add(item) => px::plan_add(&text, item),
         ClassEditRequest::Remove(name) => px::plan_remove(&text, name),
+        ClassEditRequest::SetEnabled(name, on) => px::plan_set_enabled(&text, name, *on),
+        ClassEditRequest::SetSettings(name, settings) => {
+            px::plan_set_settings(&text, name, settings)
+        }
     }
     .map_err(px::ClassEditError::Unusable)
 }
@@ -3070,16 +3021,12 @@ If '$IsObject(tItem) {{
 Set tItem.Enabled={enabled_val}
 Set tSC4=tProd.%Save()
 If $$$ISERR(tSC4) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC4) Quit }}
-{class_save}{update}
-If $$$ISERR(tSC5) {{ Write "ERROR:UPDATE_FAILED:"_$System.Status.GetErrorText(tSC5) Quit }}
-Write "OK"{class_save_report}"#,
+{report_running}"#,
         prologue = resolve_production_prologue(production),
         item = item_e,
         not_found = item_not_found_block(&item_e),
         enabled_val = if enabled { "1" } else { "0" },
-        class_save = PRODUCTION_CLASS_SAVE,
-        update = UPDATE_PRODUCTION_KEEPING_DEVICE,
-        class_save_report = PRODUCTION_CLASS_SAVE_REPORT,
+        report_running = REPORT_OK_AND_RUNNING,
     )
 }
 
@@ -3168,7 +3115,6 @@ pub fn build_set_settings_code(
     production: &str,
     item: &str,
     settings: &std::collections::HashMap<String, String>,
-    apply: bool,
 ) -> String {
     let item_e = os_str_expr(item);
     let mut setting_lines = String::new();
@@ -3189,15 +3135,8 @@ Set tS.Value={value}
             value = os_str_expr(v)
         ));
     }
-    // C: apply live (Ens.Director.UpdateProduction) unless apply=false, so several
-    // set_settings calls can be batched and applied once (or via iris_production update).
-    let update_line = if apply {
-        format!(
-            "{UPDATE_PRODUCTION_KEEPING_DEVICE}\nIf $$$ISERR(tSC5) {{ Write \"ERROR:UPDATE_FAILED:\"_$System.Status.GetErrorText(tSC5) Quit }}\n"
-        )
-    } else {
-        String::new()
-    };
+    // #595: the live update (`apply`) is no longer in here. It runs after the class edit, as for
+    // `add`/`remove`, when the production is running — see `complete_item_mutation`.
     format!(
         r#"{prologue}
 Set tItem="" For zfi=1:1:tProd.Items.Count() {{ If tProd.Items.GetAt(zfi).Name={item} {{ Set tItem=tProd.Items.GetAt(zfi) Quit }} }}
@@ -3206,13 +3145,11 @@ If '$IsObject(tItem) {{
 }}
 {setting_lines}Set tSC4=tProd.%Save()
 If $$$ISERR(tSC4) {{ Write "ERROR:INTEROP_ERROR:"_$System.Status.GetErrorText(tSC4) Quit }}
-{class_save}{update_line}Write "OK"{class_save_report}"#,
+{report_running}"#,
         prologue = resolve_production_prologue(production),
         item = item_e,
         setting_lines = setting_lines,
-        update_line = update_line,
-        class_save = PRODUCTION_CLASS_SAVE,
-        class_save_report = PRODUCTION_CLASS_SAVE_REPORT,
+        report_running = REPORT_OK_AND_RUNNING,
         not_found = item_not_found_block(&item_e)
     )
 }
@@ -3576,17 +3513,37 @@ pub async fn interop_production_item_impl(
 
     match params.action.as_str() {
         "enable" | "disable" => {
+            let enabled = params.action == "enable";
             let code = build_set_enabled_code(
                 params.production.as_deref().unwrap_or(""),
                 &params.item,
-                params.action == "enable",
+                enabled,
             );
+            // #595: the class step is a text edit of this one attribute, as for add/remove.
+            let request = ClassEditRequest::SetEnabled(&params.item, enabled);
+            let pre = match preflight_class_edit(iris, &client, ns, &params, &request).await {
+                Ok(p) => p,
+                Err(refusal) => return refusal,
+            };
             match iris.execute_via_generator(&code, ns, &client).await {
                 Ok(out) => {
-                    let (out, class_error) = read_class_save_marker(&out);
-                    if out == "OK" {
-                        let mut env = serde_json::json!({"success":true,"item":params.item,"enabled":params.action=="enable"});
-                        attach_class_save(&mut env, class_error);
+                    let (out, running) = read_running_marker(&out);
+                    if let Some(prod) = out.strip_prefix("OK:") {
+                        let outcome = match complete_item_mutation(
+                            iris, &client, ns, prod, running, pre, &request,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => return e,
+                        };
+                        let mut env = serde_json::json!({
+                            "success": true,
+                            "item": params.item,
+                            "enabled": enabled,
+                            "production": prod,
+                        });
+                        attach_class_outcome(&mut env, &outcome);
                         ok_json(env)
                     } else if let Some(msg) = out.strip_prefix("ERROR:ITEM_NOT_FOUND:") {
                         item_not_found(msg)
@@ -3682,22 +3639,47 @@ pub async fn interop_production_item_impl(
                 params.production.as_deref().unwrap_or(""),
                 &params.item,
                 &params.settings,
-                params.apply,
             );
             let warnings = unknown_prefix_warnings(&params.settings);
+            // #595: the class step edits this item's <Setting> children as text.
+            let ordered =
+                crate::tools::production_xdata::settings_in_order(&params.settings, |k| {
+                    let (t, n) = resolve_setting_target(k);
+                    (t, n.to_string())
+                });
+            let request = ClassEditRequest::SetSettings(&params.item, &ordered);
+            let pre = match preflight_class_edit(iris, &client, ns, &params, &request).await {
+                Ok(p) => p,
+                Err(refusal) => return refusal,
+            };
             match iris.execute_via_generator(&code, ns, &client).await {
                 Ok(out) => {
-                    let (out, class_error) = read_class_save_marker(&out);
-                    if out == "OK" {
+                    let (out, running) = read_running_marker(&out);
+                    if let Some(prod) = out.strip_prefix("OK:") {
+                        // `apply=false` keeps the live update for later (several calls batched,
+                        // then iris_production update), as before.
+                        let live = running && params.apply;
+                        let outcome = match complete_item_mutation(
+                            iris, &client, ns, prod, live, pre, &request,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => return e,
+                        };
+                        let message = if live {
+                            "Settings saved and production updated (live)"
+                        } else if !params.apply {
+                            "Settings saved; NOT applied (apply=false) — run iris_production action=update to apply"
+                        } else {
+                            "Settings saved; the production is not running, so there was nothing to update live"
+                        };
                         let mut env = serde_json::json!({
                             "success": true,
                             "item": params.item,
-                            "applied": params.apply,
-                            "message": if params.apply {
-                                "Settings saved and production updated (live)"
-                            } else {
-                                "Settings saved; NOT applied (apply=false) — run iris_production action=update to apply"
-                            }
+                            "applied": live,
+                            "production": prod,
+                            "message": message,
                         });
                         // #212: a setting IRIS will never read must not be reported as a plain
                         // success. The caller checks the Portal, sees the odd name with its
@@ -3705,7 +3687,7 @@ pub async fn interop_production_item_impl(
                         if !warnings.is_empty() {
                             env["warnings"] = serde_json::json!(warnings);
                         }
-                        attach_class_save(&mut env, class_error);
+                        attach_class_outcome(&mut env, &outcome);
                         ok_json(env)
                     } else if let Some(msg) = out.strip_prefix("ERROR:ITEM_NOT_FOUND:") {
                         item_not_found(msg)
