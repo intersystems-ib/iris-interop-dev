@@ -2129,18 +2129,29 @@ pub struct TestParams {
 /// TIMEOUT hint (#216: the `timeout` knob, "not rolled back", "a retry is not idempotent"), so it
 /// carries that text too rather than dropping it.
 pub(crate) fn run_may_still_be_going_timeout(msg: &str) -> Result<CallToolResult, McpError> {
-    envelope::fail_with(
-        "TIMEOUT",
-        msg,
-        serde_json::json!({
-            "hint": format!(
-                "{} {}",
-                crate::iris::connection::RUN_MAY_STILL_BE_GOING_HINT,
-                envelope::TIMEOUT_HINT
-            ),
-            "run_may_still_be_going": true,
-        }),
-    )
+    run_may_still_be_going_timeout_with(msg, serde_json::json!({}))
+}
+
+/// [`run_may_still_be_going_timeout`] with more fields beside the hint (#598: a write that IS
+/// stored and whose compile may still be running says `stored: true`).
+pub(crate) fn run_may_still_be_going_timeout_with(
+    msg: &str,
+    more: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    let mut extra = serde_json::json!({
+        "hint": format!(
+            "{} {}",
+            crate::iris::connection::RUN_MAY_STILL_BE_GOING_HINT,
+            envelope::TIMEOUT_HINT
+        ),
+        "run_may_still_be_going": true,
+    });
+    if let (Some(e), Some(m)) = (extra.as_object_mut(), more.as_object()) {
+        for (k, v) in m {
+            e.insert(k.clone(), v.clone());
+        }
+    }
+    envelope::fail_with("TIMEOUT", msg, extra)
 }
 
 /// #619: the answer for a call that waited for a run already going, or fetched one by `run_id`.
@@ -3344,6 +3355,19 @@ fn err_json(code: &str, msg: &str) -> Result<CallToolResult, McpError> {
 /// The message `compile_failure` reports as `error`. Extracted so the enriching wrapper keys its
 /// lookup off the SAME string the envelope will carry — two copies of this drifting apart would put
 /// a `stale_registration` on a payload whose `error` names something else.
+/// #594: every error text of a compile payload, one per line (a hint that needs a later error).
+fn all_compile_errors(payload: &serde_json::Value) -> String {
+    payload["errors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e["text"].as_str().or_else(|| e.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 fn first_compile_error(target: &str, payload: &serde_json::Value) -> String {
     payload["errors"][0]["text"]
         .as_str()
@@ -3386,11 +3410,13 @@ fn compile_failure(target: &str, payload: serde_json::Value) -> Result<CallToolR
         Some((h, _)) => h,
         // #623: a code with a specific explanation is not a cascade, so it does not get the
         // generic "fix the first" sentence.
-        None => crate::tools::compile_hint::compile_code_hint(&first).unwrap_or_else(|| {
-            "If several errors are reported, fix the first and recompile — later errors are \
+        None => crate::tools::compile_hint::generator_order_hint(&all_compile_errors(&payload))
+            .or_else(|| crate::tools::compile_hint::compile_code_hint(&first))
+            .unwrap_or_else(|| {
+                "If several errors are reported, fix the first and recompile — later errors are \
              often cascades of the first. Full compiler output is in console."
-                .to_string()
-        }),
+                    .to_string()
+            }),
     };
     let mut payload = merge_hint(payload, &hint);
     // #263: LAST, on purpose. Everything above has already put a `hint` on this payload — either
@@ -7067,6 +7093,13 @@ impl IrisTools {
         .await
         {
             Ok(v) => v,
+            // #598: IRIS may have the compile in hand; it was not sent again.
+            Err(e) if crate::tools::concurrency::may_have_reached_iris(&e) => {
+                return run_may_still_be_going_timeout(&crate::tools::concurrency::unanswered(
+                    &format!("the compile of {}", targets_with_ext.join(", ")),
+                    &e,
+                ))
+            }
             Err(e) => {
                 return crate::tools::envelope::transport_fail("iris_compile", &e.to_string())
             }

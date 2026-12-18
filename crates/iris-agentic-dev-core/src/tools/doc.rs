@@ -2618,6 +2618,12 @@ async fn do_write(
     .await
     {
         Ok(v) => v,
+        // #598: the PUT may have been stored; it was not sent again.
+        Err(e) if crate::tools::concurrency::may_have_reached_iris(&e) => {
+            return crate::tools::run_may_still_be_going_timeout(
+                &crate::tools::concurrency::unanswered(&format!("the write of {name}"), &e),
+            )
+        }
         Err(e) => return crate::tools::envelope::transport_fail("do_write", &e.to_string()),
     };
 
@@ -2674,6 +2680,15 @@ async fn do_write(
         .await;
 
         let (compile_ok, compile_errors, compile_console) = match compile_resp {
+            // #598: the document IS stored, and its compile may still be running. Not a failed
+            // compile: `compiled: false` would say it ran and failed, which nobody knows, so it is
+            // `null`: set, as on every other outcome, and neither yes nor no.
+            Err(e) if crate::tools::concurrency::may_have_reached_iris(&e) => {
+                return crate::tools::run_may_still_be_going_timeout_with(
+                    &crate::tools::concurrency::unanswered(&format!("the compile of {name}"), &e),
+                    serde_json::json!({"name": name, "stored": true, "compile_requested": true, "compiled": null}),
+                );
+            }
             Err(e) => (false, vec![e.to_string()], vec![]),
             // A non-2xx compile response is a FAILURE, not success. Previously the code fell straight to
             // `r.json().unwrap_or_default()`, and Atelier's empty-body 400 (returned when a compile
@@ -2757,6 +2772,11 @@ async fn do_write(
                     );
                     payload["underscored_members"] = serde_json::json!(offenders);
                 }
+            } else if let Some(h) =
+                crate::tools::compile_hint::generator_order_hint(&compile_errors.join("\n"))
+            {
+                // #594: a generator that needed a class not compiled yet.
+                payload["hint"] = serde_json::Value::String(h);
             } else if let Some(h) = crate::tools::compile_hint::compile_code_hint(&first) {
                 // #623: the same hint as iris_compile; the cohort's #5373s arrived on this path.
                 payload["hint"] = serde_json::Value::String(h);

@@ -172,6 +172,12 @@ fn decode_entities(s: &str) -> String {
 
 /// The value of attribute `want` in the text of one start tag (everything between `<` and `>`).
 fn attribute(tag: &str, want: &str) -> Option<String> {
+    attribute_span(tag, want).map(|(vs, ve)| decode_entities(&tag[vs..ve]))
+}
+
+/// Where the RAW value of attribute `want` sits in `tag`: byte offsets of the text between the
+/// quotes. #595 edits a value in place, so it needs the position, not only the value.
+fn attribute_span(tag: &str, want: &str) -> Option<(usize, usize)> {
     let b = tag.as_bytes();
     let mut i = 0;
     // skip the element name
@@ -204,7 +210,7 @@ fn attribute(tag: &str, want: &str) -> Option<String> {
         let vs = i + 1;
         let ve = tag[vs..].find(q as char).map(|k| vs + k)?;
         if name == want {
-            return Some(decode_entities(&tag[vs..ve]));
+            return Some((vs, ve));
         }
         i = ve + 1;
     }
@@ -528,6 +534,327 @@ pub fn plan_remove(class_text: &str, name: &str) -> Result<XDataEdit, String> {
     }
 }
 
+// ─── #595: edits INSIDE one item: its `Enabled` attribute and its `<Setting>` children ────────────
+
+/// The one `<Item Name="name">`, or why there is not exactly one.
+fn the_item<'a>(parsed: &'a Parsed, name: &str) -> Result<&'a ItemSpan, XDataEdit> {
+    let hits: Vec<&ItemSpan> = parsed
+        .items
+        .iter()
+        .filter(|s| s.name.as_deref() == Some(name))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits[0]),
+        0 => Err(XDataEdit::Conflict(format!(
+            "the XData has no <Item Name=\"{name}\"> element although the configuration has the \
+             item, so the class and the configuration already disagree; the class was not edited"
+        ))),
+        n => Err(XDataEdit::Conflict(format!(
+            "the XData holds {n} <Item Name=\"{name}\"> elements; refusing to guess which to edit"
+        ))),
+    }
+}
+
+/// The end (exclusive, after `>`) of the start tag that begins at `start`, honouring quotes.
+fn tag_end(text: &str, start: usize) -> Result<usize, String> {
+    let b = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut j = start + 1;
+    while j < b.len() {
+        let c = b[j];
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'>' => return Ok(j + 1),
+            None => {}
+        }
+        j += 1;
+    }
+    Err("a tag in the XData is never closed with `>`".into())
+}
+
+/// Where a new attribute goes in the start tag `[start, end)`: after its last non-blank character
+/// before `>` or `/>`.
+fn attribute_insert_at(text: &str, start: usize, end: usize) -> usize {
+    let mut k = end - 1; // the `>`
+    if k > start && text.as_bytes()[k - 1] == b'/' {
+        k -= 1;
+    }
+    let mut p = k;
+    while p > start && text.as_bytes()[p - 1].is_ascii_whitespace() {
+        p -= 1;
+    }
+    p
+}
+
+fn parse_enabled(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Set the `Enabled` attribute of the one `<Item Name="name">`, and change nothing else.
+///
+/// An item with no `Enabled` attribute gets one written out, whichever value is asked for: what an
+/// absent attribute replays as is `Ens.Config.Item`'s default, and the edit should not depend on it.
+pub fn plan_set_enabled(class_text: &str, name: &str, enabled: bool) -> Result<XDataEdit, String> {
+    let parsed = parse(class_text)?;
+    let item = match the_item(&parsed, name) {
+        Ok(i) => i,
+        Err(edit) => return Ok(edit),
+    };
+    let open_end = tag_end(class_text, item.start)?;
+    let tag = &class_text[item.start + 1..open_end - 1];
+    let word = if enabled { "true" } else { "false" };
+    let mut out = String::with_capacity(class_text.len() + 20);
+    match attribute_span(tag, "Enabled") {
+        Some((vs, ve)) => {
+            let raw = &tag[vs..ve];
+            match parse_enabled(raw) {
+                Some(now) if now == enabled => {
+                    return Ok(XDataEdit::NoChange(format!(
+                        "<Item Name=\"{name}\"> already says Enabled=\"{raw}\""
+                    )))
+                }
+                Some(_) => {}
+                None => {
+                    return Err(format!(
+                    "<Item Name=\"{name}\"> has Enabled=\"{raw}\", which is neither true nor false"
+                ))
+                }
+            }
+            let (a, b) = (item.start + 1 + vs, item.start + 1 + ve);
+            out.push_str(&class_text[..a]);
+            out.push_str(word);
+            out.push_str(&class_text[b..]);
+        }
+        None => {
+            let at = attribute_insert_at(class_text, item.start, open_end);
+            out.push_str(&class_text[..at]);
+            out.push_str(&format!(" Enabled=\"{word}\""));
+            out.push_str(&class_text[at..]);
+        }
+    }
+    Ok(XDataEdit::Edited(out))
+}
+
+/// One `<Setting>` child of an item.
+struct SettingSpan {
+    start: usize,
+    end: usize,
+    /// The text between the start and the end tag; `None` for `<Setting … />`.
+    content: Option<(usize, usize)>,
+    target: Option<String>,
+    name: Option<String>,
+}
+
+/// The `<Setting>` children of `item` (an element with content), and where `</Item>` starts.
+fn settings_of(text: &str, item: &ItemSpan) -> Result<(Vec<SettingSpan>, usize), String> {
+    let open_end = tag_end(text, item.start)?;
+    let close = text[..item.end]
+        .rfind("</Item")
+        .filter(|c| *c >= open_end)
+        .ok_or("an <Item> element with children has no </Item>")?;
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    let mut open: Option<(usize, usize, Option<String>, Option<String>)> = None;
+    let mut i = open_end;
+    while let Some(k) = text[i..close].find('<') {
+        let at = i + k;
+        let rest = &text[at..close];
+        for (opener, closer) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+            if rest.starts_with(opener) {
+                let e = rest
+                    .find(closer)
+                    .ok_or("a comment or CDATA section inside an <Item> is never closed")?;
+                i = at + e + closer.len();
+            }
+        }
+        if i > at {
+            continue;
+        }
+        let end = tag_end(text, at)?;
+        let tag = &text[at + 1..end - 1];
+        if let Some(closing) = tag.strip_prefix('/') {
+            depth = depth
+                .checked_sub(1)
+                .ok_or("the XData is not well-formed inside an <Item>")?;
+            if depth == 0 && closing.trim() == "Setting" {
+                if let Some((s, cs, t, n)) = open.take() {
+                    found.push(SettingSpan {
+                        start: s,
+                        end,
+                        content: Some((cs, at)),
+                        target: t,
+                        name: n,
+                    });
+                }
+            }
+        } else {
+            let self_closing = tag.ends_with('/');
+            let el: String = tag
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '/')
+                .collect();
+            if depth == 0 && el == "Setting" {
+                let (t, n) = (attribute(tag, "Target"), attribute(tag, "Name"));
+                if self_closing {
+                    found.push(SettingSpan {
+                        start: at,
+                        end,
+                        content: None,
+                        target: t,
+                        name: n,
+                    });
+                } else {
+                    open = Some((at, end, t, n));
+                }
+            }
+            if !self_closing {
+                depth += 1;
+            }
+        }
+        i = end;
+    }
+    Ok((found, close))
+}
+
+/// Write `settings` (`(target, name, value)`) into the one `<Item Name="name">`: an existing
+/// `<Setting>` gets its value replaced in place, a new one is added as the item's last child.
+/// Nothing else in the class changes — not the other settings, not a comment, not the layout.
+pub fn plan_set_settings(
+    class_text: &str,
+    name: &str,
+    settings: &[(String, String, String)],
+) -> Result<XDataEdit, String> {
+    let parsed = parse(class_text)?;
+    let item = match the_item(&parsed, name) {
+        Ok(i) => i,
+        Err(edit) => return Ok(edit),
+    };
+    let open_end = tag_end(class_text, item.start)?;
+    let item_indent = {
+        let ls = line_start(class_text, item.start);
+        let pre = &class_text[ls..item.start];
+        if pre.trim().is_empty() {
+            pre.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let new_line = |indent: &str, t: &str, n: &str, v: &str| -> Result<String, String> {
+        Ok(format!(
+            "{indent}<Setting Target=\"{}\" Name=\"{}\">{}</Setting>",
+            escape_attr(t)?,
+            escape_attr(n)?,
+            escape_text(v)?
+        ))
+    };
+    // A self-closing item has no children: it becomes `<Item …>` + the settings + `</Item>`.
+    if class_text[..open_end].ends_with("/>") && open_end == item.end {
+        let inner = format!("{item_indent}{SETTING_INDENT}");
+        let mut lines = Vec::new();
+        for (t, n, v) in settings {
+            lines.push(new_line(&inner, t, n, v)?);
+        }
+        let at = attribute_insert_at(class_text, item.start, open_end);
+        let mut out = String::with_capacity(class_text.len() + 200);
+        out.push_str(&class_text[..at]);
+        out.push_str(">\n");
+        out.push_str(&lines.join("\n"));
+        out.push('\n');
+        out.push_str(&item_indent);
+        out.push_str("</Item>");
+        out.push_str(&class_text[open_end..]);
+        return Ok(XDataEdit::Edited(out));
+    }
+    let (children, close) = settings_of(class_text, item)?;
+    // Edits as (from, to, replacement), applied from the end so earlier offsets stay valid.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let inner = match children.last() {
+        Some(last) => {
+            let ls = line_start(class_text, last.start);
+            let pre = &class_text[ls..last.start];
+            if pre.trim().is_empty() {
+                pre.to_string()
+            } else {
+                format!("{item_indent}{SETTING_INDENT}")
+            }
+        }
+        None => format!("{item_indent}{SETTING_INDENT}"),
+    };
+    for (t, n, v) in settings {
+        if children
+            .iter()
+            .any(|c| c.name.as_deref() == Some(n.as_str()) && c.target.is_none())
+        {
+            return Err(format!(
+                "<Item Name=\"{name}\"> has a <Setting Name=\"{n}\"> with no Target, so it cannot \
+                 be told apart from the one being written"
+            ));
+        }
+        let same: Vec<&SettingSpan> = children
+            .iter()
+            .filter(|c| c.name.as_deref() == Some(n.as_str()) && c.target.as_deref() == Some(t))
+            .collect();
+        match same.as_slice() {
+            [] => added.push(new_line(&inner, t, n, v)?),
+            [one] => {
+                let value = escape_text(v)?;
+                match one.content {
+                    Some((cs, ce)) => {
+                        if decode_entities(&class_text[cs..ce]) != *v {
+                            edits.push((cs, ce, value));
+                        }
+                    }
+                    None => {
+                        let tag_text = &class_text[one.start..one.end];
+                        let open = tag_text
+                            .trim_end_matches('>')
+                            .trim_end_matches('/')
+                            .trim_end();
+                        edits.push((one.start, one.end, format!("{open}>{value}</Setting>")));
+                    }
+                }
+            }
+            many => {
+                return Ok(XDataEdit::Conflict(format!(
+                    "<Item Name=\"{name}\"> holds {} <Setting Target=\"{t}\" Name=\"{n}\"> \
+                     elements; refusing to guess which to edit",
+                    many.len()
+                )))
+            }
+        }
+    }
+    if !added.is_empty() {
+        let ls = line_start(class_text, close);
+        if !class_text[ls..close].trim().is_empty() {
+            return Err(format!(
+                "the </Item> of {name} shares its line with other markup, so there is no line to \
+                 add a <Setting> before"
+            ));
+        }
+        let mut block = added.join("\n");
+        block.push('\n');
+        edits.push((ls, ls, block));
+    }
+    if edits.is_empty() {
+        return Ok(XDataEdit::NoChange(format!(
+            "<Item Name=\"{name}\"> already holds every setting with that value"
+        )));
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = class_text.to_string();
+    for (from, to, with) in edits {
+        out.replace_range(from..to, &with);
+    }
+    Ok(XDataEdit::Edited(out))
+}
+
 /// Helper for callers that carry settings in a map: sorted by key so the text is deterministic.
 pub fn settings_in_order(
     settings: &std::collections::HashMap<String, String>,
@@ -646,7 +973,14 @@ pub async fn store_class_text(
         false,
     )
     .await
-    .map_err(|e| format!("the write of {name} did not reach IRIS: {e}"))?;
+    .map_err(|e| {
+        if crate::tools::concurrency::may_have_reached_iris(&e) {
+            // #598: it may have been stored; it was not sent again.
+            crate::tools::concurrency::unanswered(&format!("the write of {name}"), &e)
+        } else {
+            format!("the write of {name} did not reach IRIS: {e}")
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(format!(
             "the write of {name} was refused: HTTP {}; the class is unchanged",
@@ -679,7 +1013,16 @@ pub async fn store_class_text(
         true,
     )
     .await
-    .map_err(|e| format!("{name} was stored but the compile did not reach IRIS: {e}"))?;
+    .map_err(|e| {
+        if crate::tools::concurrency::may_have_reached_iris(&e) {
+            format!(
+                "{name} was stored, and {}",
+                crate::tools::concurrency::unanswered("its compile", &e)
+            )
+        } else {
+            format!("{name} was stored but the compile did not reach IRIS: {e}")
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(format!(
             "{name} was stored but its compile answered HTTP {}",
