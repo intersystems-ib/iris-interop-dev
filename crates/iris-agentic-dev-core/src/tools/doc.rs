@@ -2429,7 +2429,7 @@ fn doc_version(body: &serde_json::Value) -> String {
 }
 
 /// #417: the IRIS version of each document as this process last read or wrote it, which a checked
-/// write (CCR mode) names as its base. Per server and namespace; a name differing only in case is
+/// write (`server` or `none` mode) names as its base. Per server and namespace; a name differing only in case is
 /// the same document to Atelier's routes.
 fn seen_versions() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
@@ -2463,19 +2463,26 @@ fn seen_version(iris: &IrisConnection, namespace: &str, name: &str) -> Option<St
         .cloned()
 }
 
-/// Whether a write names its base version (CCR mode) instead of overwriting.
-fn write_is_checked() -> bool {
+/// The project's source-control mode, as the write path sees it.
+fn active_scm_mode() -> crate::scm_mode::ScmMode {
     #[cfg(test)]
-    if let Some(v) = CHECKED_WRITES.with(|c| c.get()) {
-        return v;
+    if let Some(m) = SCM_MODE_FOR_TEST.with(|c| c.get()) {
+        return m;
     }
-    crate::scm_mode::scm_mode() == crate::scm_mode::ScmMode::Ccr
+    crate::scm_mode::scm_mode()
+}
+
+/// Whether a write names its base version instead of overwriting: in `server` and `none` modes,
+/// where the namespace is the truth.
+fn write_is_checked() -> bool {
+    active_scm_mode().namespace_is_truth()
 }
 
 // The mode for a test on this thread, so no test sets a process-wide variable under the others.
 #[cfg(test)]
 thread_local! {
-    static CHECKED_WRITES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SCM_MODE_FOR_TEST: std::cell::Cell<Option<crate::scm_mode::ScmMode>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A checked write refused: IRIS holds a version this session did not read.
@@ -2499,18 +2506,20 @@ fn doc_conflict(
              overwrite a version nobody here looked at"
         ),
     };
+    let mode = active_scm_mode().as_str();
     crate::tools::envelope::fail_with(
         "DOC_CONFLICT",
         &format!(
-            "'{name}' was NOT written: {why}. Under CCR (IRIS_INTEROP_SCM=ccr) the namespace is the \
-             truth, so a put never overwrites it blindly. Read it with iris_doc(mode='get', \
-             name='{name}'), apply your change to that version, then put it again."
+            "'{name}' was NOT written: {why}. In source-control mode '{mode}' (IRIS_INTEROP_SCM or \
+             .claude/iis-scm) the namespace is the truth, so a put never overwrites it blindly. \
+             Read it with iris_doc(mode='get', name='{name}'), apply your change to that version, \
+             then put it again."
         ),
         serde_json::json!({
             "name": name,
             "based_on": based_on,
             "server_version": if server_ts.is_empty() { None } else { Some(server_ts) },
-            "scm_mode": "ccr",
+            "scm_mode": mode,
         }),
     )
 }
@@ -2586,11 +2595,11 @@ async fn do_write(
     }
     let lines: Vec<&str> = content_for_write.lines().collect();
 
-    // #417: under CCR the namespace is the truth, so the write is CHECKED: it names the version
-    // this session read (`If-None-Match`), and Atelier answers 409 when IRIS holds another one. A
-    // document this session never read goes with no header, which Atelier refuses for an existing
-    // document and accepts for a new one. Otherwise (I-4) `?ignoreConflict=1`: IRIS accepts the
-    // write unconditionally.
+    // #417: in `server` and `none` modes the namespace is the truth, so the write is CHECKED: it
+    // names the version this session read (`If-None-Match`), and Atelier answers 409 when IRIS
+    // holds another one. A document this session never read goes with no header, which Atelier
+    // refuses for an existing document and accepts for a new one. In `client` mode (I-4)
+    // `?ignoreConflict=1`: IRIS accepts the write unconditionally.
     let checked = write_is_checked();
     let based_on = if checked {
         seen_version(iris, namespace, name)
@@ -5477,7 +5486,7 @@ mod checked_write_tests {
 
     #[tokio::test]
     async fn under_ccr_a_put_names_the_version_read_and_the_next_one_the_version_written() {
-        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        SCM_MODE_FOR_TEST.with(|c| c.set(Some(crate::scm_mode::ScmMode::Server)));
         let server = MockServer::start().await;
         serve_get(&server, "T1").await;
         Mock::given(method("PUT"))
@@ -5513,7 +5522,7 @@ mod checked_write_tests {
 
     #[tokio::test]
     async fn under_ccr_a_newer_version_is_a_typed_refusal_and_is_not_retried() {
-        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        SCM_MODE_FOR_TEST.with(|c| c.set(Some(crate::scm_mode::ScmMode::Server)));
         let server = MockServer::start().await;
         serve_get(&server, "T1").await;
         Mock::given(method("PUT"))
@@ -5531,6 +5540,7 @@ mod checked_write_tests {
         assert_eq!(v["error_code"], "DOC_CONFLICT", "{v}");
         assert_eq!(v["based_on"], "T1", "{v}");
         assert_eq!(v["server_version"], "T9", "{v}");
+        assert_eq!(v["scm_mode"], "server", "{v}");
         assert!(
             v["error"]
                 .as_str()
@@ -5547,7 +5557,7 @@ mod checked_write_tests {
 
     #[tokio::test]
     async fn under_ccr_a_document_never_read_goes_without_a_base() {
-        CHECKED_WRITES.with(|c| c.set(Some(true)));
+        SCM_MODE_FOR_TEST.with(|c| c.set(Some(crate::scm_mode::ScmMode::Server)));
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path(P))
@@ -5573,8 +5583,40 @@ mod checked_write_tests {
     }
 
     #[tokio::test]
+    async fn in_none_mode_a_put_is_checked_as_in_server_mode() {
+        SCM_MODE_FOR_TEST.with(|c| c.set(Some(crate::scm_mode::ScmMode::None)));
+        let server = MockServer::start().await;
+        serve_get(&server, "T1").await;
+        Mock::given(method("PUT"))
+            .and(path(P))
+            .respond_with(ResponseTemplate::new(409).set_body_json(
+                serde_json::json!({"status": {"errors": []}, "result": {"ts": "T9"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let iris = conn(&server);
+        get(&iris).await;
+        let v = put(&iris).await;
+        assert_eq!(v["error_code"], "DOC_CONFLICT", "{v}");
+        assert_eq!(v["based_on"], "T1", "{v}");
+        assert_eq!(v["scm_mode"], "none", "{v}");
+        let reqs: Vec<Request> = server.received_requests().await.unwrap();
+        let puts: Vec<&Request> = reqs.iter().filter(|r| r.method.as_str() == "PUT").collect();
+        assert_eq!(puts.len(), 1, "one PUT, sent with its base version");
+        assert!(
+            puts[0].headers.contains_key("if-none-match"),
+            "a put in none mode names the version this session read"
+        );
+        assert!(
+            !puts[0].url.query().unwrap_or("").contains("ignoreConflict"),
+            "a put in none mode must not ask IRIS to ignore the conflict"
+        );
+    }
+
+    #[tokio::test]
     async fn outside_ccr_a_put_still_overwrites() {
-        CHECKED_WRITES.with(|c| c.set(Some(false)));
+        SCM_MODE_FOR_TEST.with(|c| c.set(Some(crate::scm_mode::ScmMode::Client)));
         let server = MockServer::start().await;
         serve_get(&server, "T1").await;
         Mock::given(method("PUT"))
