@@ -6637,7 +6637,11 @@ impl IrisTools {
             }
         };
 
-        new_conn.probe().await;
+        // `discover_iris` already probes what it returns; a second probe would open a second CSP
+        // session for the same connection.
+        if new_conn.probe_reached.is_none() {
+            new_conn.probe().await;
+        }
 
         // Atomically swap connection.
         //
@@ -10043,6 +10047,10 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 .map(|c| self.write_gate_open(c))
                 .unwrap_or(conn.write_tools_enabled),
             "write_gate_latched": self.write_gate_is_latched(),
+            // What the gate decided FROM: `^%SYS("SystemMode")` as read at connect time. "Unknown"
+            // is not set (or a wording IRIS does not document), and "Unreadable" is a read that
+            // failed; both leave the decision to the namespace name.
+            "system_mode": conn.iris.as_ref().map(|i| format!("{:?}", i.system_mode)),
             // #303: WHY the gate is shut, which `write_tools_enabled: false` alone cannot say —
             // a Live instance and an explicit request look identical through that flag, and only
             // one of them can be lifted. "strict" additionally means the scratch-class readers are

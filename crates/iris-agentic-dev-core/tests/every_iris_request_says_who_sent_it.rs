@@ -169,9 +169,15 @@ async fn the_mcp_server_names_its_mode_label_and_client() {
         "every request names the mode and the sanitised label: {:?}",
         describe(&rs)
     );
+    // The tool's own queries. The SystemMode read is also a query, but it belongs to the
+    // connect-time probe, which runs at discovery and can precede `initialize`, so it can name
+    // only the mode and the label — as the probe's root GET always did.
     let query: Vec<&Request> = rs
         .iter()
-        .filter(|r| r.url.path().ends_with("/action/query"))
+        .filter(|r| {
+            r.url.path().ends_with("/action/query")
+                && !String::from_utf8_lossy(&r.body).contains("SystemMode")
+        })
         .collect();
     assert!(
         !query.is_empty(),

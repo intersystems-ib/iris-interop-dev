@@ -211,6 +211,15 @@ pub async fn discover_iris(explicit: Option<IrisConnection>) -> IrisDiscovery {
     let was_explicit = explicit.is_some();
     let mut found = discover_iris_cascade(explicit).await;
     if let IrisDiscovery::Found(ref mut conn) = found {
+        // The write gate decides from `system_mode`, and only `probe()` reads it. Three steps of
+        // the cascade return a connection that `probe()` never saw: plain-http `IRIS_HOST` (the
+        // commonest configuration), the localhost scan and the docker scan. Their mode stayed
+        // `Unknown`, so a LIVE instance took writes into any namespace not NAMED like production
+        // (measured: `iris_doc put` into USER on a LIVE instance). One rule here covers every
+        // step, including any added later: nothing leaves discovery unprobed.
+        if conn.probe_reached.is_none() {
+            conn.probe().await;
+        }
         conn.password_defaulted = !was_explicit
             && password_was_defaulted(&conn.source, std::env::var_os("IRIS_PASSWORD").is_some());
     }
