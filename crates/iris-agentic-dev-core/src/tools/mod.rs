@@ -2189,41 +2189,6 @@ fn attached_result(
     }
 }
 
-/// #619: the answer for a call that waited for a run already going, or fetched one by `run_id`.
-/// It carries `run_id` — the one place a run id is handed out, because only a client that gave up
-/// on a call ever needs one.
-fn attached_result(
-    id: &str,
-    started: std::time::Instant,
-    r: Option<test_job::RunResult>,
-) -> Result<CallToolResult, McpError> {
-    let note = format!(
-        "This is the result of run {id}, which an earlier iris_test call with the same pattern and \
-         namespace started {}s ago. This call waited for it instead of starting a second run, \
-         which would have stopped the first run's production. If you changed code since then, \
-         run the suite again.",
-        started.elapsed().as_secs()
-    );
-    let fields = [
-        ("run_id", serde_json::json!(id)),
-        ("attached_to_run", serde_json::json!(true)),
-        ("attached_note", serde_json::json!(note)),
-    ];
-    match r {
-        Some(Ok(c)) => Ok(test_job::with_fields(c, &fields)),
-        Some(Err(e)) => envelope::fail_with(
-            ERR_TEST_EXECUTION_ERROR,
-            &format!("run {id} failed: {}", e.message),
-            serde_json::json!({ "run_id": id }),
-        ),
-        None => envelope::fail_with(
-            ERR_TEST_EXECUTION_ERROR,
-            &format!("run {id} ended without a result: the task running it failed"),
-            serde_json::json!({ "run_id": id }),
-        ),
-    }
-}
-
 fn default_test_timeout() -> u64 {
     // %UnitTest.TestProduction suites (the TDD workshop pattern) routinely exceed 60s.
     // OBJECTSCRIPT_TEST_TIMEOUT overrides for slower instances (issue #22, upstream #59).
