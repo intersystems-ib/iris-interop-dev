@@ -1034,4 +1034,62 @@ mod through_the_binary {
         assert_eq!(v["error_code"], "TIMEOUT", "{v}");
         assert!(says_may_still_be_running(&v), "{v}");
     }
+
+    /// #625 on the docker leg: a SUCCESSFUL `iris_execute` answered by `docker exec` (the HTTP leg
+    /// refused at the PUT) shows the once-per-session redirect, as the HTTP leg's success does. A
+    /// mutation that passed no hint on this branch survived every other test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn iris_execute_success_on_the_docker_leg_shows_the_redirect_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let server = server_with(Duration::from_secs(0), 401).await;
+        let p = port(&server);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let marker = dir.path().join("docker-was-called");
+        let fake = dir.path().join("docker");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ntouch {}\ncat >/dev/null\nprintf '1\\n'\n",
+                marker.display()
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let env = vec![
+            (
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            ("IRIS_CONTAINER".to_string(), "wf625-fake".to_string()),
+        ];
+        let v = tokio::task::spawn_blocking(move || {
+            call_with_env(
+                p,
+                "iris_execute",
+                serde_json::json!({"code": "write ##class(%Dictionary.CompiledClass).%ExistsId(\"X\")",
+                                   "namespace": "USER"}),
+                Duration::from_secs(40),
+                &env,
+            )
+        })
+        .await
+        .expect("join");
+        assert!(
+            marker.exists(),
+            "control: the docker leg must really have answered this call: {v}"
+        );
+        assert_eq!(
+            v["method"], "docker",
+            "control: answered by the docker leg: {v}"
+        );
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["hint"].as_str().unwrap_or("").contains("docs_introspect"),
+            "the first success in a session shows the %Dictionary redirect: {v}"
+        );
+    }
 }

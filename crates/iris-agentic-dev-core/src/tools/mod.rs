@@ -13,7 +13,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// #391: `iris_execute`'s DOCKER_REQUIRED text, with the HTTP leg's error as a PARAMETER.
@@ -368,6 +368,8 @@ pub mod formal_spec;
 pub mod gateway;
 pub mod gateway_manage;
 // #532: globals for the `routines` profile — subscript handling and $DATA.
+#[cfg(test)]
+mod cohort_alias_tests;
 pub mod global;
 pub mod hl7_schema;
 pub mod info;
@@ -375,6 +377,7 @@ pub mod int_frame;
 pub mod interop;
 pub mod line_edit;
 pub mod log_store;
+pub mod namespace_fallback;
 pub mod near_miss;
 pub mod production_xdata;
 pub mod prop_collision;
@@ -2713,7 +2716,44 @@ fn unknown_params_warning(unknown: &[String]) -> serde_json::Value {
 /// no IRIS connection, so this is unit-testable with nothing but a `LogStore` — no
 /// connection, no runtime. Mirrors `search::handle_iris_search`, which is already handed
 /// the store rather than `&self`.
+/// #627: `log_id="latest"` (2 cohort users) is the most recent entry this session stored. Resolved
+/// here, before every other rule, so the rest of the tool sees an ordinary id; the answer carries
+/// `resolved_from: "latest"` beside the real `log_id`. An empty store is LOG_NOT_FOUND that says the
+/// store is empty, not that some id is missing.
 fn get_log_impl(
+    store: &Arc<std::sync::Mutex<log_store::LogStore>>,
+    mut p: GetLogParams,
+) -> Result<CallToolResult, McpError> {
+    let is_latest = |v: &Option<String>| {
+        v.as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest"))
+    };
+    if !is_latest(&p.id) && !is_latest(&p.log_id) {
+        return get_log_impl_by_id(store, p);
+    }
+    let latest = store.lock().unwrap_or_else(|e| e.into_inner()).latest_id();
+    let Some(id) = latest else {
+        return envelope::fail_with(
+            "LOG_NOT_FOUND",
+            "log_id=\"latest\" names the most recent stored result, and this session has stored \
+             none (or all have expired). A tool stores one only when its result is too large to \
+             return inline; the response that did so carries its log_id.",
+            serde_json::json!({ "hint": GET_LOG_HINT }),
+        );
+    };
+    for slot in [&mut p.id, &mut p.log_id] {
+        if is_latest(slot) {
+            *slot = Some(id.clone());
+        }
+    }
+    envelope::annotate(
+        get_log_impl_by_id(store, p),
+        "resolved_from",
+        serde_json::Value::String("latest".into()),
+    )
+}
+
+fn get_log_impl_by_id(
     store: &Arc<std::sync::Mutex<log_store::LogStore>>,
     p: GetLogParams,
 ) -> Result<CallToolResult, McpError> {
@@ -4332,6 +4372,31 @@ fn apply_redirect_hint(resp: &mut serde_json::Value, redirect_hint: Option<&'sta
     }
 }
 
+/// #625: [`apply_redirect_hint`] for a call that SUCCEEDED. A hint that
+/// [`sql_lint::is_once_per_session_on_success`] names is written only the first time in the session
+/// (`shown` lives on `IrisTools`, one per MCP process, which is one per client session over stdio),
+/// and is recorded as shown only when it was actually WRITTEN: a slot already taken by a more specific
+/// hint must not use up the one showing. Failure paths keep calling [`apply_redirect_hint`] and show
+/// the hint every time.
+fn apply_success_redirect_hint(
+    resp: &mut serde_json::Value,
+    redirect_hint: Option<&'static str>,
+    shown: &std::sync::Mutex<HashSet<&'static str>>,
+) {
+    let Some(h) = redirect_hint else { return };
+    if resp.get("hint").is_some() {
+        return;
+    }
+    if sql_lint::is_once_per_session_on_success(h) {
+        // A poisoned lock still holds a valid set; recover it rather than repeat the hint forever.
+        let mut seen = shown.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.insert(h) {
+            return;
+        }
+    }
+    resp["hint"] = serde_json::Value::String(h.into());
+}
+
 /// Is this class an interoperability host, and which kind (#182)?
 ///
 /// Read from `%Dictionary.CompiledClass.PrimarySuper`, which carries the whole resolved
@@ -5462,6 +5527,10 @@ pub struct IrisTools {
     /// and retry, which was reproducible on 0.13.0. Reopening now needs a restart, where an
     /// operator is present.
     write_gate_latched: Arc<std::sync::atomic::AtomicBool>,
+    /// #504: the shared client rebuilt once the MCP client's name is known; see `http_client`.
+    peer_client: Arc<std::sync::OnceLock<reqwest::Client>>,
+    /// #625: the once-per-session redirect hints already shown on a successful `iris_execute`.
+    shown_success_hints: Arc<std::sync::Mutex<HashSet<&'static str>>>,
     /// The PRUNED router. Both `list_tools` and `call_tool` read this one — see the
     /// `#[tool_handler(router = ...)]` note on the ServerHandler impl.
     tool_router: ToolRouter<IrisTools>,
@@ -6312,6 +6381,8 @@ impl IrisTools {
             metadata_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             toolset,
             write_gate_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shown_success_hints: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            peer_client: Arc::new(std::sync::OnceLock::new()),
             tool_router: router,
         })
     }
@@ -6538,8 +6609,21 @@ impl IrisTools {
         conn.config_parse_error = None;
         tracing::info!("iris-agentic-dev: hot-reloaded connection from .iris-agentic-dev.toml");
     }
+    /// The shared Atelier client.
+    ///
+    /// #504: `self.client` is built at startup, before the MCP client has said who it is, so its
+    /// User-Agent has no client part. Once [`crate::iris::user_agent::client_known`], the client is
+    /// rebuilt ONCE with the full User-Agent. Nothing else changes: both clients keep their cookies
+    /// in the process's shared store (`IrisConnection::http_client`), so they ride the same CSP
+    /// session. If the rebuild fails the startup client is kept — a missing client part is a
+    /// smaller loss than a tool that cannot reach IRIS.
     fn http_client(&self) -> &reqwest::Client {
-        &self.client
+        if !crate::iris::user_agent::client_known() {
+            return &self.client;
+        }
+        self.peer_client.get_or_init(|| {
+            IrisConnection::http_client().unwrap_or_else(|_| (*self.client).clone())
+        })
     }
     /// Issue #2: telemetry keyed on Result::is_ok() undercounted failures —
     /// tool errors travel as Ok(CallToolResult{is_error: true}). This is the
@@ -6572,7 +6656,7 @@ impl IrisTools {
     }
 
     #[tool(
-        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Several exact names compile in one call: 'Pkg.A.cls,Pkg.B.cls' or a JSON array (a list may not hold a wildcard or a file path). Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. No Python required."
+        description = "Compile an ObjectScript class, routine, or wildcard package on IRIS via Atelier REST. Wildcards ('MyApp.*', 'MyApp.*.cls') expand CLASS documents only and are guarded: the pattern MUST begin with a literal package prefix before its first '*' (bare '*', '*.cls', '*Foo' are refused as SCOPE_REQUIRED — they would select the whole namespace), and a pattern matching more than 500 documents is refused as TOO_BROAD with the count, so narrow the package rather than retrying. Matching ignores the document suffix, so 'Pkg.Class.*' means the SUBPACKAGE of Pkg.Class, never Pkg.Class itself; a pattern that matches nothing is NOT_FOUND. Atelier's listing omits Hidden and generated classes, so a wildcard cannot expand them: any that match are named in `not_expanded` with a count, and are NOT compiled — compile those by exact name. Compile a .mac/.int/.inc routine by its exact name. Several exact names compile in one call: 'Pkg.A.cls,Pkg.B.cls' or a JSON array (a list may not hold a wildcard or a file path). Returns structured errors with line numbers, columns, and severity. The list is cross-checked against IRIS's own `Detected N errors` tally: if `errors_incomplete: true` appears (with `errors_detected_by_iris` / `errors_reported`), the errors array is a SUBSET and its first entry is NOT necessarily the root cause — read `console` in full before deciding what to fix. No Python required. Required: `target`."
     )]
     async fn iris_compile(
         &self,
@@ -7156,7 +7240,7 @@ impl IrisTools {
     }
 
     #[tool(
-        description = "Run %UnitTest.Manager tests on IRIS and return structured pass/fail results. Uses pure-HTTP execution via Atelier REST — works with or without IRIS_CONTAINER. Pass ONE exact compiled class name, e.g. 'MyApp.Tests.DT.Censo2Menus', or a package PREFIX such as 'MyApp.Tests', which expands to every compiled test class under that package and runs them in one call (uses /noload automatically). Pass a directory path like 'MyApp/Tests' to load from disk. Returns suite-level summary inline plus log_id for per-test-case detail via iris_get_log. A failed run ALSO returns failed_tests: the first 10 failures as {class_name, method, failure_message, failure_location, failure_assert, failure_kind}. failure_kind is 'assert' (an assertion returned false — failure_assert names which one) or 'runtime_error' (the method ABORTED, e.g. <PROPERTY DOES NOT EXIST> — failure_assert is null and failure_message carries the ObjectScript error). It is ABSENT or null when the kind was not determined (the stdout-fallback path never sets one, and so does a red test with nothing recorded). ABSENT means UNKNOWN, NOT 'no runtime error': a missing failure_kind is not evidence the test merely failed an assert — read log_id before concluding that. Read those before calling anything else — log_id has the rest. Result fields: `completed` (the suite ran — the tool worked), `outcome` ('passed'|'failed'|'no_tests'), `tests_passed`, and `success` (==tests_passed, kept for back-compat). `outcome` NEVER reports aborts — the `errors` counter it would derive that from is always 0 on this path, so read `runtime_errors` and per-case `failure_kind` instead. `runtime_errors` counts how many of `failed` ABORTED rather than failing an assertion; 0 there means NOT COUNTED, not 'nothing trapped' (the stdout-fallback path never increments it). `failed_tests` is capped at 10 inline: `failed_tests_total` is how many failures exist and `failed_tests_truncated` is true when you were handed fewer — a short `failed_tests` with no check of those two reads as a complete list. A completed run with failed>0 is a REAL test result, NOT a tool failure — fix the test/code, don't retry the tool."
+        description = "Run %UnitTest.Manager tests on IRIS and return structured pass/fail results. Uses pure-HTTP execution via Atelier REST — works with or without IRIS_CONTAINER. Pass ONE exact compiled class name, e.g. 'MyApp.Tests.DT.Censo2Menus', or a package PREFIX such as 'MyApp.Tests', which expands to every compiled test class under that package and runs them in one call (uses /noload automatically). Pass a directory path like 'MyApp/Tests' to load from disk. Returns suite-level summary inline plus log_id for per-test-case detail via iris_get_log. A failed run ALSO returns failed_tests: the first 10 failures as {class_name, method, failure_message, failure_location, failure_assert, failure_kind}. failure_kind is 'assert' (an assertion returned false — failure_assert names which one) or 'runtime_error' (the method ABORTED, e.g. <PROPERTY DOES NOT EXIST> — failure_assert is null and failure_message carries the ObjectScript error). It is ABSENT or null when the kind was not determined (the stdout-fallback path never sets one, and so does a red test with nothing recorded). ABSENT means UNKNOWN, NOT 'no runtime error': a missing failure_kind is not evidence the test merely failed an assert — read log_id before concluding that. Read those before calling anything else — log_id has the rest. Result fields: `completed` (the suite ran — the tool worked), `outcome` ('passed'|'failed'|'no_tests'), `tests_passed`, and `success` (==tests_passed, kept for back-compat). `outcome` NEVER reports aborts — the `errors` counter it would derive that from is always 0 on this path, so read `runtime_errors` and per-case `failure_kind` instead. `runtime_errors` counts how many of `failed` ABORTED rather than failing an assertion; 0 there means NOT COUNTED, not 'nothing trapped' (the stdout-fallback path never increments it). `failed_tests` is capped at 10 inline: `failed_tests_total` is how many failures exist and `failed_tests_truncated` is true when you were handed fewer — a short `failed_tests` with no check of those two reads as a complete list. A completed run with failed>0 is a REAL test result, NOT a tool failure — fix the test/code, don't retry the tool. Required: `pattern`."
     )]
     async fn iris_test(
         &self,
@@ -8067,7 +8151,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Read and write IRIS GLOBALS directly \u{2014} the data layer legacy ObjectScript routines actually use. Served by `routines` (#532). Under `interop,routines` (#579) it is READ-ONLY: `set` is refused with ACTION_NOT_IN_TOOLSET, and global_preview and global_kill are not served. FOUR ACTIONS: `get` one node, `list` one level of subscripts, `walk` a bounded subtree, `set` one node's value. REMOVAL IS NOT AN ACTION HERE: use `global_preview` then `global_kill`, which name what is about to be deleted before deleting it, so there is exactly one destructive path and it is the confirmed one. Pass `subscripts` as a JSON ARRAY OF VALUES, never as a pre-built reference: a NUMBER addresses the numeric subscript and a STRING addresses that exact string, and every string is rendered with ObjectScript quoting, so a comma, a quote, a caret, an accent or a control character inside a key is DATA and not syntax \u{2014} `[\"X\", \"ACME, INC.\", 1]` is three subscripts. The same is true of `value`: any bytes are data and are escaped on the way in. Note IRIS canonicalises a canonic numeric string, so `\"1\"` and `1` are the SAME node; a non-canonic one such as `\"01\"`, `\"1.0\"` or `\"-0\"` is a DIFFERENT, string-subscripted node, which is why the distinction is preserved rather than normalised away. Every node reports `$DATA` as a NUMBER (0, 1, 10 or 11) plus `data_meaning`, `has_value` and `has_children`, because `$GET` returns the empty string both for a node whose value IS empty and for a node that has children and NO value of its own: `value: \"\"` with `has_value: true` is an empty value, `value: null` with `has_value: false` is no value, and collapsing those is the bug this replaces. `set` reports `created` plus the `$DATA` before and after, read back OUT of IRIS after the write rather than assumed from the fact that IRIS accepted the statement \u{2014} so a write that did not land is reported as WRITE_DID_NOT_LAND, not as a success. A write to a RESERVED global is refused: the % family (except your own ^%z\u{2026} and ^%Z\u{2026}), the ^odd\u{2026} class dictionary, ^SYS, ^ROUTINE, ^rINDEX/^rMAP/^rOBJ, and the ^Ens/^EnsLib/^IRIS/^IPM/^AQDev/^UnitTest families \u{2014} with SYSTEM_GLOBAL_WRITE_REFUSED and no configuration override. A name that differs from one of those only in LETTER CASE is refused separately as GLOBAL_FAMILY_UNDETERMINED, because IRIS global names are case-sensitive and this call cannot establish which global you meant. `list` and `walk` are PAGED and say why they stopped: `complete` plus `stopped_because` of `done` (that is all of it), `cap` (the node/subscript limit \u{2014} ask for the next page) or `time` (the walk ran out of its 5-second budget, so how much remains is UNKNOWN \u{2014} narrow the subtree rather than paging blindly). A truncated or unreadable reply is an ERROR naming the global, never an empty result, because \"this global is empty\" and \"I could not read this global\" are different answers. Resume with `after_subscript` (list) or by passing a previous page's `resume_after` back as `after_node` (walk) \u{2014} never by rebuilding the reference yourself. Extended references (`^|\"NS\"|G`) are refused: pass the target namespace in `namespace`. namespace: optional, defaults to the connection namespace."
+        description = "Read and write IRIS GLOBALS directly \u{2014} the data layer legacy ObjectScript routines actually use. Served by `routines` (#532). Under `interop,routines` (#579) it is READ-ONLY: `set` is refused with ACTION_NOT_IN_TOOLSET, and global_preview and global_kill are not served. FOUR ACTIONS: `get` one node, `list` one level of subscripts, `walk` a bounded subtree, `set` one node's value. REMOVAL IS NOT AN ACTION HERE: use `global_preview` then `global_kill`, which name what is about to be deleted before deleting it, so there is exactly one destructive path and it is the confirmed one. Pass `subscripts` as a JSON ARRAY OF VALUES, never as a pre-built reference: a NUMBER addresses the numeric subscript and a STRING addresses that exact string, and every string is rendered with ObjectScript quoting, so a comma, a quote, a caret, an accent or a control character inside a key is DATA and not syntax \u{2014} `[\"X\", \"ACME, INC.\", 1]` is three subscripts. The same is true of `value`: any bytes are data and are escaped on the way in. Note IRIS canonicalises a canonic numeric string, so `\"1\"` and `1` are the SAME node; a non-canonic one such as `\"01\"`, `\"1.0\"` or `\"-0\"` is a DIFFERENT, string-subscripted node, which is why the distinction is preserved rather than normalised away. Every node reports `$DATA` as a NUMBER (0, 1, 10 or 11) plus `data_meaning`, `has_value` and `has_children`, because `$GET` returns the empty string both for a node whose value IS empty and for a node that has children and NO value of its own: `value: \"\"` with `has_value: true` is an empty value, `value: null` with `has_value: false` is no value, and collapsing those is the bug this replaces. `set` reports `created` plus the `$DATA` before and after, read back OUT of IRIS after the write rather than assumed from the fact that IRIS accepted the statement \u{2014} so a write that did not land is reported as WRITE_DID_NOT_LAND, not as a success. A write to a RESERVED global is refused: the % family (except your own ^%z\u{2026} and ^%Z\u{2026}), the ^odd\u{2026} class dictionary, ^SYS, ^ROUTINE, ^rINDEX/^rMAP/^rOBJ, and the ^Ens/^EnsLib/^IRIS/^IPM/^AQDev/^UnitTest families \u{2014} with SYSTEM_GLOBAL_WRITE_REFUSED and no configuration override. A name that differs from one of those only in LETTER CASE is refused separately as GLOBAL_FAMILY_UNDETERMINED, because IRIS global names are case-sensitive and this call cannot establish which global you meant. `list` and `walk` are PAGED and say why they stopped: `complete` plus `stopped_because` of `done` (that is all of it), `cap` (the node/subscript limit \u{2014} ask for the next page) or `time` (the walk ran out of its 5-second budget, so how much remains is UNKNOWN \u{2014} narrow the subtree rather than paging blindly). A truncated or unreadable reply is an ERROR naming the global, never an empty result, because \"this global is empty\" and \"I could not read this global\" are different answers. Resume with `after_subscript` (list) or by passing a previous page's `resume_after` back as `after_node` (walk) \u{2014} never by rebuilding the reference yourself. Extended references (`^|\"NS\"|G`) are refused: pass the target namespace in `namespace`. namespace: optional, defaults to the connection namespace. Required: `action`, `global_name`."
     )]
     async fn iris_global(
         &self,
@@ -8178,7 +8262,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "List EXACTLY which nodes a global_kill would remove, and issue the token that authorises removing them. `routines` profile only (#532). This is step one of the only way to delete a global here: iris_global has no kill action, so there is no path that deletes without having shown you the list first. The preview is a bounded $QUERY walk — the same machinery as iris_global(action=walk), descending into the whole subtree rather than listing one level — and it issues a token ONLY when the walk COMPLETED. If it stops at the node cap you get GLOBAL_PREVIEW_NODE_CAP and no token (raise max_nodes, ceiling 1000, or pass more subscripts to narrow it); if it runs out of its 5-second budget you get GLOBAL_PREVIEW_TIME_LIMIT and no token, and raising max_nodes will NOT help because the clock stopped it, not the cap. A token over a subtree that was never fully enumerated cannot cover that subtree, which is why no token is better than a partial one. The token is single use, expires in 5 minutes, and is bound to the namespace, the global name AND the exact subscripts — passing it to a different target is refused rather than resolved in the token's favour. A reserved global is refused here rather than at the kill, so you are never handed a token that cannot be redeemed. namespace: optional, defaults to the connection namespace."
+        description = "List EXACTLY which nodes a global_kill would remove, and issue the token that authorises removing them. `routines` profile only (#532). This is step one of the only way to delete a global here: iris_global has no kill action, so there is no path that deletes without having shown you the list first. The preview is a bounded $QUERY walk — the same machinery as iris_global(action=walk), descending into the whole subtree rather than listing one level — and it issues a token ONLY when the walk COMPLETED. If it stops at the node cap you get GLOBAL_PREVIEW_NODE_CAP and no token (raise max_nodes, ceiling 1000, or pass more subscripts to narrow it); if it runs out of its 5-second budget you get GLOBAL_PREVIEW_TIME_LIMIT and no token, and raising max_nodes will NOT help because the clock stopped it, not the cap. A token over a subtree that was never fully enumerated cannot cover that subtree, which is why no token is better than a partial one. The token is single use, expires in 5 minutes, and is bound to the namespace, the global name AND the exact subscripts — passing it to a different target is refused rather than resolved in the token's favour. A reserved global is refused here rather than at the kill, so you are never handed a token that cannot be redeemed. namespace: optional, defaults to the connection namespace. Required: `global_name`."
     )]
     async fn global_preview(
         &self,
@@ -8255,7 +8339,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Delete a global subtree, but ONLY the one a global_preview token authorises. `routines` profile only (#532). Requires confirm_token from global_preview; without one you get GLOBAL_CONFIRM_REQUIRED naming the call to make, and nothing is deleted. Before deleting, this re-walks the subtree and requires it to be IDENTICAL to what the preview showed — same nodes, same $DATA states, same values, same order. If it changed you get GLOBAL_CHANGED naming the first difference and nothing is deleted; if the re-walk itself could not finish you get GLOBAL_REVERIFY_INCOMPLETE, which is NOT a report that it changed but a statement that this call could not tell, and nothing is deleted either. The token is single use and the three ways it can fail are three different codes on purpose: GLOBAL_CONFIRM_EXPIRED (five minutes passed — preview again), GLOBAL_CONFIRM_CONSUMED (this token already ran; if the subtree is back, something re-created it), GLOBAL_CONFIRM_NOT_FOUND (never issued here, or swept — the store is in memory and empties on restart). A token bound to a different namespace, global or subscript list gives GLOBAL_CONFIRM_TARGET_MISMATCH. The deletion runs in the namespace the PREVIEW ran in, not a freshly resolved one, because the connection can move between the two calls. Afterwards $DATA is read back in the same program and must be 0; anything else is KILL_DID_NOT_LAND, not a success. Reserved globals are refused outright."
+        description = "Delete a global subtree, but ONLY the one a global_preview token authorises. `routines` profile only (#532). Requires confirm_token from global_preview; without one you get GLOBAL_CONFIRM_REQUIRED naming the call to make, and nothing is deleted. Before deleting, this re-walks the subtree and requires it to be IDENTICAL to what the preview showed — same nodes, same $DATA states, same values, same order. If it changed you get GLOBAL_CHANGED naming the first difference and nothing is deleted; if the re-walk itself could not finish you get GLOBAL_REVERIFY_INCOMPLETE, which is NOT a report that it changed but a statement that this call could not tell, and nothing is deleted either. The token is single use and the three ways it can fail are three different codes on purpose: GLOBAL_CONFIRM_EXPIRED (five minutes passed — preview again), GLOBAL_CONFIRM_CONSUMED (this token already ran; if the subtree is back, something re-created it), GLOBAL_CONFIRM_NOT_FOUND (never issued here, or swept — the store is in memory and empties on restart). A token bound to a different namespace, global or subscript list gives GLOBAL_CONFIRM_TARGET_MISMATCH. The deletion runs in the namespace the PREVIEW ran in, not a freshly resolved one, because the connection can move between the two calls. Afterwards $DATA is read back in the same program and must be 0; anything else is KILL_DID_NOT_LAND, not a success. Reserved globals are refused outright. Required: `global_name`."
     )]
     async fn global_kill(
         &self,
@@ -8522,7 +8606,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                     apply_redirect_hint(&mut resp, redirect_hint);
                     return envelope::fail_with("IRIS_RUNTIME_ERROR", abort, resp);
                 }
-                apply_redirect_hint(&mut resp, redirect_hint);
+                apply_success_redirect_hint(&mut resp, redirect_hint, &self.shown_success_hints);
                 return ok_json(resp);
             }
             Ok(Err(e)) => {
@@ -8707,10 +8791,12 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 // ordering bug never existed on this path — routing it through the helper
                 // is behaviour-identical and makes the invariant uniform: `redirect_hint`
                 // reaches the envelope through ONE writer that yields to an occupied slot.
-                apply_redirect_hint(&mut resp, redirect_hint);
                 if let Some(abort) = abort {
+                    apply_redirect_hint(&mut resp, redirect_hint);
                     return envelope::fail_with("IRIS_RUNTIME_ERROR", abort, resp);
                 }
+                // #625: a success shows a once-per-session hint only the first time.
+                apply_success_redirect_hint(&mut resp, redirect_hint, &self.shown_success_hints);
                 ok_json(resp)
             }
         }
@@ -8900,7 +8986,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Compare the application classes of TWO NAMESPACES on the connected instance — a deployment check: what is in dev that never reached test. Returns only_in_a, only_in_b, differ (by %Dictionary.CompiledClass.Hash), same_count, common_count and unchecked_count. Read-only, two SQL reads, no scratch class. `in_sync: true` is claimed ONLY when nothing differs, nothing is one-sided and nothing went unchecked — a comparison that examined nothing never reports sync: both namespaces listing no class is its own error (COMPARE_BOTH_SIDES_EMPTY), and a namespace that could not be listed is COMPARE_SIDE_UNREADABLE naming which side, never a match report. Pass `package` (a class-name PREFIX) — a real namespace holds five figures of non-system classes; % system classes are always excluded. max_compare defaults to 200 and anything past it is counted in unchecked_count, never dropped. This does NOT compare disk against a namespace: this server reaches IRIS over HTTP and cannot see your project directory."
+        description = "Compare the application classes of TWO NAMESPACES on the connected instance — a deployment check: what is in dev that never reached test. Returns only_in_a, only_in_b, differ (by %Dictionary.CompiledClass.Hash), same_count, common_count and unchecked_count. Read-only, two SQL reads, no scratch class. `in_sync: true` is claimed ONLY when nothing differs, nothing is one-sided and nothing went unchecked — a comparison that examined nothing never reports sync: both namespaces listing no class is its own error (COMPARE_BOTH_SIDES_EMPTY), and a namespace that could not be listed is COMPARE_SIDE_UNREADABLE naming which side, never a match report. Pass `package` (a class-name PREFIX) — a real namespace holds five figures of non-system classes; % system classes are always excluded. max_compare defaults to 200 and anything past it is counted in unchecked_count, never dropped. This does NOT compare disk against a namespace: this server reaches IRIS over HTTP and cannot see your project directory. Required: `namespace_a`, `namespace_b`."
     )]
     async fn compare_namespace(
         &self,
@@ -9434,7 +9520,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Switch the active IRIS connection to the specified running Docker container for this session. After a successful switch, all subsequent tool calls target the new container — no session restart required. Fixes issue #11."
+        description = "Switch the active IRIS connection to the specified running Docker container for this session. After a successful switch, all subsequent tool calls target the new container — no session restart required. Fixes issue #11. Required: `name`."
     )]
     async fn iris_select_container(
         &self,
@@ -9807,6 +9893,21 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     ) -> Result<CallToolResult, McpError> {
         let iris = self.get_iris_reloaded().await?;
         let client = self.http_client();
+        // #627: a system-class pattern with `namespace` omitted and a default namespace the
+        // instance does not have reads from a namespace that has the classes, and says so.
+        if namespace_fallback::is_system_pattern(&p.query) && p.namespace.is_none() {
+            let default_ns = interop::resolve_namespace(None, Some(&iris));
+            if let Some(fb) =
+                namespace_fallback::decide(&iris, client, None, &default_ns, p.query.trim()).await
+            {
+                let again = SymbolsParams {
+                    namespace: Some(fb.used.clone()),
+                    ..p
+                };
+                let r = Box::pin(self.iris_symbols(Parameters(again))).await;
+                return namespace_fallback::annotate(r, &fb);
+            }
+        }
         // #398: ask for one more than wanted, so a truncated answer can say so.
         let (sql, params) = translate_symbols_query(probe_limit(p.limit), &p.query);
         let namespace = interop::resolve_namespace(p.namespace.as_deref(), Some(&iris));
@@ -9941,7 +10042,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Introspect an ObjectScript class — returns methods, properties, and type information. Returns only what the class DECLARES by default; pass include_inherited=true to also get everything it inherits (that is usually an order of magnitude more — Ens.Config.Production declares 70 methods and inherits 381). ASK FOR THE PART YOU NEED (#430) — all three narrowings constrain the SQL, so the members you did not ask for are never read: `members` matches names (`Get*` prefix, `*Stored` suffix, `*Settings*` or a bare word for substring — ONE pattern per call, and `%`/`_` are matched LITERALLY because IRIS member names contain them, so members='%OnNew' finds that method rather than every name containing 'OnNew'); `kind` is 'methods', 'properties' or 'both' (default), and an unrecognised value is REFUSED rather than widened to both; `limit` caps the members returned per kind, with `truncated` + `truncated_hint` when it bit. An empty result under a narrowing is NOT reported as a missing class: `filter_matched_nothing: true` with `members_available: N` says the class is there and the pattern missed, which is a different fact from CLASS_NOT_FOUND and needs a different fix. `args[]` is still returned alongside the raw FormalSpec by default — the structured form exists because a naive comma-split of a FormalSpec silently drops output arguments, so narrow with these parameters instead of asking for less per member."
+        description = "Introspect an ObjectScript class — returns methods, properties, and type information. Returns only what the class DECLARES by default; pass include_inherited=true to also get everything it inherits (that is usually an order of magnitude more — Ens.Config.Production declares 70 methods and inherits 381). ASK FOR THE PART YOU NEED (#430) — all three narrowings constrain the SQL, so the members you did not ask for are never read: `members` matches names (`Get*` prefix, `*Stored` suffix, `*Settings*` or a bare word for substring — ONE pattern per call, and `%`/`_` are matched LITERALLY because IRIS member names contain them, so members='%OnNew' finds that method rather than every name containing 'OnNew'); `kind` is 'methods', 'properties' or 'both' (default), and an unrecognised value is REFUSED rather than widened to both; `limit` caps the members returned per kind, with `truncated` + `truncated_hint` when it bit. An empty result under a narrowing is NOT reported as a missing class: `filter_matched_nothing: true` with `members_available: N` says the class is there and the pattern missed, which is a different fact from CLASS_NOT_FOUND and needs a different fix. `args[]` is still returned alongside the raw FormalSpec by default — the structured form exists because a naive comma-split of a FormalSpec silently drops output arguments, so narrow with these parameters instead of asking for less per member. Required: `class_name`."
     )]
     async fn docs_introspect(
         &self,
@@ -9949,6 +10050,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     ) -> Result<CallToolResult, McpError> {
         // #211: Described is infallible, so a synonym the aliases do not cover
         // reaches HERE and gets this server's envelope, not rmcp's bare -32602.
+        let raw_args = p.0.clone();
         let p: IntrospectParams = match serde_json::from_value(p.0.clone()) {
             Ok(v) => v,
             Err(e) => {
@@ -9976,6 +10078,18 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         let class_name =
             expand_percent_class(&p.class_name).unwrap_or_else(|| p.class_name.clone());
         let expanded_from = (class_name != p.class_name).then(|| p.class_name.clone());
+        // #627: a system class with `namespace` omitted and a default namespace the instance does
+        // not have is read from a namespace that has it, and the answer says which.
+        if p.namespace.is_none() && namespace_fallback::is_system_class(&class_name) {
+            if let Some(fb) =
+                namespace_fallback::decide(&iris, client, None, &namespace, &class_name).await
+            {
+                let mut again = raw_args.clone();
+                again["namespace"] = serde_json::Value::String(fb.used.clone());
+                let r = Box::pin(self.docs_introspect(Parameters(Described::new(again)))).await;
+                return namespace_fallback::annotate(r, &fb);
+            }
+        }
         // #102 P0: both queries used to end in `.unwrap_or_default()`, so ANY failure —
         // a namespace that does not exist, a wrong password, a 500 — became
         // `{"success":true,"methods":null,"properties":null}`. A class that genuinely has no
@@ -10348,7 +10462,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Build a .INT source map for a compiled ObjectScript class via Atelier xecute. Maps .INT routine line offsets back to .CLS source lines for stack trace resolution. No Python required."
+        description = "Build a .INT source map for a compiled ObjectScript class via Atelier xecute. Maps .INT routine line offsets back to .CLS source lines for stack trace resolution. No Python required. Required: `cls_name`."
     )]
     async fn debug_source_map(
         &self,
@@ -10469,7 +10583,7 @@ Original: {}",
     }
 
     #[tool(
-        description = "Generate a %UnitTest.TestCase for an existing ObjectScript class. Introspects the class first. Requires IRIS_GENERATE_CLASS_MODEL + OPENAI_API_KEY."
+        description = "Generate a %UnitTest.TestCase for an existing ObjectScript class. Introspects the class first. Requires IRIS_GENERATE_CLASS_MODEL + OPENAI_API_KEY. Required: `class_name`."
     )]
     async fn iris_generate_test(
         &self,
@@ -10692,7 +10806,9 @@ Methods:
         )
     }
 
-    #[tool(description = "Optimize a skill using DSPy. Requires OBJECTSCRIPT_DSPY=true.")]
+    #[tool(
+        description = "Optimize a skill using DSPy. Requires OBJECTSCRIPT_DSPY=true. Required: `name`."
+    )]
     async fn skill_optimize(
         &self,
         Parameters(_p): Parameters<SkillNameParams>,
@@ -10703,7 +10819,7 @@ Methods:
         )
     }
 
-    #[tool(description = "Share a skill to the community via GitHub PR.")]
+    #[tool(description = "Share a skill to the community via GitHub PR. Required: `name`.")]
     async fn skill_share(
         &self,
         Parameters(_p): Parameters<SkillNameParams>,
@@ -10753,7 +10869,9 @@ Methods:
         }))
     }
 
-    #[tool(description = "Install a community skill from the GitHub community repo.")]
+    #[tool(
+        description = "Install a community skill from the GitHub community repo. Required: `name`."
+    )]
     async fn skill_community_install(
         &self,
         Parameters(_p): Parameters<CommunityPkgParams>,
@@ -10784,7 +10902,7 @@ Methods:
     }
 
     #[tool(
-        description = "Search the knowledge base for relevant guidance. Searches subscribed KB packages and any indexed content."
+        description = "Search the knowledge base for relevant guidance. Searches subscribed KB packages and any indexed content. Required: `query`."
     )]
     async fn kb_recall(
         &self,
@@ -10911,7 +11029,7 @@ Methods:
     }
 
     #[tool(
-        description = "Full-text search across IRIS documents via Atelier REST v2. documents: REQUIRED wildcard scope (e.g. [\"MyPkg.*.cls\"]) — Atelier greps sequentially, so an unscoped search is refused (SCOPE_REQUIRED) rather than timing out server-side. Case-INsensitive by default (case_sensitive: true for exact case). Supports regex and category filter (CLS/MAC/INT/INC/ALL). Auto-upgrades to async polling when the server defers via workId. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE)."
+        description = "Full-text search across IRIS documents via Atelier REST v2. documents: REQUIRED wildcard scope (e.g. [\"MyPkg.*.cls\"]) — Atelier greps sequentially, so an unscoped search is refused (SCOPE_REQUIRED) rather than timing out server-side. Case-INsensitive by default (case_sensitive: true for exact case). Supports regex and category filter (CLS/MAC/INT/INC/ALL). Auto-upgrades to async polling when the server defers via workId. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE). Required: `query`."
     )]
     async fn iris_search(
         &self,
@@ -10953,7 +11071,7 @@ Methods:
     }
 
     #[tool(
-        description = "Run a read-only SELECT on an EXTERNAL database through a configured IRIS SQL Gateway connection, and return the rows with the remote schema's own column names and types. Takes the connection NAME (e.g. \"PG_COCINA\") — never a host, user, or password: the credential stays in the IRIS gateway definition, so it never reaches the transcript or shell history the way `PGPASSWORD=... psql` does, and the read stays inside the interop trace where it can be correlated with the session that produced the row. `query` is in the EXTERNAL database's dialect, not IRIS SQL. Mutating statements are refused and never sent, and the connection is opened read-only. Default 100 rows, maximum 1000; a truncated result says so. Use iris_query for tables inside IRIS — this tool is only for destinations reached over a SQL Gateway."
+        description = "Run a read-only SELECT on an EXTERNAL database through a configured IRIS SQL Gateway connection, and return the rows with the remote schema's own column names and types. Takes the connection NAME (e.g. \"PG_COCINA\"; it may be omitted when exactly one connection is defined, which is then used and named in `connection_defaulted`) — never a host, user, or password: the credential stays in the IRIS gateway definition, so it never reaches the transcript or shell history the way `PGPASSWORD=... psql` does, and the read stays inside the interop trace where it can be correlated with the session that produced the row. `query` is in the EXTERNAL database's dialect, not IRIS SQL. Mutating statements are refused and never sent, and the connection is opened read-only. Default 100 rows, maximum 1000; a truncated result says so. Use iris_query for tables inside IRIS — this tool is only for destinations reached over a SQL Gateway."
     )]
     async fn iris_gateway_query(
         &self,
@@ -10966,7 +11084,7 @@ Methods:
     }
 
     #[tool(
-        description = "Diagnose an IRIS SQL Gateway before you try to use it, and say WHICH thing is wrong instead of \"connection failed\". action=probe answers the question there is otherwise no canonical API for — can a JDBC gateway run here at all: is the %JDBC Server external language server defined, and is its Java runtime present and supported. action=list names the gateway connections defined on this instance with their driver, class path and username (never a password). action=test takes one connection all the way to the external database and returns ONE named mode: Java absent, no such server, connection not defined, an ODBC connection, a class path naming a jar that is not on the IRIS host, a connection that failed with no reason at all, a credential the target refused, another reason the target gave, a handshake that did not complete, or — with probe_query — the gateway working and the target refusing THAT statement, which is the failure that costs most to misread. Each mode carries its own remedy. A class path naming a missing jar is reported even when the connection test passes, because a Java server that already loaded the driver makes that test pass until the next restart. action=create defines a new JDBC connection (connection, url, driver, classpath, user, password) and refuses rather than overwriting a name that already exists; the password is stored in the IRIS gateway definition and is never returned by any action. action=delete removes one, and reports \"there was no such connection\" separately from \"it exists and the delete did not take effect\" — it re-reads afterwards rather than trusting the delete's own status. create and delete change the instance and are refused on a connection that is not write-allowed. Use iris_gateway_query to read rows once this says the connection is healthy. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE)."
+        description = "Diagnose an IRIS SQL Gateway before you try to use it, and say WHICH thing is wrong instead of \"connection failed\". action=probe (also accepted as `status`) answers the question there is otherwise no canonical API for — can a JDBC gateway run here at all: is the %JDBC Server external language server defined, and is its Java runtime present and supported. action=list names the gateway connections defined on this instance with their driver, class path and username (never a password). action=test takes one connection all the way to the external database and returns ONE named mode: Java absent, no such server, connection not defined, an ODBC connection, a class path naming a jar that is not on the IRIS host, a connection that failed with no reason at all, a credential the target refused, another reason the target gave, a handshake that did not complete, or — with probe_query — the gateway working and the target refusing THAT statement, which is the failure that costs most to misread. Each mode carries its own remedy. A class path naming a missing jar is reported even when the connection test passes, because a Java server that already loaded the driver makes that test pass until the next restart. action=create defines a new JDBC connection (connection, url, driver, classpath, user, password) and refuses rather than overwriting a name that already exists; the password is stored in the IRIS gateway definition and is never returned by any action. action=delete removes one, and reports \"there was no such connection\" separately from \"it exists and the delete did not take effect\" — it re-reads afterwards rather than trusting the delete's own status. create and delete change the instance and are refused on a connection that is not write-allowed. Use iris_gateway_query to read rows once this says the connection is healthy. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE)."
     )]
     async fn iris_gateway_manage(
         &self,
@@ -11018,7 +11136,7 @@ Methods:
     }
 
     #[tool(
-        description = "Resolve ObjectScript dynamic dispatch: find all compiled classes that implement a given method. Use when you see $classmethod(var, method) or ##class({variable}).Method() and need to know the possible targets. Returns candidates with confidence scores (fewer matches = higher confidence). Confidence: 1 match=0.90, 2-5=0.75, 6-20=0.55, >20=0.30. Results cached 60s per session."
+        description = "Resolve ObjectScript dynamic dispatch: find all compiled classes that implement a given method. Use when you see $classmethod(var, method) or ##class({variable}).Method() and need to know the possible targets. Returns candidates with confidence scores (fewer matches = higher confidence). Confidence: 1 match=0.90, 2-5=0.75, 6-20=0.55, >20=0.30. Results cached 60s per session. Required: `method_name`."
     )]
     async fn resolve_dynamic_dispatch(
         &self,
@@ -11037,7 +11155,7 @@ Methods:
     }
 
     #[tool(
-        description = "Extract Ensemble MessageMap routing table from a compiled BusinessProcess or Router class. Returns the MessageType → Method dispatch table with confidence 0.9 (compiled routing = near ground truth). Use to find CALLS edges that static analysis cannot see. Returns has_message_map:false for classes without a MessageMap. Results cached 60s per session."
+        description = "Extract Ensemble MessageMap routing table from a compiled BusinessProcess or Router class. Returns the MessageType → Method dispatch table with confidence 0.9 (compiled routing = near ground truth). Use to find CALLS edges that static analysis cannot see. Returns has_message_map:false for classes without a MessageMap. Results cached 60s per session. Required: `class_name`."
     )]
     async fn extract_message_map_routing(
         &self,
@@ -11056,7 +11174,7 @@ Methods:
     }
 
     #[tool(
-        description = "Find all concrete subclass implementations of a method in the full inheritance hierarchy. Given base class names and a method name, expands to all descendants at any depth and returns classes where the method is defined (Origin = parent, not inherited). Answers the structural question the other introspection tools cannot: WHICH CLASSES DEFINE a method rather than inherit it, across descendants you have not enumerated. docs_introspect takes one class you must already know the name of; iris_symbols will not walk a hierarchy; neither distinguishes a definition from an inherited copy. Example: adapter.Execute() → every EnsLib.*.Adapter subclass that implements Execute. Results cached 60s per session."
+        description = "Find all concrete subclass implementations of a method in the full inheritance hierarchy. Given base class names and a method name, expands to all descendants at any depth and returns classes where the method is defined (Origin = parent, not inherited). Answers the structural question the other introspection tools cannot: WHICH CLASSES DEFINE a method rather than inherit it, across descendants you have not enumerated. docs_introspect takes one class you must already know the name of; iris_symbols will not walk a hierarchy; neither distinguishes a definition from an inherited copy. Example: adapter.Execute() → every EnsLib.*.Adapter subclass that implements Execute. Results cached 60s per session. Required: `method_name`, `base_classes`."
     )]
     async fn find_subclass_implementations(
         &self,
@@ -11101,7 +11219,7 @@ Methods:
     }
 
     #[tool(
-        description = "Prepare context for generating an ObjectScript class or %UnitTest. Returns a ready-to-use prompt plus IRIS namespace context (existing class names, method signatures). No API key needed — the calling AI agent does the generation using the returned prompt, then saves with iris_doc(mode=put) and compiles with iris_compile. gen_type=class for new classes, gen_type=test for %UnitTest scaffolding."
+        description = "Prepare context for generating an ObjectScript class or %UnitTest. Returns a ready-to-use prompt plus IRIS namespace context (existing class names, method signatures). No API key needed — the calling AI agent does the generation using the returned prompt, then saves with iris_doc(mode=put) and compiles with iris_compile. gen_type=class for new classes, gen_type=test for %UnitTest scaffolding. Required: `description`."
     )]
     async fn iris_generate(
         &self,
@@ -11546,7 +11664,7 @@ Methods:
     // ─── 024-interop-depth: Production item control (US1) ───
 
     #[tool(
-        description = "Add, remove, enable, disable, or inspect/modify settings of an Interoperability production config item — the typed way to build/manipulate a production without hand-rolling ##class(Ens.Config.*) ObjectScript. action: add|remove|enable|disable|get_settings|set_settings. item: exact config item name. action=get_settings also takes items: ['A','B'] and reads them all in ONE round trip — the response then carries results[] with one entry per item, missing[] naming any the production does not hold, and all_found. get_settings returns its keys in the SAME prefixed vocabulary set_settings accepts, so a read feeds straight back into a write: an adapter setting comes back as 'Adapter.FilePath', a host setting comes back bare unless its own name begins 'Adapter.' or 'Host.' (then it is qualified, e.g. 'Host.Adapter.DSN', so it cannot be re-read as a prefix). A setting whose Target is neither Host nor Adapter is listed in settings_unknown_target with its raw target, its value and the key it was given rather than being reported as a host setting; where its own name begins 'Adapter.' or 'Host.' no key can address it (the bare name would reach a different target, and an unrecognised target has no prefix to escape with), so its key is null, it is left out of settings, and settings_unaddressable counts it. Every other action addresses a single item and refuses a list of more than one rather than acting on the first. For add: class_name (the BS/BO/BP/adapter class the item runs, required), optional enabled (default true), production (defaults to the running one), pool_size, category, and settings (key-value; prefix a key with 'Adapter.' to target the adapter, e.g. 'Adapter.FilePath', otherwise it targets the Host). For remove: item (+ optional production). settings: key-value map for set_settings. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace, and it is the parameter that matters when an item is 'not found'. Changes apply live via Ens.Director.UpdateProduction when the target production is running (set_settings honours apply=false to batch). Works via HTTP, no Docker required."
+        description = "Add, remove, enable, disable, or inspect/modify settings of an Interoperability production config item — the typed way to build/manipulate a production without hand-rolling ##class(Ens.Config.*) ObjectScript. action: add|remove|enable|disable|get_settings|set_settings|list (`get_status` is accepted: the configured state of the one `item`, through list). item: exact config item name. action=get_settings also takes items: ['A','B'] and reads them all in ONE round trip — the response then carries results[] with one entry per item, missing[] naming any the production does not hold, and all_found. get_settings returns its keys in the SAME prefixed vocabulary set_settings accepts, so a read feeds straight back into a write: an adapter setting comes back as 'Adapter.FilePath', a host setting comes back bare unless its own name begins 'Adapter.' or 'Host.' (then it is qualified, e.g. 'Host.Adapter.DSN', so it cannot be re-read as a prefix). A setting whose Target is neither Host nor Adapter is listed in settings_unknown_target with its raw target, its value and the key it was given rather than being reported as a host setting; where its own name begins 'Adapter.' or 'Host.' no key can address it (the bare name would reach a different target, and an unrecognised target has no prefix to escape with), so its key is null, it is left out of settings, and settings_unaddressable counts it. Every other action addresses a single item and refuses a list of more than one rather than acting on the first. For add: class_name (the BS/BO/BP/adapter class the item runs, required), optional enabled (default true), production (defaults to the running one), pool_size, category, and settings (key-value; prefix a key with 'Adapter.' to target the adapter, e.g. 'Adapter.FilePath', otherwise it targets the Host). For remove: item (+ optional production). settings: key-value map for set_settings. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace, and it is the parameter that matters when an item is 'not found'. Changes apply live via Ens.Director.UpdateProduction when the target production is running (set_settings honours apply=false to batch). Works via HTTP, no Docker required."
     )]
     async fn iris_production_item(
         &self,
@@ -11651,7 +11769,7 @@ Methods:
     // ─── 056-interop-depth: message bodies, business rules, production diff ───
 
     #[tool(
-        description = "Read an Ensemble message body by message header ID (Ens.StringContainer, Ens.StreamContainer, %Stream.Object). Message bodies may contain PHI, so this tool refuses by default: pass dataPolicy=redact to blank known HL7 v2 PHI fields (PID-3/5/7/8/11/18, MSH-3), or dataPolicy=allow together with acknowledgePhi=true to read it unredacted. max_bytes caps the read (default 65536, hard cap 1048576) and the response reports actual_size and truncated. Use iris_interop_query first to find message IDs. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace."
+        description = "Read an Ensemble message body by message header ID (Ens.StringContainer, Ens.StreamContainer, %Stream.Object). Message bodies may contain PHI, so this tool refuses by default: pass dataPolicy=redact to blank known HL7 v2 PHI fields (PID-3/5/7/8/11/18, MSH-3), or dataPolicy=allow together with acknowledgePhi=true to read it unredacted. max_bytes caps the read (default 65536, hard cap 1048576) and the response reports actual_size and truncated. Use iris_interop_query first to find message IDs. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace. Required: `message_id`."
     )]
     async fn iris_message_body(
         &self,
@@ -11856,7 +11974,7 @@ Methods:
     // ─── 024-interop-depth: Lookup tables (US3) ───
 
     #[tool(
-        description = "Read, write, delete, or list Ensemble lookup table entries. action: get|set|delete|list_keys|list_tables. table: table name (required except list_tables). key: required for get/set/delete. value: required for set. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace. get/list_keys/list_tables always available; set/delete write-gated."
+        description = "Read, write, delete, or list Ensemble lookup table entries. action: get|set|delete|list_keys|list_tables (`list` is accepted: list_keys when `table` is given, list_tables when not). table: table name (required except list_tables). key: required for get/set/delete. value: required for set. namespace: optional — defaults to the connection namespace (IRIS_NAMESPACE); must be an interop-enabled namespace. get/list_keys/list_tables always available; set/delete write-gated."
     )]
     async fn iris_lookup_manage(
         &self,
@@ -12059,7 +12177,7 @@ Methods:
     // ── iris_get_log (027 — progressive disclosure, Merged tier only) ──────────
 
     #[tool(
-        description = "Retrieve a result a PREVIOUS tool stored, from this server's in-memory result store. This is NOT the IRIS event log — for interoperability logs use iris_interop_query (what=logs, or what=trace with session_id). With id or log_id (the SAME parameter — pass either, or the same value in both — the value a previous result handed back): returns the full result, optionally paginated with limit/offset. With NO id: lists the stored entries (id, tool, timestamp, total_count), paginated with the same limit/offset. Any other parameter name is an error when no id is given, and a warning when one is. Use after any tool returns truncated:true — and after iris_test, which always stores per-test-case detail and returns a log_id even when nothing was truncated."
+        description = "Retrieve a result a PREVIOUS tool stored, from this server's in-memory result store. This is NOT the IRIS event log — for interoperability logs use iris_interop_query (what=logs, or what=trace with session_id). With id or log_id (the SAME parameter — pass either, or the same value in both — the value a previous result handed back, or \"latest\" for the most recent one, answered with `resolved_from: \"latest\"`): returns the full result, optionally paginated with limit/offset. With NO id: lists the stored entries (id, tool, timestamp, total_count), paginated with the same limit/offset. Any other parameter name is an error when no id is given, and a warning when one is. Use after any tool returns truncated:true — and after iris_test, which always stores per-test-case detail and returns a log_id even when nothing was truncated."
     )]
     async fn iris_get_log(
         &self,
@@ -12188,6 +12306,18 @@ impl ServerHandler for IrisTools {
             return self
                 .scratch_write_blocked_error(&request.name)
                 .map(Into::into);
+        }
+        // #504: the client's own `clientInfo` joins the User-Agent of every IRIS request from here
+        // on. Read at the first call rather than in `initialize`, so the default `initialize` (and
+        // its protocol negotiation) stays rmcp's own; set once, because a stdio session's client
+        // cannot change.
+        if !crate::iris::user_agent::client_known() {
+            if let Some(info) = context.peer.peer_info() {
+                crate::iris::user_agent::set_client(
+                    &info.client_info.name,
+                    &info.client_info.version,
+                );
+            }
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
@@ -15446,6 +15576,66 @@ mod string_list_arg_tests {
 #[cfg(test)]
 mod redirect_hint_precedence_tests {
     use super::*;
+
+    fn fresh() -> std::sync::Mutex<HashSet<&'static str>> {
+        std::sync::Mutex::new(HashSet::new())
+    }
+
+    /// #625: the two gated hints appear on the first success of a session and not after.
+    #[test]
+    fn a_gated_hint_shows_on_the_first_success_only() {
+        for h in [
+            sql_lint::DICTIONARY_REDIRECT_HINT,
+            sql_lint::SQL_READ_REDIRECT_HINT,
+        ] {
+            let shown = fresh();
+            let mut first = serde_json::json!({"output": "ok"});
+            apply_success_redirect_hint(&mut first, Some(h), &shown);
+            assert_eq!(first["hint"], h);
+            let mut second = serde_json::json!({"output": "ok"});
+            apply_success_redirect_hint(&mut second, Some(h), &shown);
+            assert!(second.get("hint").is_none(), "{second}");
+        }
+    }
+
+    /// On a FAILURE the hint is always shown, even after a success used up its one showing: that is
+    /// when it can explain something.
+    #[test]
+    fn a_failure_still_shows_a_hint_already_shown_on_success() {
+        let shown = fresh();
+        let h = sql_lint::SQL_READ_REDIRECT_HINT;
+        apply_success_redirect_hint(&mut serde_json::json!({}), Some(h), &shown);
+        let mut failed = serde_json::json!({"error": "ERROR: <SYNTAX>errdone+2^%qaqqt"});
+        apply_redirect_hint(&mut failed, Some(h));
+        assert_eq!(failed["hint"], h);
+    }
+
+    /// A slot already taken by a more specific hint does not use up the one showing.
+    #[test]
+    fn a_hint_that_lost_the_slot_is_not_counted_as_shown() {
+        let shown = fresh();
+        let h = sql_lint::DICTIONARY_REDIRECT_HINT;
+        let mut taken = serde_json::json!({"hint": "something more specific"});
+        apply_success_redirect_hint(&mut taken, Some(h), &shown);
+        assert_eq!(taken["hint"], "something more specific");
+        let mut next = serde_json::json!({});
+        apply_success_redirect_hint(&mut next, Some(h), &shown);
+        assert_eq!(next["hint"], h, "still owed its first showing: {next}");
+    }
+
+    /// Hints the owner did not name keep appearing on every success.
+    #[test]
+    fn an_ungated_redirect_repeats_on_every_success() {
+        let shown = fresh();
+        let h = sql_lint::execute_redirect_hint("do $SYSTEM.OBJ.Load(\"/tmp/x.cls\",\"ck\")")
+            .expect("control: the load-from-file arm fires");
+        assert!(!sql_lint::is_once_per_session_on_success(h));
+        for _ in 0..3 {
+            let mut r = serde_json::json!({});
+            apply_success_redirect_hint(&mut r, Some(h), &shown);
+            assert_eq!(r["hint"], h);
+        }
+    }
 
     /// #185: `iris_execute` carries at most ONE `hint`, first-writer-wins. The static
     /// redirect used to be written BEFORE enrich_abort, so a code text that merely
@@ -22930,6 +23120,55 @@ mod reported_error_routing_tests {
     /// script printed before it. The ungated arm claimed the first-writer-wins slot and told the
     /// caller the call "returned NOTHING" with that prefix sitting in `output` beside it, while
     /// the sentence naming the failing line was dropped.
+    /// #625, through the real handler: a successful `iris_execute` whose code reads `%Dictionary`
+    /// gets the redirect ONCE per session. The same `IrisTools` (one per MCP session) answers the
+    /// second call without it; a NEW session shows it again, which is the control that the second
+    /// call's silence comes from the session record and not from the code no longer matching.
+    #[test]
+    fn a_success_shows_the_dictionary_redirect_once_per_session() {
+        rt().block_on(async {
+            let ok_body = || {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": {"errors": [], "summary": ""},
+                    "result": {"content": [{"result": "3"}]}
+                }))
+            };
+            let server = atelier(clean_compile(), ok_body()).await;
+            let code = "&sql(SELECT COUNT(*) INTO :n FROM %Dictionary.ClassDefinition) write n";
+            let session = tools_for(&server);
+            let mut hints = Vec::new();
+            for _ in 0..2 {
+                let r = session
+                    .iris_execute(Parameters(
+                        serde_json::from_value(
+                            serde_json::json!({"code": code, "namespace": "APP"}),
+                        )
+                        .unwrap(),
+                    ))
+                    .await
+                    .expect("the tool must answer");
+                let v = payload(&r);
+                assert_eq!(v["success"], true, "control: the call succeeded: {v}");
+                hints.push(v.get("hint").cloned());
+            }
+            assert_eq!(
+                hints[0].as_ref().and_then(|h| h.as_str()),
+                Some(sql_lint::DICTIONARY_REDIRECT_HINT),
+                "first success shows it: {hints:?}"
+            );
+            assert!(
+                hints[1].is_none(),
+                "second success in the SAME session does not: {hints:?}"
+            );
+            let (_, fresh) = execute(&server, code).await;
+            assert_eq!(
+                fresh["hint"].as_str(),
+                Some(sql_lint::DICTIONARY_REDIRECT_HINT),
+                "a new session shows it again: {fresh}"
+            );
+        });
+    }
+
     #[test]
     fn a_maxstring_on_the_ok_path_keeps_the_output_and_names_the_line() {
         rt().block_on(async {

@@ -341,6 +341,29 @@ fn looks_like_sql(code: &str) -> bool {
         || u.contains("%SQL.STATEMENT")
 }
 
+/// The `%Dictionary` redirect (arm 3 of [`execute_redirect_hint`]).
+pub const DICTIONARY_REDIRECT_HINT: &str =
+    "Introspect classes with typed tools, not %Dictionary SQL: docs_introspect(class_name=...) \
+for methods/properties, iris_symbols(pattern=...) to find classes, iris_table_info(table=...) for \
+projected tables. One typed call, no guessing at catalog table/column names.";
+
+/// The bare-SQL-read redirect (arm 5 of [`execute_redirect_hint`]).
+pub const SQL_READ_REDIRECT_HINT: &str =
+    "This reads rows via SQL — use iris_query(query=...) instead of hand-rolling \
+%SQL.Statement inside iris_execute. iris_query returns typed rows directly and avoids the \
+<SYNTAX>errdone+2^%qaqqt failures that malformed dynamic SQL throws through iris_execute.";
+
+/// #625: the redirects that appear at most ONCE PER SESSION on a call that SUCCEEDED. On a failed
+/// call they always appear, because that is when they can explain something.
+///
+/// Measured in a classroom cohort (about 3,730 calls): the SQL-read hint fired 7 times, all on
+/// successful calls, and the `%Dictionary` one 50 times; no model acted differently on a repeat. The
+/// owner chose these two, by name. The other redirects (load-from-file, production config, Ens.*
+/// control) are unchanged.
+pub fn is_once_per_session_on_success(hint: &str) -> bool {
+    hint == DICTIONARY_REDIRECT_HINT || hint == SQL_READ_REDIRECT_HINT
+}
+
 pub fn execute_redirect_hint(code: &str) -> Option<&'static str> {
     let u = code.to_ascii_uppercase();
 
@@ -375,11 +398,7 @@ Host-independent and the supported path.",
 
     // 3. Class/dictionary introspection via %Dictionary.* SQL — typed tools do this in one call.
     if u.contains("%DICTIONARY.") {
-        return Some(
-            "Introspect classes with typed tools, not %Dictionary SQL: docs_introspect(class_name=...) \
-for methods/properties, iris_symbols(pattern=...) to find classes, iris_table_info(table=...) for \
-projected tables. One typed call, no guessing at catalog table/column names.",
-        );
+        return Some(DICTIONARY_REDIRECT_HINT);
     }
 
     // 4. Interoperability config/control hand-rolled through the Ens.* classes (#330). The
@@ -442,12 +461,11 @@ equivalent, so calling them here is the right move; only the six above are cover
         || u.contains(" CALL ");
     let reads_via_sql = u.trim_start().starts_with("SELECT ")
         || (u.contains("%SQL.STATEMENT") && u.contains("SELECT "));
-    if reads_via_sql && !is_write {
-        return Some(
-            "This reads rows via SQL — use iris_query(query=...) instead of hand-rolling \
-%SQL.Statement inside iris_execute. iris_query returns typed rows directly and avoids the \
-<SYNTAX>errdone+2^%qaqqt failures that malformed dynamic SQL throws through iris_execute.",
-        );
+    // #625: code that OPENS each row as an object (`%OpenId`, `%Open`) is not a SQL read iris_query
+    // can replace — 5 of the 7 cohort firings were exactly that shape, and every one had succeeded.
+    let opens_objects = u.contains("%OPENID(") || u.contains("%OPEN(");
+    if reads_via_sql && !is_write && !opens_objects {
+        return Some(SQL_READ_REDIRECT_HINT);
     }
 
     None
@@ -939,5 +957,35 @@ mod sqlcode_hint_tests {
     #[test]
     fn an_unmapped_code_still_gets_no_invented_advice() {
         assert!(sqlcode_hint("ERROR #5540: SQLCODE: -12 Message: whatever").is_none());
+    }
+}
+
+#[cfg(test)]
+mod once_per_session_redirect_tests {
+    use super::*;
+
+    /// #625: code that opens each row as an object is not a read iris_query can replace, so the
+    /// SQL-read redirect stays quiet. The plain read beside it is the control that the arm fires.
+    #[test]
+    fn the_sql_read_hint_skips_code_that_opens_rows_as_objects() {
+        let plain = "set rs=##class(%SQL.Statement).%ExecDirect(,\"SELECT ID FROM Demo.P\") \
+                     while rs.%Next() { write rs.ID,! }";
+        assert_eq!(execute_redirect_hint(plain), Some(SQL_READ_REDIRECT_HINT));
+        for opener in ["%OpenId(rs.ID)", "%Open(oid)"] {
+            let objects = format!(
+                "set rs=##class(%SQL.Statement).%ExecDirect(,\"SELECT ID FROM Demo.P\") \
+                 while rs.%Next() {{ set o=##class(Demo.P).{opener} write o.Name,! }}"
+            );
+            assert_eq!(execute_redirect_hint(&objects), None, "{objects}");
+        }
+    }
+
+    /// Exactly the two hints the owner named are gated; the predicate is an equality, so a reworded
+    /// constant cannot drift out of it.
+    #[test]
+    fn exactly_the_two_named_hints_are_gated() {
+        assert!(is_once_per_session_on_success(DICTIONARY_REDIRECT_HINT));
+        assert!(is_once_per_session_on_success(SQL_READ_REDIRECT_HINT));
+        assert!(!is_once_per_session_on_success("anything else"));
     }
 }

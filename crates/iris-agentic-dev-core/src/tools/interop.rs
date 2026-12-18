@@ -501,7 +501,7 @@ const INTEROP_PROBE_SQL: &str =
 /// Costs one round trip per namespace instead of one in total. That is acceptable here and
 /// nowhere else: this runs only after the pre-flight has already decided the answer is "no
 /// interop in this namespace", so it is a diagnostic on a path that has already failed.
-async fn list_interop_namespaces(
+pub(crate) async fn list_interop_namespaces(
     iris: &IrisConnection,
     client: &reqwest::Client,
 ) -> Option<String> {
@@ -1281,7 +1281,7 @@ pub async fn interop_production_start_impl(
     // Bug 7: use params.namespace, not iris.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "state": "Running"}))
             } else {
@@ -1335,7 +1335,7 @@ pub async fn interop_production_stop_impl(
     // Bug 7: use params.namespace, not iris.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 // #205, the sibling literal with lower blast radius: an OK from
                 // StopProduction was reported as the asserted state "Stopped" without
@@ -1368,6 +1368,32 @@ pub async fn interop_production_stop_impl(
     }
 }
 
+/// #627: `update` after the production's class was removed answers `ERROR
+/// <Ens>ErrProductionNotRegistered: Failed to open Production definition '<P>': ERROR #5809: …`
+/// (text rendered on 2026.1). The class is what UpdateProduction reads, so the remedy is to compile it.
+pub fn production_not_registered_hint(raw: &str) -> Option<String> {
+    if !raw.contains("ErrProductionNotRegistered") {
+        return None;
+    }
+    let name = raw
+        .split_once("definition '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(n, _)| n.trim())
+        .filter(|n| !n.is_empty());
+    Some(match name {
+        Some(n) => format!(
+            "The production class '{n}' could not be opened in this namespace, so there is nothing \
+             to update to. Compile it first: iris_compile(target=\"{n}.cls\"). If it was removed \
+             on purpose, stop the production instead: iris_production(action=stop)."
+        ),
+        None => "The production's class could not be opened in this namespace, so there is \
+                 nothing to update to. Compile the production class first with iris_compile; if \
+                 it was removed on purpose, stop the production instead: \
+                 iris_production(action=stop)."
+            .to_string(),
+    })
+}
+
 pub async fn interop_production_update_impl(
     iris: Option<&IrisConnection>,
     params: ProductionUpdateParams,
@@ -1387,9 +1413,15 @@ pub async fn interop_production_update_impl(
     // Bug 7: use params.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "message": "Production updated"}))
+            } else if let Some(hint) = production_not_registered_hint(raw) {
+                crate::tools::envelope::fail_with(
+                    "INTEROP_ERROR",
+                    raw,
+                    serde_json::json!({ "hint": hint }),
+                )
             } else {
                 err_json("INTEROP_ERROR", raw)
             }
@@ -1433,7 +1465,7 @@ pub async fn interop_production_recover_impl(
     // Bug 7: use params.namespace.
     match exec_http(iris, &code, &params.namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 // #205: RecoverProduction() cleans up a TROUBLED instance; it does not start
                 // one, and it returns without acting at all when the production is not
@@ -2194,6 +2226,18 @@ pub async fn interop_trace_impl(
 
 /// B · iris_production action=restart: recycle ONE production config item (disable then re-enable,
 /// each with UpdateProduction) without stopping the whole production.
+/// #627: `restart` is disable-then-enable, so on an item that is ALREADY disabled the first step
+/// fails with `Item <name> already disabled in Production <P>` (Ens.Director.EnableConfigItem, read
+/// on 2026.1) and nothing changes. The remedy is to enable it, which is a different action.
+pub fn restart_disabled_hint(raw: &str, item: &str) -> Option<String> {
+    raw.contains("already disabled").then(|| {
+        format!(
+            "'{item}' is disabled, so there was nothing to restart and nothing was changed. To \
+             start it, enable it: iris_production_item(action=enable, item=\"{item}\")."
+        )
+    })
+}
+
 pub async fn interop_production_restart_item_impl(
     iris: Option<&IrisConnection>,
     namespace: &str,
@@ -2223,9 +2267,15 @@ Write "OK""#,
     );
     match exec_http(iris, &code, namespace).await {
         Ok(output) => {
-            let raw = output.trim();
+            let raw = lifecycle_verdict(&output);
             if raw.starts_with("OK") {
                 ok_json(serde_json::json!({"success": true, "item": item, "state": "restarted"}))
+            } else if let Some(hint) = restart_disabled_hint(raw, item) {
+                crate::tools::envelope::fail_with(
+                    "INTEROP_ERROR",
+                    raw,
+                    serde_json::json!({ "item": item, "hint": hint }),
+                )
             } else {
                 err_json("INTEROP_ERROR", raw)
             }
@@ -2844,8 +2894,27 @@ pub const UPDATE_PRODUCTION_KEEPING_DEVICE: &str =
 /// This is belt to the generator's braces: `build_exec_class` now detects a moved device and
 /// returns `ERROR($DEVICE)` rather than a truncated success, so a site missed here is reported
 /// instead of silent. This makes the output survive rather than merely be accounted for.
+///
+/// The bracket ends with [`VERDICT_MARK`] on a line of its own, because the call can also WRITE: on
+/// the IRIS that CI runs, `StartProduction` printed `…: Production 'P' starting...` and `…started.`
+/// to the device, so the `OK` written after it arrived as `…started.OK` and a production that had
+/// started was reported as INTEROP_ERROR. Read the verdict with [`lifecycle_verdict`].
 pub fn restoring_device(stmts: &str) -> String {
-    format!("Set tIO=$IO {stmts} Use tIO")
+    format!("Set tIO=$IO {stmts} Use tIO Write !,\"{VERDICT_MARK}\"")
+}
+
+/// Written by [`restoring_device`] after the call's own output, so the verdict that follows it can be
+/// told apart from whatever the call printed.
+pub const VERDICT_MARK: &str = "<<iid-verdict>>";
+
+/// The verdict a lifecycle script wrote after its last [`VERDICT_MARK`]; the whole output when there
+/// is no mark (a script that reported before reaching the call, or one that aborted inside it, whose
+/// text is then exactly what the caller needs to see).
+pub fn lifecycle_verdict(out: &str) -> &str {
+    match out.rfind(VERDICT_MARK) {
+        Some(i) => out[i + VERDICT_MARK.len()..].trim(),
+        None => out.trim(),
+    }
 }
 
 /// #408: reports the class save AFTER the OK line, never before it.
@@ -3403,10 +3472,53 @@ async fn apply_live_update(
     }
 }
 
+/// #627: rewrite a `get_status` / `status` call to `list`, returning the item to narrow to (`None`
+/// when none was named, which is then a plain `list`).
+pub fn take_status_alias(params: &mut ProductionItemParams) -> Option<String> {
+    let a = params.action.trim().to_ascii_lowercase();
+    if a != "get_status" && a != "status" {
+        return None;
+    }
+    params.action = "list".into();
+    let name = params.item.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// #627: the `get_status` answer — the one item's configured state, or ITEM_NOT_FOUND with the names
+/// that do exist. Runtime state (running, errored, queue) is not here, and the answer says where it is.
+pub fn item_status_answer(
+    name: &str,
+    items: Vec<serde_json::Value>,
+) -> Result<CallToolResult, McpError> {
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|i| i["name"].as_str().map(str::to_string))
+        .collect();
+    match items.into_iter().find(|i| i["name"].as_str() == Some(name)) {
+        Some(item) => ok_json(serde_json::json!({
+            "success": true,
+            "action": "list",
+            "resolved_from": "get_status",
+            "item": item,
+            "note": "This is the item's CONFIGURED state (enabled, pool size). For the production's \
+                     running state use iris_production(action=status).",
+        })),
+        None => crate::tools::envelope::fail_with(
+            "ITEM_NOT_FOUND",
+            &format!("The production has no config item named '{name}'."),
+            serde_json::json!({ "available_items": names }),
+        ),
+    }
+}
+
 pub async fn interop_production_item_impl(
     iris: Option<&IrisConnection>,
-    params: ProductionItemParams,
+    mut params: ProductionItemParams,
 ) -> Result<CallToolResult, McpError> {
+    // #627: `get_status` (and `status`) is `list` narrowed to the named item — the configured
+    // state (enabled, pool size). Resolved before every guard below, so it is checked, gated and
+    // dispatched exactly as `list` is.
+    let status_of = take_status_alias(&mut params);
     // #218: an empty name is refused before the branch, because four ObjectScript sites embed
     // it (`enable`/`disable`, `get_settings`, `set_settings`, `add`) and each one's
     // `If '$IsObject(tItem)` guard runs too late: `FindItemByConfigName("")` subscripts
@@ -3545,6 +3657,9 @@ pub async fn interop_production_item_impl(
                         err_json("INTEROP_ERROR", msg)
                     } else {
                         let items = parse_list_items(&out);
+                        if let Some(name) = &status_of {
+                            return item_status_answer(name, items);
+                        }
                         ok_json(serde_json::json!({
                             "success": true,
                             "count": items.len(),
@@ -4171,6 +4286,19 @@ pub struct LookupTransferParams {
     pub namespace: String,
 }
 
+/// #627: the `list` alias of `iris_lookup_manage` (2 cohort calls answered INVALID_ACTION).
+pub fn resolve_lookup_action<'a>(action: &'a str, table: Option<&str>) -> &'a str {
+    if action.trim().eq_ignore_ascii_case("list") {
+        if table.is_some_and(|t| !t.trim().is_empty()) {
+            "list_keys"
+        } else {
+            "list_tables"
+        }
+    } else {
+        action
+    }
+}
+
 pub async fn interop_lookup_manage_impl(
     iris: Option<&IrisConnection>,
     params: LookupManageParams,
@@ -4184,7 +4312,10 @@ pub async fn interop_lookup_manage_impl(
         .map_err(|_| McpError::invalid_request("IRIS_UNREACHABLE", None))?;
     let ns = &params.namespace;
 
-    match params.action.as_str() {
+    // #627: `list` means the listing the call can answer: the keys of the named table, or the tables
+    // when none is named. Both are reads, so the write gate (which reads the raw action) is unchanged.
+    let action = resolve_lookup_action(&params.action, params.table.as_deref());
+    match action {
         "list_tables" => {
             let code = build_lookup_list_tables_code();
             match iris.execute_via_generator(&code, ns, &client).await {

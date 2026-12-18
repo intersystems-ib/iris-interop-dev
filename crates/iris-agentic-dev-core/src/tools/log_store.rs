@@ -148,6 +148,12 @@ impl LogStore {
         (page, has_more, total)
     }
 
+    /// #627: the id of the most recently stored entry that has not expired, for `log_id="latest"`.
+    pub fn latest_id(&mut self) -> Option<String> {
+        self.evict_expired();
+        self.entries.back().map(|e| e.id.clone())
+    }
+
     /// Remove entries past TTL.
     pub fn evict_expired(&mut self) {
         let ttl = Duration::from_secs(self.ttl_minutes * 60);

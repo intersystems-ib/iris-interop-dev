@@ -190,7 +190,7 @@ pub async fn probe_atelier(
 ) -> Option<IrisConnection> {
     // Bug 24: for the public API we still create a client here, but internal callers
     // (localhost scan, docker probe) reuse a shared client via probe_atelier_with_client.
-    let client = reqwest::Client::builder()
+    let client = crate::iris::user_agent::iris_client_builder()
         .timeout(Duration::from_millis(timeout_ms))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -347,7 +347,7 @@ async fn discover_iris_cascade(explicit: Option<IrisConnection>) -> IrisDiscover
     let password = std::env::var("IRIS_PASSWORD").unwrap_or_else(|_| "SYS".to_string());
     let namespace = std::env::var("IRIS_NAMESPACE").unwrap_or_else(|_| "USER".to_string());
 
-    let scan_client = match reqwest::Client::builder()
+    let scan_client = match crate::iris::user_agent::iris_client_builder()
         .timeout(Duration::from_millis(100))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -539,7 +539,7 @@ async fn probe_atelier_for_container(
     namespace: &str,
     port_ss: Option<u16>,
 ) -> DiscoveryResult {
-    let client = match reqwest::Client::builder()
+    let client = match crate::iris::user_agent::iris_client_builder()
         .timeout(Duration::from_millis(2000))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is
@@ -685,7 +685,7 @@ async fn discover_via_docker() -> Option<IrisConnection> {
     let password = std::env::var("IRIS_PASSWORD").unwrap_or_else(|_| "SYS".to_string());
 
     // Bug 24: create a single shared HTTP client for all docker probes.
-    let probe_client = match reqwest::Client::builder()
+    let probe_client = match crate::iris::user_agent::iris_client_builder()
         .timeout(Duration::from_millis(500))
         .danger_accept_invalid_certs(crate::iris::connection::tls_checks_off())
         // #438: an authenticated probe opens a CSP session. In the process's shared store it is

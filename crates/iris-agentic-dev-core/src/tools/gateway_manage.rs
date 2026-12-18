@@ -96,7 +96,8 @@ impl Action {
 /// `the_advertised_enum_is_the_action_list` runs the mapping for every advertised value.
 pub fn parse_action(raw: &str) -> Option<Action> {
     match raw.trim().to_lowercase().as_str() {
-        "probe" => Some(Action::Probe),
+        // #627: `status` is what a caller reaches for first (2 cohort calls); probe is what it means.
+        "probe" | "status" => Some(Action::Probe),
         "list" => Some(Action::List),
         "test" => Some(Action::Test),
         "create" => Some(Action::Create),
@@ -2217,7 +2218,10 @@ mod tests {
         }
         // The control: something NOT advertised must not resolve, or the loop above would pass on a
         // parser that accepts everything.
-        assert_eq!(parse_action("status"), None);
+        // (`status` used to be this control. #627 made it a deliberate, unadvertised alias of probe,
+        // pinned in cohort_alias_tests; an alias is not an advertised value, so the distinctness
+        // check above is unaffected.)
+        assert_eq!(parse_action("stats"), None);
         assert_eq!(parse_action("drop"), None);
         assert_eq!(parse_action(""), None);
         // Case and surrounding space are the caller's, not the contract's.

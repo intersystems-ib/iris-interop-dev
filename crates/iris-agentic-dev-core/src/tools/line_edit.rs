@@ -60,11 +60,46 @@ pub enum EditError {
         at: usize,
         expected: String,
         found: String,
+        /// #626: every line (1-based) whose text IS `expected`, nearest to `at` first, capped at
+        /// [`FOUND_AT_CAP`]. Empty when the text is nowhere in the document.
+        found_at: Vec<usize>,
     },
     ExpectRequiredForDelete,
 }
 
+/// How many matching lines a [`EditError::ExpectMismatch`] reports. A blank or very common `expect`
+/// can match hundreds of lines; the nearest few are the ones a shifted line number points at.
+pub const FOUND_AT_CAP: usize = 10;
+
+/// #626: the lines whose text equals `want` (same comparison as the guard: trailing whitespace
+/// ignored), sorted nearest to `at` first, ties to the earlier line, capped at [`FOUND_AT_CAP`].
+///
+/// Measured in a classroom cohort: 12 refusals in 9 sessions came from line numbers taken from the
+/// DISK copy (already edited) and applied to the older IRIS copy — a shift, not a rewrite. Saying where
+/// the text now is lets the retry succeed without a re-read. The edit itself is never moved there: a
+/// line the caller did not name is not edited.
+pub fn find_expected(lines: &[String], want: &str, at: usize) -> Vec<usize> {
+    let want = want.trim_end();
+    let mut hits: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_end() == want)
+        .map(|(i, _)| i + 1)
+        .collect();
+    hits.sort_by_key(|&n| (n.abs_diff(at), n));
+    hits.truncate(FOUND_AT_CAP);
+    hits
+}
+
 impl EditError {
+    /// #626: where the expected text is now, for the structured refusal. Empty for every other error.
+    pub fn found_at(&self) -> &[usize] {
+        match self {
+            Self::ExpectMismatch { found_at, .. } => found_at,
+            _ => &[],
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::ExpectMismatch { .. } => "LINE_EXPECT_MISMATCH",
@@ -91,11 +126,28 @@ impl EditError {
                 at,
                 expected,
                 found,
-            } => format!(
-                "REFUSED: line {at} is not what you expected, so the document changed since you \
-                 read it and these line numbers are stale. Re-read it and retry.\n  expected: \
-                 {expected:?}\n  found:    {found:?}"
-            ),
+                found_at,
+            } => {
+                let where_now = match found_at.first() {
+                    Some(&n) => format!(
+                        " The expected text is now at line {} (see `expected_found_at`, nearest \
+                         first): retry with at={n} if that is the line you meant.",
+                        found_at
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    None => " The expected text is not on any line of the document now.".into(),
+                };
+                format!(
+                    "REFUSED: line {at} is not what you expected, so the document changed since \
+                     you read it and these line numbers are stale. Re-read it and retry.\n  \
+                     expected: {expected:?}\n  found:    {found:?}\n{where_now} If you edited \
+                     the file on disk first and it is now the version you want, upload the whole \
+                     file with iris_doc(mode=put) instead of line-editing the older IRIS copy."
+                )
+            }
             Self::ExpectRequiredForDelete => "mode=delete_lines requires `expect`: the text of the \
                  FIRST line being deleted, exactly as it reads now. Deleting by line number alone \
                  removes whatever happens to be there, and if the document changed since you read it \
@@ -182,6 +234,7 @@ pub fn validate(op: &LineOp, lines: &[String], expect: Option<&str>) -> Result<(
                     at: op.at(),
                     expected: want.to_string(),
                     found: found.clone(),
+                    found_at: find_expected(lines, want, op.at()),
                 });
             }
         }
@@ -550,6 +603,62 @@ mod tests {
         assert!(m.contains("stale"), "{m}");
         assert!(m.contains("\"not b\""), "must show what was expected: {m}");
         assert!(m.contains("\"b\""), "and what is actually there: {m}");
+    }
+
+    /// #626: a SHIFTED line (the disk copy was edited first) is reported where it now is, nearest
+    /// first, so the retry needs no re-read. Lines 2 and 6 both hold the text; `at`=5 is one line from
+    /// 6 and three from 2, so 6 comes first even though 2 is earlier in the file.
+    #[test]
+    fn a_shifted_line_is_reported_where_it_now_is_nearest_first() {
+        let doc = s(&["a", "Method B()", "c", "d", "e", "Method B()  ", "g"]);
+        let e = validate(
+            &LineOp::Delete { at: 5, count: 1 },
+            &doc,
+            Some("Method B()"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.found_at(),
+            &[6, 2],
+            "nearest first, trailing blanks ignored: {e:?}"
+        );
+        let m = e.message();
+        assert!(m.contains("now at line 6, 2"), "{m}");
+        assert!(m.contains("retry with at=6"), "names the nearest: {m}");
+        assert!(
+            m.contains("iris_doc(mode=put)"),
+            "#626 disk-first advice: {m}"
+        );
+    }
+
+    /// Ties go to the EARLIER line, so the answer does not depend on sort stability.
+    #[test]
+    fn equidistant_matches_list_the_earlier_line_first() {
+        let doc = s(&["x", "a", "x"]);
+        assert_eq!(find_expected(&doc, "x", 2), vec![1, 3]);
+    }
+
+    /// Text that is nowhere in the document says so, rather than leaving the caller to search.
+    #[test]
+    fn expected_text_that_is_gone_says_so() {
+        let e = validate(
+            &LineOp::Delete { at: 1, count: 1 },
+            &s(&["a", "b"]),
+            Some("zzz"),
+        )
+        .unwrap_err();
+        assert!(e.found_at().is_empty(), "{e:?}");
+        assert!(e.message().contains("not on any line"), "{}", e.message());
+    }
+
+    /// A blank `expect` matches every blank line; the list is capped, nearest kept.
+    #[test]
+    fn a_common_expect_is_capped_to_the_nearest_lines() {
+        let doc: Vec<String> = (0..50).map(|_| String::new()).collect();
+        let hits = find_expected(&doc, "", 25);
+        assert_eq!(hits.len(), FOUND_AT_CAP);
+        assert_eq!(hits[0], 25, "the line itself is distance 0: {hits:?}");
+        assert!(hits.iter().all(|n| n.abs_diff(25) <= 5), "{hits:?}");
     }
 
     /// REQUIRED for delete, because a delete on the wrong line destroys content.

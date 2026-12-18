@@ -1196,14 +1196,16 @@ async fn handle_line_edit(
     // ── modify ──────────────────────────────────────────────────────────────────────────────
     let (before, trailing_newline) = line_edit::split_lines(content);
     if let Err(bad) = line_edit::validate(&op, &before, p.expect.as_deref()) {
-        return crate::tools::envelope::fail_with(
-            bad.code(),
-            &bad.message(),
-            serde_json::json!({
-                "name": name, "namespace": ns, "mode": mode_name,
-                "lines_total": before.len(),
-            }),
-        );
+        let mut extra = serde_json::json!({
+            "name": name, "namespace": ns, "mode": mode_name,
+            "lines_total": before.len(),
+        });
+        // #626: where `expect` is now, so the retry needs no re-read. Present (possibly empty) on
+        // every LINE_EXPECT_MISMATCH, absent on the other refusals.
+        if matches!(bad, line_edit::EditError::ExpectMismatch { .. }) {
+            extra["expected_found_at"] = serde_json::json!(bad.found_at());
+        }
+        return crate::tools::envelope::fail_with(bad.code(), &bad.message(), extra);
     }
     let after = line_edit::apply(&before, &op);
     let summary = line_edit::summarise(&before, &after, &op);
@@ -4545,6 +4547,35 @@ mod line_edit_mode_tests {
             let (v, puts) = run(p).await;
             assert_eq!(v["error_code"], "LINE_EXPECT_MISMATCH", "{v}");
             assert!(puts.is_empty(), "a refused edit must PUT nothing: {puts:?}");
+        });
+    }
+
+    /// #626: the refusal carries `expected_found_at` and `lines_total` as JSON, so a caller can retry
+    /// at the right line without reading the document again. `Method A()` is line 3 of `doc()`.
+    #[test]
+    fn a_shifted_expect_returns_where_the_text_now_is() {
+        rt().block_on(async {
+            let mut p = params("delete_lines");
+            p.at = Some(5);
+            p.expect = Some("Method A()".into());
+            let (v, puts) = run(p).await;
+            assert_eq!(v["error_code"], "LINE_EXPECT_MISMATCH", "{v}");
+            assert_eq!(v["expected_found_at"], serde_json::json!([3]), "{v}");
+            assert_eq!(v["lines_total"], 6, "{v}");
+            assert!(puts.is_empty(), "still refused, nothing written: {puts:?}");
+        });
+    }
+
+    /// Only the mismatch carries the field: on another refusal it would read as a claim about text
+    /// nobody asked to find.
+    #[test]
+    fn other_line_edit_refusals_carry_no_found_at() {
+        rt().block_on(async {
+            let mut p = params("delete_lines");
+            p.at = Some(3);
+            let (v, _) = run(p).await;
+            assert_eq!(v["success"], false, "{v}");
+            assert!(v.get("expected_found_at").is_none(), "{v}");
         });
     }
 

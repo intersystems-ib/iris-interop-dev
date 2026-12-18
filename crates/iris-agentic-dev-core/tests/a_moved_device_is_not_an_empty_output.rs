@@ -195,7 +195,30 @@ fn the_bracket_restores_the_device_after_the_statement() {
     let got = interop::restoring_device("Do ##class(Ens.Director).RecoverProduction()");
     assert_eq!(
         got,
-        "Set tIO=$IO Do ##class(Ens.Director).RecoverProduction() Use tIO"
+        "Set tIO=$IO Do ##class(Ens.Director).RecoverProduction() Use tIO Write !,\"<<iid-verdict>>\""
+    );
+}
+
+/// The verdict is what follows the LAST mark, whatever the call printed before it. The first case is
+/// CI's output for a start that worked (measured on the e2e run of PR #630), which the old
+/// `starts_with("OK")` read as a failure.
+#[test]
+fn the_verdict_is_read_after_the_calls_own_output() {
+    use interop::lifecycle_verdict as v;
+    assert_eq!(
+        v(
+            "21:03:16.817:Ens.Director: Production 'P' starting...\n21:03:16.867:Ens.Director: \
+           Production 'P' started.\n<<iid-verdict>>OK"
+        ),
+        "OK"
+    );
+    assert_eq!(v("\n<<iid-verdict>>ERROR:#5001 x"), "ERROR:#5001 x");
+    // restart: two bracketed calls, the verdict after the second
+    assert_eq!(v("\n<<iid-verdict>>\n<<iid-verdict>>OK"), "OK");
+    // no mark (reported before the call, or aborted inside it): the whole output
+    assert_eq!(
+        v("  ERROR:NAMESPACE_NOT_FOUND:x \n"),
+        "ERROR:NAMESPACE_NOT_FOUND:x"
     );
 }
 

@@ -53,6 +53,26 @@ pub fn fail_with(
     )]))
 }
 
+/// Add `key` to a tool's JSON answer, success or failure alike: for a value the CALL chose on the
+/// caller's behalf (a defaulted connection, a resolved alias), which must travel with whatever came
+/// back so it is never mistaken for what the caller asked for. A non-JSON answer is left unchanged.
+pub fn annotate(
+    r: Result<CallToolResult, McpError>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    let mut r = r?;
+    if let Some(ContentBlock::Text(t)) = r.content.first_mut() {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&t.text) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(key.to_string(), value);
+                t.text = v.to_string();
+            }
+        }
+    }
+    Ok(r)
+}
+
 /// Issue #57: a failure to reach or read IRIS is a TOOL failure, not a protocol
 /// error. These paths used to `?` an `internal_error` out of the handler, which
 /// rmcp turns into a JSON-RPC `-32603` frame carrying no `error_code` and no

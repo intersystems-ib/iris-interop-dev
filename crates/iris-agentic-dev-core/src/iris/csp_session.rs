@@ -282,7 +282,7 @@ pub fn logout_blocking(timeout: Duration) {
             for (store, urls) in stores {
                 // A session ends only when the logout carries its cookie, so each store logs out
                 // through a client that holds it.
-                let Ok(client) = reqwest::Client::builder()
+                let Ok(client) = crate::iris::user_agent::iris_client_builder()
                     .danger_accept_invalid_certs(insecure)
                     .cookie_provider(store.clone())
                     .build()
