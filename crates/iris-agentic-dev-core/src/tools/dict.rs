@@ -139,7 +139,10 @@ pub async fn handle_resolve_dynamic_dispatch(
 
     let code = dynamic_dispatch_code(&p.method_name, prefix, limit);
 
-    let output = match iris.execute_via_generator(&code, &namespace, client).await {
+    let output = match iris
+        .execute_via_generator_read_only(&code, &namespace, client)
+        .await
+    {
         Ok(v) => v,
         Err(e) => return dict_exec_fail(&e.to_string()),
     };
@@ -244,7 +247,10 @@ pub async fn handle_extract_message_map_routing(
     }
 
     let code = build_message_map_code(&p.class_name);
-    let output = match iris.execute_via_generator(&code, &namespace, client).await {
+    let output = match iris
+        .execute_via_generator_read_only(&code, &namespace, client)
+        .await
+    {
         Ok(v) => v,
         Err(e) => return dict_exec_fail(&e.to_string()),
     };
@@ -359,7 +365,7 @@ pub async fn handle_find_subclass_implementations(
     // `isError` for anything downstream to branch on. A failure to reach or read IRIS is a
     // TOOL failure and belongs in the envelope.
     let desc_raw = match iris
-        .execute_via_generator(&expand_code, &namespace, client)
+        .execute_via_generator_read_only(&expand_code, &namespace, client)
         .await
     {
         Ok(v) => v,
@@ -406,7 +412,10 @@ pub async fn handle_find_subclass_implementations(
     lines.push(r#"Write arr.%ToJSON(),!"#.into());
     let code = lines.join("\n");
 
-    let output = match iris.execute_via_generator(&code, &namespace, client).await {
+    let output = match iris
+        .execute_via_generator_read_only(&code, &namespace, client)
+        .await
+    {
         Ok(v) => v,
         Err(e) => return dict_exec_fail(&e.to_string()),
     };

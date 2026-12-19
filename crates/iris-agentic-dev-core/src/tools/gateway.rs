@@ -754,7 +754,11 @@ pub async fn handle_gateway_query(
     // Does the connection exist and connect? Asked first so that "not defined" and "the database
     // refused the query" are different answers rather than one opaque failure.
     let test_out = match iris
-        .execute_via_generator(&build_connection_test_code(connection), &namespace, client)
+        .execute_via_generator_read_only(
+            &build_connection_test_code(connection),
+            &namespace,
+            client,
+        )
         .await
     {
         Ok(v) => v,
@@ -805,7 +809,7 @@ pub async fn handle_gateway_query(
     }
 
     let out = match iris
-        .execute_via_generator(
+        .execute_via_generator_read_only(
             &build_query_code(connection, sql, max_rows),
             &namespace,
             client,

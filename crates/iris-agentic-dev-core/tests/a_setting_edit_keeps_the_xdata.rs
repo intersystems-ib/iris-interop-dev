@@ -287,6 +287,7 @@ const COMPILED: &str = r#"{"status":{"errors":[],"summary":""},"console":["Compi
 
 async fn class_server() -> MockServer {
     let server = MockServer::start().await;
+    crate::scm_mock::no_source_control(&server).await;
     let lines: Vec<&str> = CLASS.lines().collect();
     for (verb, pat, status, body) in [
         (
@@ -313,7 +314,7 @@ async fn class_server() -> MockServer {
 
 /// The class text the PUT carried.
 async fn written(server: &MockServer) -> (Vec<String>, String) {
-    let rs = server.received_requests().await.unwrap();
+    let rs = crate::scm_mock::class_requests(server).await;
     let verbs = rs.iter().map(|r| r.method.to_string()).collect();
     let put = rs
         .iter()
@@ -462,7 +463,8 @@ async fn apply_false_leaves_the_running_production_alone() {
     let (v, runs) = generator_runs_for(false).await;
     assert_eq!(v["success"], true, "{v}");
     assert_eq!(v["applied"], false, "{v}");
-    assert_eq!(runs, 1, "only the item change ran: {v}");
+    // The source-control probe (#596), then the item change; no update.
+    assert_eq!(runs, 2, "only the probe and the item change ran: {v}");
     assert_eq!(v["class_edit"], "element_only", "{v}");
 }
 
@@ -472,5 +474,8 @@ async fn apply_true_updates_the_running_production() {
     let (v, runs) = generator_runs_for(true).await;
     assert_eq!(v["success"], true, "{v}");
     assert_eq!(v["applied"], true, "{v}");
-    assert_eq!(runs, 2, "the item change, then the live update: {v}");
+    assert_eq!(
+        runs, 3,
+        "the probe, the item change, then the live update: {v}"
+    );
 }

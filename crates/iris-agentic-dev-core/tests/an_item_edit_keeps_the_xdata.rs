@@ -521,6 +521,7 @@ async fn a_stored_and_compiled_class_is_saved_and_the_text_sent_is_the_edit() {
         "P",
         NS,
         plan.clone(),
+        CLASS,
     )
     .await;
     assert_eq!(out, ClassOutcome::Saved);
@@ -553,6 +554,7 @@ async fn nothing_to_change_writes_nothing_and_is_in_step() {
         "P",
         NS,
         plan_remove(CLASS, "Nope").unwrap(),
+        CLASS,
     )
     .await;
     assert!(matches!(out, ClassOutcome::AlreadyInStep(_)), "{out:?}");
@@ -577,6 +579,7 @@ async fn a_conflict_is_reported_as_not_saved_and_writes_nothing() {
             },
         )
         .unwrap(),
+        CLASS,
     )
     .await;
     assert!(out.error().is_some(), "{out:?}");
@@ -643,6 +646,7 @@ fn class_json() -> String {
 #[tokio::test]
 async fn an_add_after_the_save_edits_the_class_and_reports_it_saved() {
     let server = MockServer::start().await;
+    crate::scm_mock::no_source_control(&server).await;
     mount(&server, "GET", r".*/doc/P\.cls", 200, &class_json()).await;
     mount(&server, "PUT", r".*/doc/.*", 201, STORED).await;
     mount(&server, "POST", r".*/action/compile.*", 200, COMPILED).await;
@@ -660,10 +664,8 @@ async fn an_add_after_the_save_edits_the_class_and_reports_it_saved() {
     .map_err(|_| "the update must not have been attempted")
     .unwrap();
     assert_eq!(out, ClassOutcome::Saved);
-    let verbs: Vec<String> = server
-        .received_requests()
+    let verbs: Vec<String> = crate::scm_mock::class_requests(&server)
         .await
-        .unwrap()
         .iter()
         .map(|q| q.method.to_string())
         .collect();
@@ -705,6 +707,7 @@ async fn an_unreadable_class_after_the_save_is_reported_not_saved() {
 #[tokio::test]
 async fn the_class_is_written_before_the_running_production_is_updated() {
     let server = MockServer::start().await;
+    crate::scm_mock::no_source_control(&server).await;
     mount(&server, "GET", r".*/doc/P\.cls", 200, &class_json()).await;
     mount(&server, "PUT", r".*/doc/.*", 201, STORED).await;
     mount(&server, "POST", r".*/action/compile.*", 200, COMPILED).await;
@@ -740,9 +743,12 @@ async fn the_class_is_written_before_the_running_production_is_updated() {
         .iter()
         .position(compiles_class)
         .expect("the class was never compiled");
+    // #596: a generator run (the source-control probe) now comes BEFORE the class step too, so "the
+    // first request that is not the class" is no longer the update. The update is the generator run
+    // whose scratch class carries `UpdateProduction`.
     let first_update = seen
         .iter()
-        .position(|q| !touches_class(q) && !compiles_class(q))
+        .position(|q| String::from_utf8_lossy(&q.body).contains("UpdateProduction"))
         .expect("nothing tried to update the running production");
     assert!(
         put < compile && compile < first_update,

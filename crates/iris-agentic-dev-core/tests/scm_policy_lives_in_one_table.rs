@@ -205,15 +205,15 @@ fn opt_in_has_no_catch_all_arm() {
 #[test]
 fn a_failed_pre_write_probe_does_not_become_permission_to_write() {
     let code = production("doc.rs");
+    // #596 moved the probe into `scm_write_gate`, so the production-class write can share it. The
+    // rule now has two halves, each checked where it lives: the gate turns a probe that could not
+    // run into a refusal, and the write site returns on that refusal BEFORE it writes.
     let a = code
         .find("let scm_check = scm_precheck_code(")
         .expect("the probe call site");
-    let b = code[a..]
-        .find("let result = do_write(")
-        .expect("the write that follows it")
-        + a;
+    let b = code[a..].find("\n}\n").expect("the end of the gate") + a;
     let w = &code[a..b];
-    // CONTROL: the window is the probe block and not half the file.
+    // CONTROL: the window is the gate's body and not half the file.
     assert!(
         w.len() > 200 && w.len() < code.len() / 8,
         "the window is {} of {} bytes — not one block",
@@ -230,12 +230,33 @@ fn a_failed_pre_write_probe_does_not_become_permission_to_write() {
          proceeds with the checkout state UNKNOWN:\n{w}"
     );
     assert!(w.contains("Err(e) =>"), "the probe has no Err arm:\n{w}");
-    // The Err arm must refuse rather than fall through: it returns, and it returns an error.
     let err_at = w.find("Err(e) =>").unwrap();
     let arm = &w[err_at..];
     let arm = &arm[..arm.find("Ok(out)").unwrap_or(arm.len())];
+    // Position, not presence: the arm's own expression must be the refusal. A `Proceed` arm with a
+    // guarded `Refuse` arm after it would still CONTAIN the refusal.
     assert!(
-        arm.contains("return err_json("),
+        arm["Err(e) =>".len()..]
+            .trim_start()
+            .starts_with("Precheck::Refuse("),
         "the Err arm does not refuse the write:\n{arm}"
+    );
+    assert_eq!(
+        w.matches("Err(").count(),
+        1,
+        "exactly one Err arm, so no other arm can catch the failure first:\n{w}"
+    );
+    // The write site: the gate is asked, and its refusal returns, before `do_write`.
+    let g = code
+        .find("match scm_write_gate(")
+        .expect("iris_doc put asks the gate");
+    let d = code[g..]
+        .find("let result = do_write(")
+        .expect("the write that follows it")
+        + g;
+    let site = &code[g..d];
+    assert!(
+        site.contains("Precheck::Refuse(code, detail) => return err_json("),
+        "the write site does not return on a refusal:\n{site}"
     );
 }
