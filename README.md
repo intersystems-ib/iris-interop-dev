@@ -329,6 +329,47 @@ IRIS_TOOLSET=routines iris-interop-dev mcp
 4. Running Docker containers (scored by workspace name similarity)
 5. Localhost port scan (52773, 41773, 51773, 8080)
 
+### Several IRIS instances in one server
+
+One server can reach several IRIS instances, for example the interoperability instance and the
+legacy application it integrates with. Give the file `mode = "operate"` and one
+`[instance.<name>]` block per instance, the spelling upstream iris-agentic-dev uses, so one file
+serves both servers:
+
+```toml
+mode = "operate"
+
+[instance.lab]
+host = "127.0.0.1"
+web_port = 52773
+namespace = "LABINT"
+source_control = "server"   # optional: client, server or none, for this instance only
+
+[instance.his]
+host = "his-dev.example.local"
+web_port = 57772
+namespace = "HIS"
+```
+
+- Every tool that reaches IRIS takes `server=<name>`, and the tool list names the instances. With
+  more than one instance, a call without `server` is refused (`SERVER_REQUIRED`), and so is a name
+  the file does not define (`SERVER_NOT_FOUND`). Neither is sent to a default instance.
+- Each instance has its own connection, write gate (a LIVE instance refuses writes while a
+  development one beside it accepts them), source-control mode, check-out state and credentials.
+- `check_config` without `server` reports every instance under `instances`; with `server` it
+  reports that one.
+- Credentials stay out of the file: `IRIS_USERNAME_<NAME>` and `IRIS_PASSWORD_<NAME>` (the name
+  upper-cased, other characters as `_`: instance `his-1` reads `IRIS_PASSWORD_HIS_1`), then the
+  shared `IRIS_USERNAME` and `IRIS_PASSWORD`.
+- Instances are reached over HTTP only: a block needs `host`, and `container` or `docker_only` are
+  refused, because the docker fallback reads one `IRIS_CONTAINER` for the whole server. For the
+  same reason `IRIS_CONTAINER` is ignored while instances are configured.
+- The instances are read at startup: restart the server after editing the file.
+- `compile`, `hook` and `sync` work on one instance: `--server <name>` (or `IRIS_SERVER`) chooses
+  it, and is required when there are several. A bad block (no host, a container, a source-control
+  value that is not a mode, blocks without `mode = "operate"`) refuses the start, as a bad file
+  always has.
+
 ### Environment variables
 
 | Variable | Default | Description |
@@ -350,7 +391,9 @@ IRIS_TOOLSET=routines iris-interop-dev mcp
 | `IRIS_BLOCK_CODEGEN` | _(unset)_ | Refuse an `iris_doc` put whose class declares `CodeMode = objectgenerator`. Off by default: a generator grants no capability `iris_execute` does not already have on a write-allowed connection, and on a Live one `IRIS_ALLOW_PROD` already governs the write. Turn it on where a *later* compile, by *another* identity, is the thing you are protecting. The methods are named in `compile_time_methods` on every put either way |
 | `IRIS_AGENT_LABEL` | _(unset)_ | A name for this agent, added to the `User-Agent` of every request to IRIS (`iris-interop-dev/<version> (mcp; <label>; <client>/<version>)`) so the Web Gateway log and `%request` can tell agents apart. ASCII only, capped at 64 bytes. Self-reported, not a security control (#504; see [docs/production-profile.md](docs/production-profile.md)) |
 | `IRIS_DISCOVERY_RETRY_SECS` | `15` | Minimum gap between lazy re-probes when a session has no connection. A session started before IRIS was ready heals on a later tool call instead of answering `IRIS_UNREACHABLE` for its lifetime |
-| `IRIS_INTEROP_SCM` | `files` | Source-control model: `files` (the files are the truth; uploads overwrite) or `ccr` (the namespace is the truth; `iris_doc` put is checked against the version this session read). A `.claude/iis-scm` file containing `ccr` does the same in a folder Claude Code does not trust yet. The iris-interop-skills hooks read the same switch. See [Working under source control in the namespace](#working-under-source-control-in-the-namespace) |
+| `IRIS_INTEROP_SCM` | `client` | Source-control mode: `client` (the files are the truth; uploads overwrite), `server` (the namespace is the truth, kept by a source-control class such as CCR; `iris_doc` put is checked against the version this session read) or `none` (no source control; the namespace is the truth, checked the same way). `files` and `ccr` are read as `client` and `server`. A `.claude/iis-scm` file holding the mode does the same in a folder Claude Code does not trust yet, and `source_control` in `.iris-agentic-dev.toml` (or an instance block) outranks both. The iris-interop-skills hooks read the same switch. See [Working under source control in the namespace](#working-under-source-control-in-the-namespace) |
+| `IRIS_SERVER` | _(unset)_ | With several `[instance.<name>]` blocks: the instance `compile`, `hook` and `sync` use. Same as `--server`. The MCP server takes `server=` on each call instead, so it refuses to start while this is set |
+| `IRIS_USERNAME_<NAME>`, `IRIS_PASSWORD_<NAME>` | _(unset)_ | Credentials for instance `<name>` of a multi-instance file, before the shared `IRIS_USERNAME` / `IRIS_PASSWORD` |
 | `OBJECTSCRIPT_WORKSPACE` | `$PWD` | Workspace root for `.iris-agentic-dev.toml` lookup |
 | `OBJECTSCRIPT_SKILLMCP_NAMESPACE` | _(connection namespace)_ | Namespace holding the `^SKILLS` / `^KBCHUNKS` registry (baseline toolset). Defaults to the connection namespace (`IRIS_NAMESPACE` / `--namespace`); set it only to centralise the registry in one namespace |
 

@@ -416,3 +416,46 @@ fn a_bad_instance_block_refuses_to_start() {
         assert!(err.contains(says), "{toml:?} did not say {says:?}: {err}");
     }
 }
+
+/// `IRIS_SERVER` chooses the instance of compile, hook and sync. The server serves every instance
+/// and takes the name per call, so an exported IRIS_SERVER refuses the start instead of being
+/// silently ignored, and the message says why. Control: the same project starts serving without it.
+#[test]
+fn an_iris_server_variable_does_not_start_the_server() {
+    let dir = project(&format!(
+        "mode = \"operate\"\n{}{}",
+        instance("a", 1, ""),
+        instance("b", 2, "")
+    ));
+    let run = |server: Option<&str>| {
+        let mut cmd = Command::new(bin());
+        cmd.arg("mcp")
+            .current_dir(dir.path())
+            .env("OBJECTSCRIPT_WORKSPACE", dir.path())
+            .env("IRIS_PASSWORD", "SYS")
+            .env_remove("IRIS_HOST")
+            .env_remove("IRIS_CONTAINER")
+            .env_remove("IRIS_SERVER")
+            .stdin(Stdio::null());
+        if let Some(s) = server {
+            cmd.env("IRIS_SERVER", s);
+        }
+        cmd.output().expect("run")
+    };
+    let out = run(Some("a"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "started with IRIS_SERVER=a: {err}");
+    assert!(
+        err.contains("--server a (or IRIS_SERVER)")
+            && err.contains("server=<name> on each tool call"),
+        "{err}"
+    );
+    // Control: without it the server gets past its flags and serves, until stdin ends before an
+    // `initialize` (which it reports as a closed connection).
+    let ok = run(None);
+    let ok_err = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok_err.contains("initialize request") && !ok_err.contains("IRIS_SERVER"),
+        "control: without IRIS_SERVER the server must reach the MCP handshake: {ok_err}"
+    );
+}

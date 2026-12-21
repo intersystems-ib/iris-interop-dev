@@ -72,7 +72,8 @@ pub struct McpCommand {
     pub password: Option<String>,
     #[arg(long, env = "IRIS_NAMESPACE", default_value = "USER")]
     pub namespace: String,
-    /// #498: declared and never read. It now refuses to start rather than be ignored.
+    /// #498: never read by the server, so it refuses to start rather than ignore it. Since S5 the
+    /// global `--server` (IRIS_SERVER) reaches it too: that one chooses a one-shot command's instance.
     #[arg(long)]
     pub server: Option<String>,
     /// #498: the `.iris-agentic-dev.toml` to use, as `--workspace <its folder>` would. It was
@@ -116,10 +117,13 @@ impl McpCommand {
                  --port."
             );
         }
-        if self.server.is_some() {
+        // S5: `--server` / IRIS_SERVER chooses the instance of a one-shot command. The server takes
+        // the instance on each tool call, so a value here would be ignored: refuse it (#498).
+        if let Some(name) = self.server.as_deref() {
             anyhow::bail!(
-                "--server is not supported by this build. Name the instance with --host or in \
-                 .iris-agentic-dev.toml."
+                "--server {name} (or IRIS_SERVER) chooses the instance of compile, hook and sync. The \
+                 MCP server serves every instance of .iris-agentic-dev.toml and takes server=<name> \
+                 on each tool call: start it without --server, and unset IRIS_SERVER."
             );
         }
         let Some(cfg) = self.config.as_deref() else {
