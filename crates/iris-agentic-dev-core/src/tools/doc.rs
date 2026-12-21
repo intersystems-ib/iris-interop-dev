@@ -2463,19 +2463,20 @@ fn seen_version(iris: &IrisConnection, namespace: &str, name: &str) -> Option<St
         .cloned()
 }
 
-/// The project's source-control mode, as the write path sees it.
-fn active_scm_mode() -> crate::scm_mode::ScmMode {
+/// The source-control mode of the connection being written to, as the write path sees it: the
+/// connection's own config (S5: each instance can differ), else the process-wide setting.
+fn active_scm_mode(iris: &IrisConnection) -> crate::scm_mode::ScmMode {
     #[cfg(test)]
     if let Some(m) = SCM_MODE_FOR_TEST.with(|c| c.get()) {
         return m;
     }
-    crate::scm_mode::scm_mode()
+    iris.scm_mode()
 }
 
 /// Whether a write names its base version instead of overwriting: in `server` and `none` modes,
 /// where the namespace is the truth.
-fn write_is_checked() -> bool {
-    active_scm_mode().namespace_is_truth()
+fn write_is_checked(iris: &IrisConnection) -> bool {
+    active_scm_mode(iris).namespace_is_truth()
 }
 
 // The mode for a test on this thread, so no test sets a process-wide variable under the others.
@@ -2487,6 +2488,7 @@ thread_local! {
 
 /// A checked write refused: IRIS holds a version this session did not read.
 fn doc_conflict(
+    iris: &IrisConnection,
     name: &str,
     based_on: Option<&str>,
     server_ts: &str,
@@ -2506,12 +2508,12 @@ fn doc_conflict(
              overwrite a version nobody here looked at"
         ),
     };
-    let mode = active_scm_mode().as_str();
+    let mode = active_scm_mode(iris).as_str();
     crate::tools::envelope::fail_with(
         "DOC_CONFLICT",
         &format!(
-            "'{name}' was NOT written: {why}. In source-control mode '{mode}' (IRIS_INTEROP_SCM or \
-             .claude/iis-scm) the namespace is the truth, so a put never overwrites it blindly. \
+            "'{name}' was NOT written: {why}. In source-control mode '{mode}' (source_control in the \
+             connection's config, IRIS_INTEROP_SCM or .claude/iis-scm) the namespace is the truth, so a put never overwrites it blindly. \
              Read it with iris_doc(mode='get', name='{name}'), apply your change to that version, \
              then put it again."
         ),
@@ -2600,7 +2602,7 @@ async fn do_write(
     // holds another one. A document this session never read goes with no header, which Atelier
     // refuses for an existing document and accepts for a new one. In `client` mode (I-4)
     // `?ignoreConflict=1`: IRIS accepts the write unconditionally.
-    let checked = write_is_checked();
+    let checked = write_is_checked(iris);
     let based_on = if checked {
         seen_version(iris, namespace, name)
     } else {
@@ -2649,7 +2651,7 @@ async fn do_write(
 
     if checked && resp.status().as_u16() == 409 {
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        return doc_conflict(name, based_on.as_deref(), &doc_version(&body));
+        return doc_conflict(iris, name, based_on.as_deref(), &doc_version(&body));
     }
     if !resp.status().is_success() {
         return http_err(resp, Some(name)).await;

@@ -5606,7 +5606,59 @@ pub struct IrisTools {
     /// The PRUNED router. Both `list_tools` and `call_tool` read this one — see the
     /// `#[tool_handler(router = ...)]` note on the ServerHandler impl.
     tool_router: ToolRouter<IrisTools>,
+    /// S5: the IRIS instances of a `mode = "operate"` file, by name, in file order. Each is a view
+    /// of this server with its OWN connection, write gate, check-out and metadata caches,
+    /// elicitations and kill grants, and test runs, so nothing one instance learns or grants can
+    /// be used against another. Empty for a single-connection server, and in every view: a view
+    /// never routes again.
+    instances: Arc<Vec<(String, IrisTools)>>,
 }
+
+fn schema_of(tool: &mut rmcp::model::Tool) -> &mut serde_json::Map<String, serde_json::Value> {
+    std::sync::Arc::make_mut(&mut tool.input_schema)
+}
+
+/// S5: add `server` to a tool's input schema: a string limited to the instance names, required
+/// when there are several, except on the tools that do not need a connection (check_config takes
+/// it optionally, to report one instance; iris_get_log and iris_symbols_local never take it).
+pub fn add_server_param(
+    schema: &mut serde_json::Map<String, serde_json::Value>,
+    tool: &str,
+    names: &[&str],
+) {
+    if tool != "check_config" && SERVER_OPTIONAL_TOOLS.contains(&tool) {
+        return;
+    }
+    let props = schema
+        .entry("properties")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(props) = props.as_object_mut() {
+        props.insert(
+            "server".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": names,
+                "description": "Which IRIS instance this call is for (check_config lists them). \
+                                Required when there are several: a call without it is refused, \
+                                never sent to a default.",
+            }),
+        );
+    }
+    if names.len() > 1 && !SERVER_OPTIONAL_TOOLS.contains(&tool) {
+        let required = schema
+            .entry("required")
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(r) = required.as_array_mut() {
+            if !r.iter().any(|v| v == "server") {
+                r.push(serde_json::Value::String("server".to_string()));
+            }
+        }
+    }
+}
+
+/// S5: tools that answer without an IRIS connection, or (check_config) answer for every instance
+/// at once. With several instances they are the only ones that run when `server` is omitted.
+pub const SERVER_OPTIONAL_TOOLS: &[&str] = &["check_config", "iris_get_log", "iris_symbols_local"];
 
 /// Whether a specific CALL would mutate the instance, and under which name.
 ///
@@ -6279,6 +6331,13 @@ impl IrisTools {
             // `annotations(...)` attributes on the #[tool] macros, so there is one source of truth
             // and no per-tool literal to fall out of step with `mutating_call`.
             annotate_tool(tool);
+            // S5: every tool that reaches IRIS takes `server`, listed with the instance names, and
+            // requires it when there are several.
+            if !self.instances.is_empty() {
+                let names: Vec<&str> = self.instances.iter().map(|(n, _)| n.as_str()).collect();
+                let name = tool.name.to_string();
+                add_server_param(schema_of(tool), &name, &names);
+            }
         }
         tools
     }
@@ -6457,7 +6516,160 @@ impl IrisTools {
             shown_success_hints: Arc::new(std::sync::Mutex::new(HashSet::new())),
             peer_client: Arc::new(std::sync::OnceLock::new()),
             tool_router: router,
+            instances: Arc::new(Vec::new()),
         })
+    }
+
+    /// S5: serve the instances of a `mode = "operate"` file, routed by each call's `server`.
+    ///
+    /// The server's own connection stays empty and its config watcher is dropped: the instances
+    /// are read once, at startup, so an edit to the file needs a restart (check_config says so).
+    pub fn with_instances(
+        mut self,
+        list: Vec<(String, IrisConnection)>,
+        config_file: Option<std::path::PathBuf>,
+    ) -> Self {
+        *self.config_watcher.lock().unwrap() = None;
+        let views = list
+            .into_iter()
+            .map(|(name, conn)| (name, self.instance_view(conn, config_file.clone())))
+            .collect();
+        self.instances = Arc::new(views);
+        self
+    }
+
+    /// A view of this server bound to one instance. Shares what is not about a connection (the
+    /// HTTP client, the router, the skills, the log store, the call history); owns the rest.
+    fn instance_view(&self, conn: IrisConnection, config_file: Option<std::path::PathBuf>) -> Self {
+        let mut state = ConnectionState::new_disconnected(ConnectionSource::ConfigFile);
+        state.discovery_seed = Some(conn);
+        state.config_file = config_file;
+        Self {
+            connection: Arc::new(std::sync::Mutex::new(state)),
+            config_watcher: Arc::new(std::sync::Mutex::new(None)),
+            elicitation_store: Arc::new(ElicitationStore::new()),
+            kill_grants: Arc::new(crate::elicitation::KillGrantStore::new()),
+            test_runs: Arc::new(std::sync::Mutex::new(test_job::RunRegistry::default())),
+            checkout_cache: Arc::new(crate::elicitation::CheckoutCache::new()),
+            metadata_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            write_gate_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            instances: Arc::new(Vec::new()),
+            ..self.clone()
+        }
+    }
+
+    /// S5: the instance views, by name; empty for a single-connection server.
+    pub fn instance_views(&self) -> Vec<(String, IrisTools)> {
+        self.instances.as_ref().clone()
+    }
+
+    /// S5: probe every instance once at startup, in parallel, without waiting for any of them. A
+    /// call that reaches an instance whose probe has not answered waits for it (`ensure_probed`).
+    pub fn start_instance_probes(&self) {
+        for (name, view) in self.instances.iter() {
+            let (seed, view) = {
+                let mut c = view.connection.lock().unwrap();
+                c.discovery_pending = true;
+                (c.discovery_seed.clone(), view.clone())
+            };
+            let name = name.clone();
+            tokio::spawn(async move {
+                let found = crate::iris::discovery::discover_iris(seed.clone()).await;
+                let mut c = view.connection.lock().unwrap();
+                c.discovery_pending = false;
+                c.last_retry = Some(std::time::Instant::now());
+                if let crate::iris::discovery::IrisDiscovery::Found(conn) = found {
+                    tracing::info!(instance = %name, base_url = %conn.base_url, "IRIS instance connected");
+                    let mut state = ConnectionState::from_iris(
+                        conn,
+                        ConnectionSource::ConfigFile,
+                        c.config_file.clone(),
+                    );
+                    state.discovery_seed = seed;
+                    state.last_retry = c.last_retry;
+                    *c = state;
+                }
+            });
+        }
+    }
+
+    /// S5: before a call is judged by the write gate, make sure this instance has been probed. The
+    /// gate decides from the probed system mode, so a write must never be judged against a
+    /// connection that has not answered yet and then sent once it has.
+    async fn ensure_probed(&self) {
+        let deadline = std::time::Instant::now()
+            + discovery_retry_cooldown().max(std::time::Duration::from_secs(10));
+        while self.connection.lock().unwrap().discovery_pending {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        self.retry_discovery().await;
+    }
+
+    /// S5: which server answers this call. Takes `server` out of the arguments (no tool's own
+    /// parameters know it) and returns the instance view to run on, `None` to run here, or the
+    /// refusal. An omitted name with several instances, an unknown name, and any name on a
+    /// single-connection server are all refused: none is ever mapped to a default.
+    #[allow(clippy::result_large_err)]
+    fn route_server(
+        &self,
+        request: &mut rmcp::model::CallToolRequestParams,
+    ) -> Result<Option<IrisTools>, Result<CallToolResult, McpError>> {
+        let raw = request.arguments.as_mut().and_then(|a| a.remove("server"));
+        let names: Vec<&str> = self.instances.iter().map(|(n, _)| n.as_str()).collect();
+        let name = match raw {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                Some(s.trim().to_string())
+            }
+            Some(other) => {
+                return Err(envelope::fail_with(
+                    "SERVER_NOT_FOUND",
+                    &format!("server must be the name of an IRIS instance, not {other}"),
+                    serde_json::json!({ "servers": names }),
+                ))
+            }
+        };
+        if self.instances.is_empty() {
+            return match name {
+                None => Ok(None),
+                Some(n) => Err(envelope::fail_with(
+                    "SERVER_NOT_FOUND",
+                    &format!(
+                        "no IRIS instance named '{n}': this server has one connection and no \
+                         [instance.<name>] blocks, so leave server out"
+                    ),
+                    serde_json::json!({ "server": n, "servers": names }),
+                )),
+            };
+        }
+        match name {
+            Some(n) => match self.instances.iter().find(|(k, _)| *k == n) {
+                Some((_, view)) => Ok(Some(view.clone())),
+                None => Err(envelope::fail_with(
+                    "SERVER_NOT_FOUND",
+                    &format!(
+                        "no IRIS instance named '{n}'. The instances are: {}",
+                        names.join(", ")
+                    ),
+                    serde_json::json!({ "server": n, "servers": names }),
+                )),
+            },
+            None if SERVER_OPTIONAL_TOOLS.contains(&request.name.as_ref()) => Ok(None),
+            None if self.instances.len() == 1 => Ok(Some(self.instances[0].1.clone())),
+            None => Err(envelope::fail_with(
+                "SERVER_REQUIRED",
+                &format!(
+                    "{} was NOT run: this server reaches several IRIS instances ({}), and the call \
+                     did not say which. Pass server=<name>.",
+                    request.name,
+                    names.join(", ")
+                ),
+                serde_json::json!({ "servers": names }),
+            )),
+        }
     }
 
     /// Returns the active IRIS connection, or IRIS_UNREACHABLE if not connected.
@@ -9788,6 +10000,7 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                         crate::iris::workspace_config::ConfigProblem::MissingPassword => {
                             "missing_password"
                         }
+                        crate::iris::workspace_config::ConfigProblem::Instances => "instances",
                     },
                     "detail": e.detail,
                     "hint": e.message(),
@@ -9964,12 +10177,21 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
     }
 
     #[tool(
-        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, password_defaulted (true when no password was configured and the default _SYSTEM/SYS was used; credentials_warning then says so), connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, objectscript_workspace (the OBJECTSCRIPT_WORKSPACE this server sees, or null), scm_mode (client by default; server or none when IRIS_INTEROP_SCM or .claude/iis-scm says so, with the old values files and ccr read as client and server: in server and none the namespace is the truth and iris_doc put is checked against the version this session read) and scm_mode_warning (a setting that is not a mode), iris_version, write_tools_enabled, write_gate_latched."
+        description = "Return the active IRIS connection state + this MCP server's own version. It only reports the cached connection snapshot (no IRIS network call), so it ALWAYS succeeds — when IRIS is down it returns connected:false / connection_source:disconnected instead of erroring with IRIS_UNREACHABLE. That is the point: it's the one tool you can call to DIAGNOSE an unreachable IRIS (read the `connected` field) without the call itself failing — unlike iris_query/iris_execute/etc., which fail instead. If those tools instead return IRIS_AUTH_FAILED (HTTP 401) or IRIS_FORBIDDEN (HTTP 403), IRIS is REACHABLE and the credentials are the problem: read `auth_ok` and `probe_status` here — auth_ok:false means IRIS rejected IRIS_USERNAME/IRIS_PASSWORD (401) or refused this user the %Development privilege (403), and `connected` is false for that reason, not a network one. Also use to: verify hot-reload completed; confirm which container/host is active; validate the loaded MCP build (mcp_version). Hot-reload is operator-driven: an edit to the .iris-agentic-dev.toml at config_watch_path is picked up on the next tool call, and config_loaded_at moves when it happens. A reload can only NARROW the write gate — once write_tools_enabled has gone false it stays false until the server restarts (write_gate_latched reports that), so a reload cannot reopen writes. Fields: mcp_version, toolset, connected, auth_ok, probe_status, password_defaulted (true when no password was configured and the default _SYSTEM/SYS was used; credentials_warning then says so), connection_source — where the connection came from: config_file, explicit_flag (a --host flag ONLY), vs_code_settings, env_vars (IRIS_HOST/IRIS_WEB_PORT), iris_select_container, or auto_discovered. The precedence is --host flag > .iris-agentic-dev.toml > IRIS_* env vars > VS Code settings > blind scans, and it holds identically at startup and on hot-reload (#410: IRIS_HOST used to be merged into the --host slot by clap, so it outranked the config file and the file was ignored until something touched it). Only auto_discovered is a GUESS (a blind localhost/Docker scan that can land on the wrong instance); every other value means the operator named this target, and the fallback_warning is emitted for auto_discovered alone. config_file names the file ONLY when that file chose the target: a file setting just web_port or namespace decorates a target chosen lower down, and reports that lower source instead, with config_file_warning saying so, host, port, namespace, container, config_file, config_watch_path, config_loaded_at, objectscript_workspace (the OBJECTSCRIPT_WORKSPACE this server sees, or null), scm_mode (client by default; server or none when IRIS_INTEROP_SCM or .claude/iis-scm says so, with the old values files and ccr read as client and server: in server and none the namespace is the truth and iris_doc put is checked against the version this session read) and scm_mode_warning (a setting that is not a mode), iris_version, write_tools_enabled, write_gate_latched. With several IRIS instances (mode = \"operate\" and [instance.<name>] blocks in .iris-agentic-dev.toml), called without server it reports mode, servers, server_required and each instance's own fields under instances; with server=<name> it reports that instance."
     )]
     async fn check_config(
         &self,
         Parameters(_p): Parameters<crate::tools::NoParams>,
     ) -> Result<CallToolResult, McpError> {
+        // S5: with several instances, report each one, by name, plus how calls are routed.
+        if !self.instances.is_empty() {
+            return ok_json(self.check_config_instances().await);
+        }
+        ok_json(self.check_config_value().await)
+    }
+
+    /// check_config's report for this server's own connection (or one instance view's).
+    async fn check_config_value(&self) -> serde_json::Value {
         self.check_reload().await;
         let conn = self.connection.lock().unwrap();
 
@@ -10157,9 +10379,17 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
         };
         // #417: the source-control mode, read as iris-interop-skills' hooks read it, so both halves
         // can be seen to agree; a setting that is not a mode is reported, not swallowed.
-        response["scm_mode"] =
-            serde_json::Value::String(crate::scm_mode::scm_mode().as_str().to_string());
-        if let Some(w) = crate::scm_mode::scm_mode_warning() {
+        // S5: a connection whose own config names a mode reports that one, as the write path uses it.
+        let own_mode = conn.iris.as_ref().and_then(|i| i.scm_override);
+        response["scm_mode"] = serde_json::Value::String(
+            own_mode
+                .unwrap_or_else(crate::scm_mode::scm_mode)
+                .as_str()
+                .to_string(),
+        );
+        if own_mode.is_some() {
+            response["scm_mode_source"] = serde_json::Value::String("config".to_string());
+        } else if let Some(w) = crate::scm_mode::scm_mode_warning() {
             response["scm_mode_warning"] = serde_json::Value::String(w);
         }
         if conn.config_file.is_none() && !is_explicit && conn.iris.is_some() {
@@ -10167,7 +10397,33 @@ do ##class(%UnitTest.Manager).RunTest({pattern},"{flags}","{token}")"#,
                 serde_json::Value::String(fallback_warning(objectscript_workspace.as_deref()));
         }
 
-        ok_json(response)
+        response
+    }
+
+    /// S5: check_config for a multi-instance server: every instance's own report, by name, and the
+    /// routing rule a caller has to follow.
+    async fn check_config_instances(&self) -> serde_json::Value {
+        let mut instances = serde_json::Map::new();
+        for (name, view) in self.instances.iter() {
+            // Report what the startup probe found, not "disconnected" because it has not answered.
+            view.ensure_probed().await;
+            instances.insert(name.clone(), view.check_config_value().await);
+        }
+        let names: Vec<&str> = self.instances.iter().map(|(n, _)| n.as_str()).collect();
+        serde_json::json!({
+            "mcp_version": SERVER_VERSION,
+            "toolset": self.toolset.as_str(),
+            "mode": "operate",
+            "servers": names,
+            "server_required": names.len() > 1,
+            "routing": if names.len() > 1 {
+                "pass server=<name> on every tool call; a call without it is refused (SERVER_REQUIRED) and an unknown name is refused (SERVER_NOT_FOUND)"
+            } else {
+                "one instance: server may be omitted"
+            },
+            "config_reload": "the instances are read at startup: restart the MCP server after editing .iris-agentic-dev.toml",
+            "instances": instances,
+        })
     }
 
     #[tool(
@@ -12610,7 +12866,8 @@ pub const SERVER_VERSION: &str = concat!(
 pub const SERVER_INSTRUCTIONS: &str = "iris-interop-dev: MCP tools for InterSystems IRIS Interoperability development.
 - Writing and compiling happen on the IRIS server. iris_compile given a document NAME compiles the source IRIS already stores, not your local copy: after editing a local .cls/.mac/.inc file, push it with iris_doc(mode=\"put\", content=..., compile=true), and add test=<test class> to run that class's %UnitTest suite in the same call.
 - For production state use iris_production (status, start, stop, update) and iris_interop_query (logs, queues, messages, trace), not hand-written Ens.Director calls or SQL over Ens.MessageHeader.
-- namespace defaults to the connection's namespace; pass it explicitly when the production lives in another one. check_config reports the namespace, and why a connection or login failed.";
+- namespace defaults to the connection's namespace; pass it explicitly when the production lives in another one. check_config reports the namespace, and why a connection or login failed.
+- When check_config lists several IRIS instances, pass server=<name> on every call: a call without it is refused, never sent to a default.";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for IrisTools {
@@ -12640,6 +12897,55 @@ impl ServerHandler for IrisTools {
         if !self.tool_router.has_route(&request.name) {
             return Err(self.unreachable_tool_error(&request.name));
         }
+        // S5: pick the instance first, so the gates below judge the connection the call targets.
+        let mut request = request;
+        match self.route_server(&mut request) {
+            Err(refusal) => return refusal.map(Into::into),
+            Ok(Some(view)) => {
+                view.ensure_probed().await;
+                return view.call_tool_here(request, context).await;
+            }
+            Ok(None) => {}
+        }
+        self.call_tool_here(request, context).await
+    }
+
+    /// Override list_tools to rewrite JSON Schema 2020-12 nullable types to OpenAPI 3.0 anyOf.
+    /// schemars + rmcp emit `"type": ["T", "null"]` which Google Vertex AI and Azure OpenAI
+    /// reject. Rewrite to `"anyOf": [{"type": "T", ...siblings}, {"type": "null"}]`.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        // Built through the constructor rather than a literal: rmcp 3.x added
+        // `result_type`, `ttl_ms` and `cache_scope` to every paginated result, and
+        // `with_all_items` supplies their defaults. Leaving the two caching hints
+        // unset is deliberate, and it is what keeps this bump off the wire.
+        //
+        // rmcp fills those hints only for a peer that negotiated `2026-07-28`, and no
+        // client reaching this server over `initialize` can be one: that revision
+        // removed the `initialize` handshake (SEP-2567), so negotiation falls back to
+        // `2025-11-25` and the result keeps its rmcp 1.x shape. Writing a hint HERE
+        // would escape that, because the fallback path strips `result_type` and
+        // nothing else — the hint would then be sent to every client, including one
+        // pinned to `2024-11-05` whose library never asked for it.
+        //
+        // `negotiated_version_shapes_the_tool_list.rs` pins both halves.
+        Ok(rmcp::model::ListToolsResult::with_all_items(
+            self.advertised_tools(),
+        ))
+    }
+}
+
+impl IrisTools {
+    /// The rest of `call_tool`, run on the server that answers the call: this one, or (S5) the
+    /// instance view `route_server` chose.
+    async fn call_tool_here(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
         // #114: the write gate, per CALL rather than per tool. Reading is never blocked —
         // this server is for development instances, and the friction of a hidden tool costs
         // more than it protects. A MUTATION on a connection that is not write-allowed is
@@ -12685,33 +12991,6 @@ impl ServerHandler for IrisTools {
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
-    }
-
-    /// Override list_tools to rewrite JSON Schema 2020-12 nullable types to OpenAPI 3.0 anyOf.
-    /// schemars + rmcp emit `"type": ["T", "null"]` which Google Vertex AI and Azure OpenAI
-    /// reject. Rewrite to `"anyOf": [{"type": "T", ...siblings}, {"type": "null"}]`.
-    async fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        // Built through the constructor rather than a literal: rmcp 3.x added
-        // `result_type`, `ttl_ms` and `cache_scope` to every paginated result, and
-        // `with_all_items` supplies their defaults. Leaving the two caching hints
-        // unset is deliberate, and it is what keeps this bump off the wire.
-        //
-        // rmcp fills those hints only for a peer that negotiated `2026-07-28`, and no
-        // client reaching this server over `initialize` can be one: that revision
-        // removed the `initialize` handshake (SEP-2567), so negotiation falls back to
-        // `2025-11-25` and the result keeps its rmcp 1.x shape. Writing a hint HERE
-        // would escape that, because the fallback path strips `result_type` and
-        // nothing else — the hint would then be sent to every client, including one
-        // pinned to `2024-11-05` whose library never asked for it.
-        //
-        // `negotiated_version_shapes_the_tool_list.rs` pins both halves.
-        Ok(rmcp::model::ListToolsResult::with_all_items(
-            self.advertised_tools(),
-        ))
     }
 }
 

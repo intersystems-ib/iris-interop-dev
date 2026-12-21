@@ -140,6 +140,7 @@ mod scratch_class_deleted_on_drop;
 mod search_table_pins_the_document_class;
 mod search_unparseable_body;
 mod searches_say_when_truncated;
+mod several_instances_are_routed_by_name;
 mod skill_storage_guidance;
 mod skills_tests;
 mod source_control_is_exposed_and_gated;
