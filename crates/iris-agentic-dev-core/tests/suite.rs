@@ -42,6 +42,7 @@ mod scm_mock;
 mod a_bounded_answer_reports_what_it_withheld;
 mod a_class_that_does_not_compile_is_rolled_back;
 mod a_compile_reports_what_it_changed;
+mod a_compiled_class_keeps_its_storage;
 mod a_continuation_prompt_is_not_output;
 mod a_defaulted_password_is_reported;
 mod a_generator_failure_is_not_a_short_answer;
