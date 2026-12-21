@@ -206,6 +206,7 @@ mod test_tools_fixes;
 mod test_toolset;
 #[path = "unit/test_workspace_config.rs"]
 mod test_workspace_config;
+mod the_cli_compile_writes_where_the_file_says;
 mod the_file_outranks_the_environment;
 mod tools_excluded_is_classified;
 mod transport_e2e;
