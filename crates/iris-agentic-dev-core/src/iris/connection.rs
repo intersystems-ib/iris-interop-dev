@@ -768,6 +768,11 @@ pub struct IrisConnection {
     /// [`crate::iris::discovery::discover_iris`]; `false` everywhere else, because the config file,
     /// `--host` and the VS Code reader refuse a missing password instead of defaulting (#584, #189).
     pub password_defaulted: bool,
+    /// S5: the source-control mode the connection's own config names (`source_control` in the
+    /// file, or in its `[instance.<name>]` block). Outranks IRIS_INTEROP_SCM and `.claude/iis-scm`,
+    /// which are one value for the whole process and so cannot tell two instances apart. `None`:
+    /// those decide, as before.
+    pub scm_override: Option<crate::scm_mode::ScmMode>,
 }
 
 /// T011: Manual Debug implementation — never prints the password.
@@ -785,6 +790,7 @@ impl fmt::Debug for IrisConnection {
             .field("system_mode", &self.system_mode)
             .field("probe_status", &self.probe_status)
             .field("probe_reached", &self.probe_reached)
+            .field("scm_override", &self.scm_override)
             .finish()
     }
 }
@@ -859,7 +865,14 @@ impl IrisConnection {
             probe_status: None,
             probe_reached: None,
             password_defaulted: false,
+            scm_override: None,
         }
+    }
+
+    /// The source-control mode for this connection: its own config's, else the process-wide
+    /// setting (IRIS_INTEROP_SCM, then `.claude/iis-scm`).
+    pub fn scm_mode(&self) -> crate::scm_mode::ScmMode {
+        self.scm_override.unwrap_or_else(crate::scm_mode::scm_mode)
     }
 
     /// Returns true if write-capable tools should be registered.

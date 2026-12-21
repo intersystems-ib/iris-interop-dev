@@ -260,19 +260,47 @@ impl McpCommand {
         // this server would otherwise target whatever auto-discovery finds, while the user believes
         // the file they wrote is in effect. An explicit --host still bypasses the file entirely, so
         // this is not a dead end.
-        let (explicit, startup_config_path) =
-            iris_agentic_dev_core::iris::workspace_config::apply_workspace_config_with_path(
-                explicit,
-                Some(&self.workspace),
-                &self.namespace,
-            )
-            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        // S5: a `mode = "operate"` file serves several instances, routed by each call's `server`. A
+        // --host flag still outranks the file and gives one connection, as it always has. A bad
+        // instance block refuses the start, as a bad flat file does (#312).
+        let pool = if explicit.is_none() {
+            iris_agentic_dev_core::iris::workspace_config::load_instances(Some(&self.workspace))
+                .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+        } else {
+            None
+        };
+        if pool.is_some() && std::env::var_os("IRIS_CONTAINER").is_some() {
+            // The docker fallback reads this one variable for every call, so with several
+            // instances it could run a command in a container the call did not name.
+            tracing::warn!(
+                "IRIS_CONTAINER is ignored: .iris-agentic-dev.toml has several IRIS instances, and \
+                 the docker fallback cannot tell them apart. Each instance is reached over HTTP."
+            );
+            std::env::remove_var("IRIS_CONTAINER");
+        }
+        let (explicit, startup_config_path) = match &pool {
+            Some((_, path)) => (None, Some(path.clone())),
+            None => {
+                iris_agentic_dev_core::iris::workspace_config::apply_workspace_config_with_path(
+                    explicit,
+                    Some(&self.workspace),
+                    &self.namespace,
+                )
+                .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+            }
+        };
 
         // #110: the same description a LATER re-probe must target. `discover_iris` consumes
         // its argument, and the CLI-flag / workspace-config connection is not reconstructible
         // from env vars — without this, a retry would silently probe somewhere else.
         let discovery_seed = explicit.clone();
+        let pooled = pool.is_some();
         tokio::spawn(async move {
+            if pooled {
+                // The instances are probed by the pool itself; nothing to discover here.
+                let _ = iris_tx.send(None);
+                return;
+            }
             let conn = match discover_iris(explicit).await {
                 IrisDiscovery::Found(c) => {
                     tracing::info!(
@@ -328,12 +356,13 @@ impl McpCommand {
             .filter(|&v| v > 0)
             .unwrap_or(2000);
         let mut iris_rx_wait = iris_rx.clone();
-        let settled = tokio::time::timeout(
-            tokio::time::Duration::from_millis(discovery_timeout_ms),
-            iris_rx_wait.wait_for(|v| v.is_some()),
-        )
-        .await
-        .is_ok();
+        let settled = pooled
+            || tokio::time::timeout(
+                tokio::time::Duration::from_millis(discovery_timeout_ms),
+                iris_rx_wait.wait_for(|v| v.is_some()),
+            )
+            .await
+            .is_ok();
         let iris = iris_rx.borrow().clone();
         if !settled {
             tracing::warn!(
@@ -368,13 +397,22 @@ impl McpCommand {
             ws_root
         };
         let config_watcher = ConfigWatcher::new(config_root.join(".iris-agentic-dev.toml"));
-        let tools = IrisTools::with_registry_and_toolset(
+        let mut tools = IrisTools::with_registry_and_toolset(
             iris,
             registry,
             toolset,
             config_watcher,
             startup_config_path,
         )?;
+        if let Some((instances, path)) = pool {
+            tracing::info!(
+                instances = instances.len(),
+                config = %path.display(),
+                "serving several IRIS instances; each call names one with server="
+            );
+            tools = tools.with_instances(instances, Some(path));
+            tools.start_instance_probes();
+        }
 
         // #110: tell the tools what a re-probe should target, and that startup discovery is
         // still in flight when it is — so a tool called during the gap says "the probe has
@@ -409,15 +447,20 @@ impl McpCommand {
 
         // FR-007: periodically sweep expired elicitation entries.
         {
-            let store = tools.elicitation_store.clone();
-            let grants = tools.kill_grants.clone();
+            // S5: each instance has its own stores; every one is swept on the same clock.
+            let stores: Vec<_> = std::iter::once(tools.clone())
+                .chain(tools.instance_views().into_iter().map(|(_, v)| v))
+                .map(|t| (t.elicitation_store.clone(), t.kill_grants.clone()))
+                .collect();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    store.sweep();
-                    // #532: the kill-grant store expires on the same clock and is swept by the
-                    // same task, so there is one place that decides how often this happens.
-                    grants.sweep();
+                    for (store, grants) in &stores {
+                        store.sweep();
+                        // #532: the kill-grant store expires on the same clock and is swept by
+                        // the same task, so there is one place that decides how often this happens.
+                        grants.sweep();
+                    }
                 }
             });
         }

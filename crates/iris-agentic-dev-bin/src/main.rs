@@ -25,6 +25,13 @@ struct Cli {
     /// List discovered iris-agentic-dev-* plugin commands on PATH
     #[arg(long)]
     list_plugins: bool,
+
+    /// Which IRIS instance of a multi-instance .iris-agentic-dev.toml (`mode = "operate"`, one
+    /// `[instance.<name>]` block each) `compile`, `hook` and `sync` use. Required when the file has
+    /// several; refused when it has none. The MCP server serves every instance and takes the
+    /// name on each tool call instead.
+    #[arg(long, global = true, env = "IRIS_SERVER")]
+    server: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -207,6 +214,12 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     init_tracing(cli.verbose);
+
+    // S5: the config loader reads the instance choice from IRIS_SERVER, so `--server` is handed to
+    // it there: every single-connection path then gets the same answer without its own plumbing.
+    if let Some(server) = cli.server.as_deref() {
+        std::env::set_var("IRIS_SERVER", server);
+    }
 
     if cli.list_plugins {
         cmd::plugin::list_plugins();

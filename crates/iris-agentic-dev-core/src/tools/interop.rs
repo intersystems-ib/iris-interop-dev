@@ -5897,6 +5897,7 @@ mod tests {
             probe_status: None,
             probe_reached: None,
             password_defaulted: false,
+            scm_override: None,
         }
     }
 

@@ -28,6 +28,227 @@ pub struct WorkspaceConfig {
     /// Requires IRIS_CONTAINER to be set or container= in config.
     #[serde(default)]
     pub docker_only: bool,
+    /// The source-control mode for this connection: `client`, `server` or `none` (`files` and
+    /// `ccr` accepted). Outranks IRIS_INTEROP_SCM and `.claude/iis-scm`. A key of this fork that
+    /// upstream iris-agentic-dev ignores, so one file still serves both servers.
+    pub source_control: Option<String>,
+    /// S5: `"operate"` puts the `[instance.<name>]` blocks below in charge, as in upstream
+    /// iris-agentic-dev. Absent or `"develop"`: the flat keys above describe the one connection.
+    pub mode: Option<String>,
+    /// S5: one block per IRIS instance, by name, read only under `mode = "operate"`. A BTreeMap so
+    /// every listing (check_config, the `server` enum, error messages) comes out in one order.
+    #[serde(default)]
+    pub instance: std::collections::BTreeMap<String, InstanceConfig>,
+}
+
+/// S5: one `[instance.<name>]` block. The connection keys of the flat form, spelled as upstream
+/// spells them (`port` and `web-port`, `web-prefix` accepted), plus this fork's `source_control`.
+/// Keys upstream also reads here (`role`, `memory_home`, ...) are ignored.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct InstanceConfig {
+    pub host: Option<String>,
+    #[serde(alias = "port", alias = "web-port")]
+    pub web_port: Option<u16>,
+    #[serde(alias = "web-prefix")]
+    pub web_prefix: Option<String>,
+    pub scheme: Option<String>,
+    pub namespace: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// Refused in an instance block: the docker exec fallback reads one process-wide
+    /// `IRIS_CONTAINER`, so with two instances it could run a command in the wrong one.
+    pub container: Option<String>,
+    #[serde(default)]
+    pub docker_only: bool,
+    pub source_control: Option<String>,
+}
+
+/// `IRIS_PASSWORD_LAB_1` for instance `lab-1`: the prefix, `_`, and the name upper-cased with every
+/// character that cannot appear in an environment variable name turned into `_`.
+pub fn instance_env_var(prefix: &str, name: &str) -> String {
+    let suffix: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{prefix}_{suffix}")
+}
+
+/// Whether `cfg` is a multi-instance file (`mode = "operate"`). An unknown `mode` and instance
+/// blocks without `mode = "operate"` are refused rather than ignored: either way the file would
+/// connect somewhere its author did not write down.
+pub fn is_operate(cfg: &WorkspaceConfig) -> Result<bool, String> {
+    match cfg.mode.as_deref().map(str::trim) {
+        Some("operate") => {
+            if cfg.instance.is_empty() {
+                return Err(
+                    "mode = \"operate\" but no [instance.<name>] block: add one block per IRIS \
+                     instance, or remove the mode line"
+                        .to_string(),
+                );
+            }
+            Ok(true)
+        }
+        None | Some("develop") => {
+            if !cfg.instance.is_empty() {
+                return Err(format!(
+                    "[instance.*] blocks ({}) without mode = \"operate\": they would be ignored. Add \
+                     mode = \"operate\" at the top of the file, or remove the blocks",
+                    instance_names(cfg)
+                ));
+            }
+            Ok(false)
+        }
+        Some(other) => Err(format!(
+            "mode = {other:?} is not a mode: use \"operate\" (several [instance.<name>] blocks) or \
+             leave it out (one connection)"
+        )),
+    }
+}
+
+/// The instance names, comma-separated, in file order (sorted).
+pub fn instance_names(cfg: &WorkspaceConfig) -> String {
+    cfg.instance.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+
+fn check_source_control(value: Option<&str>, where_: &str) -> Result<(), String> {
+    match value {
+        Some(v) => match crate::scm_mode::classify(Some(v), None) {
+            (_, None) if !v.trim().is_empty() => Ok(()),
+            _ => Err(format!(
+                "{where_}source_control = {v:?} is not a source-control mode: use \"client\", \
+                 \"server\" or \"none\""
+            )),
+        },
+        None => Ok(()),
+    }
+}
+
+/// The flat form of instance `name`: what every single-connection path (the hooks, `compile`,
+/// `sync`) reads, so none of them needs to know about instances. Credentials not in the block come
+/// from `IRIS_USERNAME_<NAME>` / `IRIS_PASSWORD_<NAME>`, then the shared `IRIS_USERNAME` /
+/// `IRIS_PASSWORD`.
+pub fn instance_as_flat(name: &str, inst: &InstanceConfig) -> Result<WorkspaceConfig, String> {
+    let valid_name = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_name {
+        return Err(format!(
+            "[instance.{name:?}]: an instance name is letters, digits, '-' and '_'"
+        ));
+    }
+    if inst.container.is_some() || inst.docker_only {
+        return Err(format!(
+            "[instance.{name}]: container and docker_only are not supported in an instance block — \
+             the docker fallback reads one IRIS_CONTAINER for the whole server, so with several \
+             instances it could run a command in the wrong one. Give the instance's host and web port"
+        ));
+    }
+    if inst.host.as_deref().is_none_or(|h| h.trim().is_empty()) {
+        return Err(format!(
+            "[instance.{name}] has no host: every instance is reached over HTTP, so it needs host \
+             (and web_port unless it is 52773)"
+        ));
+    }
+    check_source_control(
+        inst.source_control.as_deref(),
+        &format!("[instance.{name}] "),
+    )?;
+    let var = |prefix: &str| std::env::var(instance_env_var(prefix, name)).ok();
+    let password = inst.password.clone().or_else(|| var("IRIS_PASSWORD"));
+    if password.is_none() && std::env::var_os("IRIS_PASSWORD").is_none() {
+        return Err(format!(
+            "[instance.{name}] has no password: set {} (or IRIS_PASSWORD, shared by every instance) \
+             where the server or hook runs",
+            instance_env_var("IRIS_PASSWORD", name)
+        ));
+    }
+    Ok(WorkspaceConfig {
+        host: inst.host.clone(),
+        web_port: inst.web_port,
+        web_prefix: inst.web_prefix.clone(),
+        scheme: inst.scheme.clone(),
+        namespace: inst.namespace.clone(),
+        username: inst.username.clone().or_else(|| var("IRIS_USERNAME")),
+        password,
+        source_control: inst.source_control.clone(),
+        ..WorkspaceConfig::default()
+    })
+}
+
+/// The one connection a single-connection path uses. A flat file is returned as it is. A
+/// multi-instance file gives the instance `server` names, or its only instance; with several and
+/// no name it is refused, never mapped to a default. `server` set for a flat file is refused too:
+/// a name nothing defines is a mistake, not a request to ignore it.
+pub fn single_connection(
+    cfg: WorkspaceConfig,
+    server: Option<&str>,
+) -> Result<WorkspaceConfig, String> {
+    let server = server.map(str::trim).filter(|s| !s.is_empty());
+    if !is_operate(&cfg)? {
+        check_source_control(cfg.source_control.as_deref(), "")?;
+        return match server {
+            Some(s) => Err(format!(
+                "server {s:?} was asked for (--server or IRIS_SERVER), but this file describes one \
+                 connection and no [instance.<name>] blocks: leave the server out"
+            )),
+            None => Ok(cfg),
+        };
+    }
+    let name = match server {
+        Some(s) => s.to_string(),
+        None if cfg.instance.len() == 1 => cfg.instance.keys().next().cloned().unwrap_or_default(),
+        None => {
+            return Err(format!(
+                "this file has several IRIS instances ({}): name one with --server <name> or \
+                 IRIS_SERVER",
+                instance_names(&cfg)
+            ))
+        }
+    };
+    match cfg.instance.get(&name) {
+        Some(inst) => instance_as_flat(&name, inst),
+        None => Err(format!(
+            "no instance named {name:?} in this file; its instances are: {}",
+            instance_names(&cfg)
+        )),
+    }
+}
+
+/// The instances of a multi-instance file, by name, in file order.
+pub type NamedConnections = Vec<(String, IrisConnection)>;
+
+/// S5: every instance of a multi-instance file as a connection, by name, for the MCP server's
+/// pool. `Ok(None)` for a flat file or no file. Any bad instance refuses the whole file, as a bad
+/// flat file does (#312): serving the others would hide the one the user meant.
+pub fn load_instances(
+    workspace_path: Option<&str>,
+) -> Result<Option<(NamedConnections, PathBuf)>, UnusableConfig> {
+    let Some((cfg, path)) = read_config_file(workspace_path)? else {
+        return Ok(None);
+    };
+    let bad = |detail: String| UnusableConfig {
+        path: path.clone(),
+        problem: ConfigProblem::Instances,
+        detail,
+    };
+    if !is_operate(&cfg).map_err(bad)? {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for (name, inst) in &cfg.instance {
+        let flat = instance_as_flat(name, inst).map_err(bad)?;
+        let conn = workspace_config_to_connection(&flat, "USER")
+            .ok_or_else(|| bad(format!("[instance.{name}] does not describe a connection")))?;
+        out.push((name.clone(), conn));
+    }
+    Ok(Some((out, path)))
 }
 
 /// Which way a config file that EXISTS turned out to be unusable.
@@ -45,6 +266,9 @@ pub enum ConfigProblem {
     /// unset. #584: this used to connect with `SYS`, a credential nobody wrote down — #189 removed
     /// the same fallback from the VS Code reader.
     MissingPassword,
+    /// S5: the `[instance.<name>]` blocks cannot be used — a bad block, an unknown name, or several
+    /// instances and none chosen.
+    Instances,
 }
 
 /// A config file exists at `path` and cannot be used.
@@ -71,6 +295,13 @@ impl UnusableConfig {
         let what = match self.problem {
             ConfigProblem::Unreadable => "could not be read",
             ConfigProblem::Unparseable => "is not valid TOML",
+            ConfigProblem::Instances => {
+                return format!(
+                    "{}: {} — refusing to continue.",
+                    self.path.display(),
+                    self.detail
+                )
+            }
             ConfigProblem::MissingPassword => {
                 return format!(
                     "{} names an IRIS instance but no password — refusing to continue: {}\n\n\
@@ -177,7 +408,39 @@ pub fn located_config_root(workspace_path: Option<&str>) -> Option<PathBuf> {
 
 /// Like [`load_workspace_config`] but also returns the path of the file that was loaded,
 /// so callers can record it in `ConnectionState` at startup (issue #21, upstream #82).
+///
+/// S5: a multi-instance file comes back as the flat form of ONE instance — the one IRIS_SERVER
+/// names (the CLI's `--server` sets it), or the only one — so every single-connection caller works
+/// unchanged and none can fall through to the environment because it did not know about
+/// instances. Several instances and no name is an error here, not a default.
 pub fn load_workspace_config_with_path(
+    workspace_path: Option<&str>,
+) -> Result<Option<(WorkspaceConfig, std::path::PathBuf)>, UnusableConfig> {
+    let Some((cfg, config_path)) = read_config_file(workspace_path)? else {
+        return Ok(None);
+    };
+    let cfg =
+        single_connection(cfg, std::env::var("IRIS_SERVER").ok().as_deref()).map_err(|detail| {
+            UnusableConfig {
+                path: config_path.clone(),
+                problem: ConfigProblem::Instances,
+                detail,
+            }
+        })?;
+    // #584: checked here, in the one loader every path goes through — startup, hot-reload, the
+    // hook, `compile` and `check_config` — so none of them can connect with a password nobody gave.
+    if let Some(detail) = missing_password(&cfg, std::env::var("IRIS_PASSWORD").ok().as_deref()) {
+        return Err(UnusableConfig {
+            path: config_path,
+            problem: ConfigProblem::MissingPassword,
+            detail,
+        });
+    }
+    Ok(Some((cfg, config_path)))
+}
+
+/// The file as written: found, read and parsed, nothing chosen or checked yet.
+fn read_config_file(
     workspace_path: Option<&str>,
 ) -> Result<Option<(WorkspaceConfig, std::path::PathBuf)>, UnusableConfig> {
     let root = workspace_root(workspace_path);
@@ -204,15 +467,6 @@ pub fn load_workspace_config_with_path(
         problem: ConfigProblem::Unparseable,
         detail: e.to_string(),
     })?;
-    // #584: checked here, in the one loader every path goes through — startup, hot-reload, the
-    // hook, `compile` and `check_config` — so none of them can connect with a password nobody gave.
-    if let Some(detail) = missing_password(&cfg, std::env::var("IRIS_PASSWORD").ok().as_deref()) {
-        return Err(UnusableConfig {
-            path: config_path,
-            problem: ConfigProblem::MissingPassword,
-            detail,
-        });
-    }
     Ok(Some((cfg, config_path)))
 }
 
@@ -473,6 +727,20 @@ pub fn workspace_config_to_connection(
     cfg: &WorkspaceConfig,
     namespace_default: &str,
 ) -> Option<IrisConnection> {
+    let mut conn = flat_config_to_connection(cfg, namespace_default)?;
+    // S5: the file's own source-control mode travels with the connection. The loaders have
+    // already refused a value that is not a mode.
+    conn.scm_override = cfg
+        .source_control
+        .as_deref()
+        .map(|v| crate::scm_mode::classify(Some(v), None).0);
+    Some(conn)
+}
+
+fn flat_config_to_connection(
+    cfg: &WorkspaceConfig,
+    namespace_default: &str,
+) -> Option<IrisConnection> {
     // host + web_port → explicit HTTP/HTTPS connection (highest priority, no docker needed)
     if let Some(ref host) = cfg.host {
         let port = cfg.web_port.unwrap_or(52773);
@@ -698,6 +966,218 @@ mod tests {
         assert!(parsed.get("host").is_none(), "no smuggled key: {text}");
         let plain = generate_toml_content("iris", "USER");
         assert!(plain.contains("namespace = \"USER\""), "{plain}");
+    }
+
+    // ── S5: [instance.<name>] blocks ──────────────────────────────────────────
+
+    fn parse(toml_text: &str) -> WorkspaceConfig {
+        toml::from_str(toml_text).expect("test toml parses")
+    }
+
+    const TWO: &str = "mode = \"operate\"\n\
+        [instance.a]\nhost = \"ha\"\nport = 1001\nnamespace = \"NA\"\npassword = \"pa\"\n\
+        [instance.b]\nhost = \"hb\"\nweb-port = 1002\nnamespace = \"NB\"\npassword = \"pb\"\nsource_control = \"ccr\"\n";
+
+    #[test]
+    fn an_instance_variable_name_is_upper_case_with_underscores() {
+        assert_eq!(
+            instance_env_var("IRIS_PASSWORD", "lab-1.x"),
+            "IRIS_PASSWORD_LAB_1_X"
+        );
+        assert_eq!(
+            instance_env_var("IRIS_USERNAME", "his"),
+            "IRIS_USERNAME_HIS"
+        );
+    }
+
+    /// Several instances: the named one, or a refusal. Never the first one, never a default.
+    #[test]
+    fn a_single_connection_is_the_named_instance_or_a_refusal() {
+        let b = single_connection(parse(TWO), Some("b")).expect("b is an instance");
+        assert_eq!(b.host.as_deref(), Some("hb"));
+        assert_eq!(b.web_port, Some(1002), "upstream's web-port spelling");
+        assert_eq!(b.namespace.as_deref(), Some("NB"));
+        assert_eq!(b.source_control.as_deref(), Some("ccr"));
+        let a = single_connection(parse(TWO), Some(" a ")).expect("a, trimmed");
+        assert_eq!(a.host.as_deref(), Some("ha"));
+        assert_eq!(a.web_port, Some(1001), "upstream's port spelling");
+
+        let none = single_connection(parse(TWO), None).unwrap_err();
+        assert!(none.contains("a, b") && none.contains("--server"), "{none}");
+        let blank = single_connection(parse(TWO), Some("  ")).unwrap_err();
+        assert!(
+            blank.contains("--server"),
+            "a blank name is no name: {blank}"
+        );
+        let unknown = single_connection(parse(TWO), Some("c")).unwrap_err();
+        assert!(
+            unknown.contains("no instance named \"c\"") && unknown.contains("a, b"),
+            "{unknown}"
+        );
+
+        let one = parse("mode = \"operate\"\n[instance.only]\nhost = \"h\"\npassword = \"p\"\n");
+        assert_eq!(
+            single_connection(one, None).unwrap().host.as_deref(),
+            Some("h")
+        );
+    }
+
+    #[test]
+    fn a_flat_file_is_one_connection_and_refuses_a_name() {
+        let flat = parse("host = \"h\"\nnamespace = \"N\"\n");
+        assert_eq!(
+            single_connection(flat.clone(), None)
+                .unwrap()
+                .host
+                .as_deref(),
+            Some("h")
+        );
+        let err = single_connection(flat, Some("a")).unwrap_err();
+        assert!(err.contains("leave the server out"), "{err}");
+        let typo = parse("host = \"h\"\nsource_control = \"svn\"\n");
+        assert!(single_connection(typo, None)
+            .unwrap_err()
+            .contains("not a source-control mode"));
+    }
+
+    #[test]
+    fn a_mode_and_blocks_that_disagree_are_refused() {
+        assert!(is_operate(&parse("[instance.a]\nhost = \"h\"\n"))
+            .unwrap_err()
+            .contains("without mode"));
+        assert!(is_operate(&parse("mode = \"operate\"\n"))
+            .unwrap_err()
+            .contains("no [instance"));
+        assert!(is_operate(&parse("mode = \"fleet\"\n"))
+            .unwrap_err()
+            .contains("not a mode"));
+        assert_eq!(
+            is_operate(&parse("mode = \"develop\"\nhost = \"h\"\n")),
+            Ok(false)
+        );
+        assert_eq!(is_operate(&parse(TWO)), Ok(true));
+    }
+
+    #[test]
+    fn an_instance_block_must_be_reachable_over_http() {
+        let inst = |t: &str| {
+            parse(&format!("mode = \"operate\"\n[instance.a]\n{t}\n")).instance["a"].clone()
+        };
+        let err = |name: &str, t: &str| instance_as_flat(name, &inst(t)).unwrap_err();
+        assert!(
+            err("a", "host = \"h\"\npassword = \"p\"\ncontainer = \"iris\"").contains("container")
+        );
+        assert!(
+            err("a", "host = \"h\"\npassword = \"p\"\ndocker_only = true").contains("docker_only")
+        );
+        assert!(err("a", "namespace = \"N\"\npassword = \"p\"").contains("no host"));
+        assert!(err("a", "host = \"\"\npassword = \"p\"").contains("no host"));
+        assert!(err(
+            "a",
+            "host = \"h\"\npassword = \"p\"\nsource_control = \"git\""
+        )
+        .contains("not a source-control mode"));
+        assert!(err("a b", "host = \"h\"\npassword = \"p\"").contains("letters, digits"));
+        // Control: the same block without the bad key is accepted.
+        assert!(instance_as_flat("a", &inst("host = \"h\"\npassword = \"p\"")).is_ok());
+    }
+
+    /// Credentials not in the block: the instance's own variables, then the shared ones; with
+    /// neither, the instance is refused and the message names the variable to set.
+    #[test]
+    fn instance_credentials_come_from_its_own_variables_first() {
+        let name = "s5credtest";
+        let pass_var = instance_env_var("IRIS_PASSWORD", name);
+        let user_var = instance_env_var("IRIS_USERNAME", name);
+        let saved: Vec<(&str, Option<String>)> = ["IRIS_PASSWORD", "IRIS_USERNAME"]
+            .into_iter()
+            .map(|v| (v, std::env::var(v).ok()))
+            .collect();
+        let inst = parse(&format!(
+            "mode = \"operate\"\n[instance.{name}]\nhost = \"h\"\n"
+        ))
+        .instance[name]
+            .clone();
+
+        std::env::remove_var("IRIS_PASSWORD");
+        std::env::remove_var(&pass_var);
+        let err = instance_as_flat(name, &inst).unwrap_err();
+        assert!(
+            err.contains(&pass_var) && err.contains("IRIS_PASSWORD"),
+            "{err}"
+        );
+
+        std::env::set_var("IRIS_PASSWORD", "shared");
+        let flat = instance_as_flat(name, &inst).unwrap();
+        assert_eq!(
+            flat.password, None,
+            "the shared password is applied downstream, as for a flat file"
+        );
+
+        std::env::set_var(&pass_var, "own");
+        std::env::set_var(&user_var, "ownuser");
+        let flat = instance_as_flat(name, &inst).unwrap();
+        assert_eq!(flat.password.as_deref(), Some("own"));
+        assert_eq!(flat.username.as_deref(), Some("ownuser"));
+        let conn = workspace_config_to_connection(&flat, "USER").unwrap();
+        assert_eq!(
+            conn.password, "own",
+            "the instance's own password outranks IRIS_PASSWORD"
+        );
+
+        std::env::remove_var(&pass_var);
+        std::env::remove_var(&user_var);
+        for (v, old) in saved {
+            match old {
+                Some(x) => std::env::set_var(v, x),
+                None => std::env::remove_var(v),
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_carries_its_own_source_control_mode() {
+        let b = single_connection(parse(TWO), Some("b")).unwrap();
+        let conn = workspace_config_to_connection(&b, "USER").unwrap();
+        assert_eq!(
+            conn.scm_override,
+            Some(crate::scm_mode::ScmMode::Server),
+            "ccr is server"
+        );
+        let a = single_connection(parse(TWO), Some("a")).unwrap();
+        let conn = workspace_config_to_connection(&a, "USER").unwrap();
+        assert_eq!(
+            conn.scm_override, None,
+            "no key: the process-wide setting decides"
+        );
+    }
+
+    /// Every single-connection path (hook, compile, sync, hot-reload) reads through this loader:
+    /// with several instances it takes the one IRIS_SERVER names, and refuses without one.
+    #[test]
+    fn the_loader_takes_the_instance_iris_server_names() {
+        let saved = std::env::var("IRIS_SERVER").ok();
+        load_in(Some(TWO), |root| {
+            std::env::remove_var("IRIS_SERVER");
+            let err = load_workspace_config(Some(root)).unwrap_err();
+            assert_eq!(err.problem, ConfigProblem::Instances, "{err}");
+            assert!(err.message().contains("a, b"), "{}", err.message());
+            std::env::set_var("IRIS_SERVER", "b");
+            let cfg = load_workspace_config(Some(root)).unwrap().unwrap();
+            assert_eq!(cfg.host.as_deref(), Some("hb"));
+            let listed = load_instances(Some(root)).unwrap().unwrap().0;
+            let names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                names,
+                ["a", "b"],
+                "the pool ignores IRIS_SERVER and serves every instance"
+            );
+            assert_eq!(listed[1].1.namespace, "NB");
+        });
+        match saved {
+            Some(v) => std::env::set_var("IRIS_SERVER", v),
+            None => std::env::remove_var("IRIS_SERVER"),
+        }
     }
 
     // ── #312: absent / unreadable / unparseable are three different answers ───

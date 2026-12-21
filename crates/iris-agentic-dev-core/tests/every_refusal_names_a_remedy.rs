@@ -201,6 +201,8 @@ const REMEDIES: &[(&str, &str)] = &[
     ("SCM_UNAVAILABLE", "no source-control provider answered; this means UNKNOWN, not 'not under source control' — check the provider is configured before treating the document as free"),
     ("SCOPE_REQUIRED", "the pattern would select on its tail alone, which is the whole namespace; qualify it with at least one package level and retry"),
     ("SCRATCH_WRITE_BLOCKED", "this tool reads, but answers by writing a temporary class, and strict read-only refuses that; set IRIS_SOFT_READ_ONLY instead if a scratch class is acceptable — it still refuses every declared mutation"),
+    ("SERVER_NOT_FOUND", "nothing ran: no IRIS instance has that name. Pass one of the names in the refusal's servers list (check_config lists them); on a server with one connection and no instances, leave server out"),
+    ("SERVER_REQUIRED", "nothing ran: this server reaches several IRIS instances and the call did not say which. Repeat the call with server=<name>, one of the names in the refusal's servers list"),
     ("SEARCH_PROP_NOT_FOUND", "that property is not registered on the Search Table extent; the payload lists the ones that are — use one of those"),
     ("SEARCH_TABLE_NOT_FOUND", "the search-table class is not registered or not compiled here; compile it, or drop the search_table filter — do not read this as no matches"),
     ("SEARCH_TIMEOUT", "the asynchronous search did not finish in its window, so nothing can be concluded about matches; narrow the document scope or the pattern and run it again"),
