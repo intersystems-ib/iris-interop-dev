@@ -487,7 +487,9 @@ the IRIS version each copy came from:
 - `iris-interop-dev sync --sync-store P --dir src [--match GLOB] [--exclude GLOB] [--check]`
   writes a copy of each source document that has none, and refreshes a copy whose IRIS version
   moved. A copy that differs from IRIS (edits that never reached it) gets IRIS's version, and its
-  text goes to `iris-legacy-conflicts/yours/` beside the store. It deletes nothing, and leaves out `%` documents,
+  text goes to `iris-dev-conflicts/yours/` beside the store (the folder is named after the store's
+  file: `iris-dev-sync[.<instance>].json` → `iris-dev-conflicts/`, `iris-legacy-sync.json` →
+  `iris-legacy-conflicts/`). It deletes nothing, and leaves out `%` documents,
   generated ones and the InterSystems libraries an interop or health namespace maps in (`Ens*`,
   `HS.*`, …; `--include-libraries` keeps them).
 - `hook pre-edit --sync-store P` (a `PreToolUse` hook) makes an edit start from IRIS's version: a
@@ -495,11 +497,11 @@ the IRIS version each copy came from:
   Local edits that never reached IRIS are set aside the same way as on a sync.
 - `hook post-edit --sync-store P --truth iris|files` saves checked against the recorded version.
   With `--truth iris`, when IRIS changed in the meantime the file gets IRIS's version and the edit
-  goes to `iris-legacy-conflicts/yours/`, to be re-applied: nobody's change is lost, and nothing
+  goes to `iris-dev-conflicts/yours/`, to be re-applied: nobody's change is lost, and nothing
   unmerged can be saved over a colleague's. The file also gets back what a hook changed on save.
   With `--truth files` (git on the client, on a shared instance), the first upload of a file
   overwrites and each later one is checked: a conflict keeps the edit in the file and puts IRIS's
-  version in `iris-legacy-conflicts/`. Saving again is the decision to overwrite it.
+  version in `iris-dev-conflicts/`. Saving again is the decision to overwrite it.
 
 ---
 

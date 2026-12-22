@@ -117,18 +117,18 @@ impl SyncStore {
         self.data.docs.iter()
     }
 
-    /// Where the server's copy of a document goes when both sides changed: beside the store, under
-    /// `iris-legacy-conflicts/`, named after the document.
+    /// Where the server's copy of a document goes when both sides changed: beside the store, in the
+    /// folder [`conflicts_dir_name`] names after it, named after the document.
     pub fn conflict_path(&self, doc: &str) -> PathBuf {
         self.path
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join("iris-legacy-conflicts")
+            .join(conflicts_dir_name(&self.path))
             .join(doc)
     }
 
     /// Where local edits go when IRIS's version replaced them in the file (IRIS as the truth):
-    /// `<store dir>/iris-legacy-conflicts/yours/<doc>`.
+    /// `<store dir>/<conflicts folder>/yours/<doc>`.
     pub fn set_aside_path(&self, doc: &str) -> PathBuf {
         self.conflict_path("yours").join(doc)
     }
@@ -141,6 +141,23 @@ impl SyncStore {
     /// Write local edits of `doc` to its [`Self::set_aside_path`].
     pub fn write_set_aside(&self, doc: &str, text: &str) -> Result<PathBuf, String> {
         write_beside(self.set_aside_path(doc), text)
+    }
+}
+
+/// The conflicts folder that goes with a sync store, named after the store's file so that each
+/// plugin's hooks and docs find it where they say: `iris-dev-sync.json` and every instance's
+/// `iris-dev-sync.<instance>.json` share `iris-dev-conflicts`, and `iris-legacy-sync.json` keeps
+/// `iris-legacy-conflicts`. Any other name `<stem>[.<more>].json` gets `<stem>-conflicts`.
+pub fn conflicts_dir_name(store: &Path) -> String {
+    let file = store
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file.split('.').next().unwrap_or_default();
+    match stem.strip_suffix("-sync") {
+        Some(base) if !base.is_empty() => format!("{base}-conflicts"),
+        _ if !stem.is_empty() => format!("{stem}-conflicts"),
+        _ => "iris-dev-conflicts".to_string(),
     }
 }
 
@@ -1074,14 +1091,36 @@ mod tests {
     #[test]
     fn a_conflict_copy_goes_beside_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let s = SyncStore::load(&dir.path().join(".claude/s.json"), "h", "N").unwrap();
+        let s = SyncStore::load(&dir.path().join(".claude/iris-dev-sync.json"), "h", "N").unwrap();
         let p = s.write_conflict_copy("A.mac", "ROUTINE A\n").unwrap();
         assert!(
-            p.ends_with(".claude/iris-legacy-conflicts/A.mac"),
+            p.ends_with(".claude/iris-dev-conflicts/A.mac"),
             "{}",
             p.display()
         );
         assert_eq!(std::fs::read_to_string(p).unwrap(), "ROUTINE A\n");
+        let y = s.write_set_aside("A.mac", "mine\n").unwrap();
+        assert!(
+            y.ends_with(".claude/iris-dev-conflicts/yours/A.mac"),
+            "{}",
+            y.display()
+        );
+    }
+
+    /// The folder each plugin's hooks and docs name (iris-dev's CLAUDE.md block and .gitignore say
+    /// `.claude/iris-dev-conflicts/`; a campaign run found the copies under iris-legacy-conflicts).
+    #[test]
+    fn the_conflicts_folder_is_named_after_the_store() {
+        for (store, want) in [
+            ("iris-dev-sync.json", "iris-dev-conflicts"),
+            ("iris-dev-sync.oms.json", "iris-dev-conflicts"),
+            ("iris-dev-sync.int.json", "iris-dev-conflicts"),
+            ("iris-legacy-sync.json", "iris-legacy-conflicts"),
+            ("s.json", "s-conflicts"),
+        ] {
+            let got = conflicts_dir_name(Path::new(".claude").join(store).as_path());
+            assert_eq!(got, want, "{store}");
+        }
     }
 
     // ── against a mock Atelier ───────────────────────────────────────────────────────────────
