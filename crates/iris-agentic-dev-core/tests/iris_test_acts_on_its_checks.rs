@@ -62,7 +62,7 @@ fn suite_call(p: u16) -> serde_json::Value {
 async fn a_refused_pre_run_check_starts_nothing() {
     let cases = [
         (
-            r#"iid:{"mode":"","classes_known":true,"productions":[{"test_class":"Wf576.Tests.Slow","production":"P","class_exists":true,"testing_enabled":true,"service":"absent"}]}"#,
+            r#"iid:{"mode":"","classes_known":true,"productions":[{"test_class":"Wf576.Tests.Slow","production":"P","class_exists":true,"testing_enabled":true,"service":"disabled"}]}"#,
             "TESTING_SERVICE_MISSING",
         ),
         (
