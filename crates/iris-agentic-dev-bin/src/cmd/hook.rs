@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use iris_agentic_dev_core::hook::{
     compile_only, decide_hook_path, is_objectscript_source, project_root_for_hook,
-    upload_compile_and_end_session, HookPathDecision, HookVerdict, ProjectRoot,
+    upload_and_compile, HookPathDecision, HookVerdict, ProjectRoot,
 };
 use iris_agentic_dev_core::iris::{
     connection::IrisConnection,
@@ -74,6 +74,10 @@ pub struct PostEditCommand {
     #[arg(long, default_value = "files", value_parser = ["files", "iris"])]
     pub truth: String,
 }
+
+/// Said when the file was given the Storage block a compile generated.
+const STORAGE_NOTE: &str = " Compiling it made IRIS generate the class's Storage block, which is \
+     part of its source: the file now has it; read the file again before editing it.";
 
 /// The sync store's path: as given when absolute, else under the project root.
 fn store_path(root: &Path, given: &str) -> std::path::PathBuf {
@@ -262,7 +266,22 @@ impl PostEditCommand {
         let mut note = String::new();
         let verdict = match self.sync_store.as_deref() {
             None => {
-                upload_compile_and_end_session(&iris, &client, &doc, &content, &self.flags).await
+                let v = upload_and_compile(&iris, &client, &doc, &content, &self.flags).await;
+                // The file is the truth and nothing is recorded, but the compile may have
+                // generated the class's Storage block, which belongs in the file.
+                if matches!(v, HookVerdict::Compiled { .. })
+                    && doc.to_ascii_lowercase().ends_with(".cls")
+                {
+                    match sync::after_compile(&iris, &client, &doc, &source_path, None).await {
+                        Ok(a) if a.rewritten => note.push_str(STORAGE_NOTE),
+                        Ok(_) => {}
+                        Err(e) => note.push_str(&format!(
+                            " After the compile, {e}: the file may lack the class's Storage block."
+                        )),
+                    }
+                }
+                iris.end_session(&client).await;
+                v
             }
             Some(given) => {
                 // The source-control modes: a checked save, never a blind overwrite.
@@ -307,6 +326,49 @@ impl PostEditCommand {
                             );
                         }
                         let v = compile_only(&iris, &client, &doc, &self.flags).await;
+                        // The record made at the save is of the version BEFORE the compile, which
+                        // may have changed the class (its Storage block): record what IRIS holds
+                        // now, or the next save of the class is refused as a conflict.
+                        if matches!(v, HookVerdict::Compiled { .. }) {
+                            match sync::after_compile(
+                                &iris,
+                                &client,
+                                &doc,
+                                &source_path,
+                                Some(truth),
+                            )
+                            .await
+                            {
+                                Ok(a) => {
+                                    if a.rewritten {
+                                        note.push_str(if truth == Truth::Iris {
+                                            " IRIS's compiled version differs from the file (a \
+                                             generated Storage block): the file now holds IRIS's \
+                                             version; read it before editing again."
+                                        } else {
+                                            STORAGE_NOTE
+                                        });
+                                    }
+                                    store.set(
+                                        &doc,
+                                        sync::DocRecord {
+                                            ts: Some(a.remote.ts),
+                                            sha256: sync::text_sha(&a.text),
+                                            path: rel.clone(),
+                                        },
+                                    );
+                                    if let Err(e) = store.save() {
+                                        note.push_str(&format!(
+                                            " The sync store was not updated after the compile ({e})."
+                                        ));
+                                    }
+                                }
+                                Err(e) => note.push_str(&format!(
+                                    " After the compile, {e}: the next save of this document may \
+                                     be refused as a conflict that is not one."
+                                )),
+                            }
+                        }
                         iris.end_session(&client).await;
                         v
                     }

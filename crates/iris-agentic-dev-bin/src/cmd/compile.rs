@@ -6,6 +6,7 @@ use iris_agentic_dev_core::iris::{
     discovery::{discover_iris, IrisDiscovery},
 };
 use iris_agentic_dev_core::tools::doc::{doc_name_from_source, SourceDocName};
+use iris_agentic_dev_core::tools::interop::resolve_namespace;
 use iris_agentic_dev_core::tools::wildcard;
 
 #[derive(Args)]
@@ -24,11 +25,20 @@ pub struct CompileCommand {
     /// URL scheme: http or https
     #[arg(long, env = "IRIS_SCHEME", default_value = "http")]
     pub scheme: String,
-    #[arg(long, env = "IRIS_NAMESPACE", default_value = "USER")]
-    pub namespace: String,
+    /// Compile into this namespace instead of the one the resolved connection carries.
+    ///
+    /// NO `default_value` and NO `env`, for the reason `hook post-edit` gives (#540): clap cannot
+    /// tell an explicit `--namespace USER` from its default, so with one this command could never
+    /// defer to a `.iris-agentic-dev.toml` naming another namespace. It uploaded into `USER` on a
+    /// connection the file had pointed at `LEGACY` — measured on a Windows instance, where seven
+    /// classes landed in the wrong namespace. `IRIS_NAMESPACE` still works: connection resolution
+    /// reads it, ranked below the file as everywhere else.
+    #[arg(long)]
+    pub namespace: Option<String>,
     #[arg(long, env = "IRIS_USERNAME")]
     pub username: Option<String>,
-    #[arg(long, env = "IRIS_PASSWORD")]
+    /// `hide_env_values`: without it `compile --help` prints `[env: IRIS_PASSWORD=<the password>]`.
+    #[arg(long, env = "IRIS_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
     #[arg(long, default_value = "cuk")]
     pub flags: String,
@@ -58,9 +68,14 @@ impl CompileCommand {
                         self.password.as_deref(),
                     )
                     .map_err(anyhow::Error::msg)?;
+                let namespace = self
+                    .namespace
+                    .clone()
+                    .or_else(|| std::env::var("IRIS_NAMESPACE").ok())
+                    .unwrap_or_else(|| "USER".to_string());
                 Some(IrisConnection::new(
                     base_url,
-                    &self.namespace,
+                    &namespace,
                     username,
                     &password,
                     DiscoverySource::ExplicitFlag,
@@ -77,11 +92,11 @@ impl CompileCommand {
         let explicit = iris_agentic_dev_core::iris::workspace_config::apply_workspace_config(
             explicit,
             ws_path.as_deref(),
-            &self.namespace,
+            self.namespace.as_deref().unwrap_or("USER"),
         )
         .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
 
-        let iris = match discover_iris(explicit).await {
+        let mut iris = match discover_iris(explicit).await {
             IrisDiscovery::Found(c) => c,
             IrisDiscovery::NotFound => {
                 anyhow::bail!(
@@ -94,8 +109,41 @@ impl CompileCommand {
             }
         };
 
+        // #540, the same fix the hook got: ONE reader for the namespace. An explicit
+        // `--namespace` wins, otherwise the namespace the connection settled on (the config file,
+        // then IRIS_NAMESPACE). Every request below reads `ns`, never the flag.
+        iris.namespace = resolve_namespace(self.namespace.as_deref(), Some(&iris));
+        let ns = iris.namespace.clone();
+
         let client = IrisConnection::http_client()?;
         let target = self.target.as_deref().unwrap_or(".");
+
+        // A folder is not something this command compiles: it used to reach Atelier as a document
+        // name and fail with an empty `Error []`. `.` keeps its meaning (CompileAll).
+        if target != "." && std::path::Path::new(target).is_dir() {
+            fail(
+                &self.format,
+                "IS_A_DIRECTORY",
+                &format!(
+                    "'{target}' is a folder. compile takes one source file (.cls, .mac, .int, \
+                     .inc), a document name, or a package pattern such as 'MyApp.*'. Nothing was \
+                     compiled. To load a folder, compile its files one at a time."
+                ),
+                target,
+                &ns,
+            );
+        }
+
+        // A routine FILE (.mac/.int/.inc that exists on disk) is uploaded before it is compiled,
+        // as a .cls file is. It used to be read as a document NAME: `src/rtn/OMUTL.mac` went to
+        // /action/compile untouched, IRIS reported nothing wrong, and the command printed ✓ for a
+        // routine it had never uploaded. A name that is not a file (`OMUTL.mac`) still compiles
+        // the copy IRIS holds.
+        let routine_file = !target.contains('*')
+            && [".mac", ".int", ".inc"]
+                .iter()
+                .any(|e| target.to_ascii_lowercase().ends_with(e))
+            && std::path::Path::new(target).is_file();
 
         // ── .cls file: upload via Atelier PUT then compile via /action/compile ──
         //
@@ -104,7 +152,7 @@ impl CompileCommand {
         // a filename: `reading MyApp.*.cls: No such file or directory`. The scope rule and the cap
         // could not fire on it, because the branch that applies them was never reached — a guard
         // made unreachable by a sibling condition, not by anything wrong with the guard.
-        if target.ends_with(".cls") && !target.contains('*') {
+        if (target.ends_with(".cls") && !target.contains('*')) || routine_file {
             let cls_text =
                 std::fs::read_to_string(target).with_context(|| format!("reading {}", target))?;
             // #530: ONE reader of the `Class` line, shared with `hook post-edit`. Two parsers
@@ -124,12 +172,24 @@ impl CompileCommand {
             );
             let doc_name = match doc_name_from_source(&cls_text) {
                 SourceDocName::Named(n) if n.ends_with(".cls") => n,
+                SourceDocName::Named(n) if routine_file => n,
+                _ if routine_file => fail(
+                    &self.format,
+                    "NO_ROUTINE_HEADER",
+                    &format!(
+                        "{target} has no `ROUTINE <name>` header line, so the routine it holds \
+                         cannot be named. Nothing was uploaded or compiled. Add the header as the \
+                         first line (for example `ROUTINE OMUTL`)."
+                    ),
+                    target,
+                    &ns,
+                ),
                 _ => path_derived,
             };
 
             // Upload
             let put_url = iris.versioned_ns_url(
-                &self.namespace,
+                &ns,
                 &format!("/doc/{}?ignoreConflict=1", urlencoding::encode(&doc_name)),
             );
             let lines: Vec<&str> = cls_text.lines().collect();
@@ -155,10 +215,10 @@ impl CompileCommand {
 
             // Compile via /action/compile (structured errors, line numbers)
             let compile_result = iris
-                .compile_document(&doc_name, &self.namespace, &self.flags, &client)
+                .compile_document(&doc_name, &ns, &self.flags, &client)
                 .await
                 .context("compile request failed")?;
-            let result = compile_result_to_json(&compile_result, target, &self.namespace);
+            let result = compile_result_to_json(&compile_result, target, &ns);
             output_result(&result, &self.format);
             if !compile_result.success() {
                 crate::exit(1);
@@ -181,12 +241,12 @@ impl CompileCommand {
                 self.flags
             );
             let out = iris
-                .execute_via_generator(&code, &self.namespace, &client)
+                .execute_via_generator(&code, &ns, &client)
                 .await
                 .context("CompileAll failed")?;
             let out = out.trim();
             if out.ends_with("OK") || out == "OK" {
-                let result = serde_json::json!({"success": true, "target": ".", "namespace": self.namespace});
+                let result = serde_json::json!({"success": true, "target": ".", "namespace": ns});
                 output_result(&result, &self.format);
             } else {
                 let result = serde_json::json!({"success": false, "error_code": "IRIS_COMPILE_FAILED", "error": out, "target": "."});
@@ -201,9 +261,7 @@ impl CompileCommand {
             // NOTHING came back with `errors: []` and "Compilation finished successfully", i.e.
             // a typo'd package reported as a successful compile, exit code 0.
             let targets =
-                match wildcard::expand_compile_wildcard(&iris, &client, &self.namespace, &doc_name)
-                    .await
-                {
+                match wildcard::expand_compile_wildcard(&iris, &client, &ns, &doc_name).await {
                     Ok(wildcard::ExpandedTargets::Unqualified) => {
                         fail(
                             &self.format,
@@ -214,10 +272,10 @@ impl CompileCommand {
                              up to every class the namespace holds, compiled in one request. \
                              Qualify it with a package: 'MyApp.*', 'MyApp.Sub.*.cls', or name a \
                              single document. Nothing was compiled.",
-                            self.namespace
+                            ns
                         ),
                             target,
-                            &self.namespace,
+                            &ns,
                         );
                     }
                     Ok(wildcard::ExpandedTargets::TooBroad { matched }) => {
@@ -229,11 +287,11 @@ impl CompileCommand {
                              more than the {} one wildcard compile may queue. Nothing was \
                              compiled. Name a narrower package (add the next level: 'Pkg.Sub.*') \
                              or compile the documents one at a time.",
-                            self.namespace,
+                            ns,
                             wildcard::WILDCARD_EXPANSION_CAP
                         ),
                             target,
-                            &self.namespace,
+                            &ns,
                         );
                     }
                     Ok(wildcard::ExpandedTargets::Expanded {
@@ -253,10 +311,10 @@ impl CompileCommand {
                                  wildcard — compile one by its exact name. Hidden and generated \
                                  classes are also absent from it, and are not compiled by a \
                                  wildcard even when the pattern is passed straight to IRIS.",
-                                self.namespace
+                                ns
                             ),
                                 target,
-                                &self.namespace,
+                                &ns,
                             );
                         }
                         targets
@@ -271,19 +329,19 @@ impl CompileCommand {
                              cap and the scope rule cannot be applied without it. Compile a \
                              single document by its exact name, which needs no listing. Listing \
                              URL: {}",
-                            self.namespace, unavailable.detail, unavailable.url
+                            ns, unavailable.detail, unavailable.url
                         ),
                             target,
-                            &self.namespace,
+                            &ns,
                         );
                     }
                 };
             let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
             let compile_result = iris
-                .compile_documents(&refs, &self.namespace, &self.flags, &client)
+                .compile_documents(&refs, &ns, &self.flags, &client)
                 .await
                 .context("compile request failed")?;
-            let mut result = compile_result_to_json(&compile_result, target, &self.namespace);
+            let mut result = compile_result_to_json(&compile_result, target, &ns);
             // The count the pass-through could never report. A wildcard that compiled 1 document
             // when you expected 40 is the case this exists to make visible.
             result["expanded"] = serde_json::json!(targets.len());
@@ -294,10 +352,10 @@ impl CompileCommand {
             }
         } else {
             let compile_result = iris
-                .compile_document(&doc_name, &self.namespace, &self.flags, &client)
+                .compile_document(&doc_name, &ns, &self.flags, &client)
                 .await
                 .context("compile request failed")?;
-            let result = compile_result_to_json(&compile_result, target, &self.namespace);
+            let result = compile_result_to_json(&compile_result, target, &ns);
             output_result(&result, &self.format);
             if !compile_result.success() {
                 crate::exit(1);
@@ -360,11 +418,28 @@ fn output_result(result: &serde_json::Value, format: &str) {
             ),
             None => println!("✓ Compiled: {}", result["target"].as_str().unwrap_or("")),
         }
-    } else {
+    } else if let Some(msg) = result["error"].as_str() {
         eprintln!(
             "✗ Error [{}]: {}",
             result["error_code"].as_str().unwrap_or(""),
-            result["error"].as_str().unwrap_or("")
+            msg
         );
+    } else {
+        // A compile that IRIS failed carries `errors`, not `error`: this branch used to print
+        // `✗ Error []: ` with both slots empty, which says a failure happened and nothing else.
+        eprintln!(
+            "✗ Compile failed: {} (namespace {})",
+            result["target"].as_str().unwrap_or(""),
+            result["namespace"].as_str().unwrap_or("")
+        );
+        let errors = result["errors"].as_array().cloned().unwrap_or_default();
+        for e in &errors {
+            eprintln!("  {}", e["text"].as_str().unwrap_or(""));
+        }
+        if errors.is_empty() {
+            for line in result["console"].as_array().into_iter().flatten() {
+                eprintln!("  {}", line.as_str().unwrap_or(""));
+            }
+        }
     }
 }
