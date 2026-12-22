@@ -14,8 +14,14 @@
 //!
 //! **Before the run (#622).** `%UnitTest.TestProduction` stops whatever production is running in
 //! the namespace and starts its own, so on a LIVE (or FAILOVER) instance it is refused outright,
-//! and a production with no enabled `EnsLib.Testing.Service` or with testing off is refused before
-//! the framework's ten-second start-up wait, because every `SendTestRequest` would then fail.
+//! and a production with testing off, or with a DISABLED item named `EnsLib.Testing.Service`, is
+//! refused before the framework's ten-second start-up wait, because every `SendTestRequest` would
+//! then fail. A production with no such item is not refused: `Ens.Director` adds it, enabled, when
+//! a production with testing enabled starts (its `tAutoAdd` list, read on IRIS 2026.1), and only an
+//! item configured under that name replaces the one it adds. Measured on 2026.1 (2026-12-21): a
+//! TestProduction whose production has TestingEnabled and no service item sent its request and got
+//! the reply; the same production with testing off failed with ErrBusinessDispatchNameNotRegistered.
+//! Requiring the item had refused three agents' working tests in one campaign.
 //!
 //! The ObjectScript lives here as plain strings with `@NAME@` placeholders rather than `format!`,
 //! so that its braces need no doubling and can be read as the ObjectScript they are.
@@ -212,10 +218,9 @@ pub fn preflight_verdict(raw: &str) -> Result<Preflight, String> {
             ));
             continue;
         }
+        // No item named EnsLib.Testing.Service is fine (see the module doc): IRIS adds one.
         let cause = if e["class_exists"].as_bool() == Some(false) {
             Some("PRODUCTION_CLASS_MISSING")
-        } else if e["service"].as_str() == Some("absent") {
-            Some("SERVICE_ABSENT")
         } else if e["service"].as_str() == Some("disabled") {
             Some("SERVICE_DISABLED")
         } else if e["testing_enabled"].as_bool() == Some(false) {
@@ -229,19 +234,9 @@ pub fn preflight_verdict(raw: &str) -> Result<Preflight, String> {
                 "its PRODUCTION parameter names {production}, which is not a compiled class in \
                  this namespace"
             ),
-            "SERVICE_ABSENT" => match e["service_under_other_name"].as_str() {
-                Some(other) => format!(
-                    "production {production} has an EnsLib.Testing.Service item named '{other}', \
-                     but SendTestRequest dispatches to the item NAMED EnsLib.Testing.Service"
-                ),
-                None => format!(
-                    "production {production} has no item named EnsLib.Testing.Service, so every \
-                     SendTestRequest fails with ErrBusinessDispatchNameNotRegistered"
-                ),
-            },
             "SERVICE_DISABLED" => format!(
-                "production {production}'s EnsLib.Testing.Service item is disabled, so every \
-                 SendTestRequest fails"
+                "production {production}'s item named EnsLib.Testing.Service is disabled, and a \
+                 configured item replaces the one IRIS would add, so every SendTestRequest fails"
             ),
             _ => format!(
                 "production {production} does not have testing enabled (TestingEnabled), so \
@@ -257,10 +252,9 @@ pub fn preflight_verdict(raw: &str) -> Result<Preflight, String> {
                 "production": production,
                 "hint": format!(
                     "Fix the production class {production}, compile it, and run the test again: \
-                     the <Production> element needs TestingEnabled=\"true\", and it needs \
-                     <Item Name=\"EnsLib.Testing.Service\" ClassName=\"EnsLib.Testing.Service\" \
-                     Enabled=\"true\"/>. The test does not need the production running: the \
-                     framework starts it."
+                     the <Production> element needs TestingEnabled=\"true\". An item named \
+                     EnsLib.Testing.Service is not needed (IRIS adds it when the production \
+                     starts); if the production has one, it must be enabled, or remove it."
                 ),
             }),
         });
@@ -1097,7 +1091,6 @@ mod tests {
     #[test]
     fn each_missing_part_is_named() {
         let cases = [
-            (production("absent", true), "SERVICE_ABSENT"),
             (production("disabled", true), "SERVICE_DISABLED"),
             (production("enabled", false), "TESTING_DISABLED"),
             (
@@ -1127,33 +1120,38 @@ mod tests {
         );
     }
 
-    /// SendTestRequest dispatches by item NAME, so a service item under another name does not count —
-    /// and the message says so rather than claiming there is none.
+    /// No item named EnsLib.Testing.Service, testing on: IRIS adds the service when the production
+    /// starts, so the run goes ahead (measured on 2026.1, see the module doc). Under another name
+    /// too: IRIS adds the one it dispatches to by name.
     #[test]
-    fn a_service_under_another_name_is_named_as_such() {
-        let mut e = production("absent", true);
-        e["service_under_other_name"] = json!("TestSvc");
-        let Preflight::Refuse { message, .. } = verdict("", true, json!([e])) else {
-            panic!("not refused")
-        };
-        assert!(message.contains("'TestSvc'"), "{message}");
-        assert!(
-            message.contains("NAMED EnsLib.Testing.Service"),
-            "{message}"
-        );
+    fn no_service_item_with_testing_on_runs() {
+        for e in [production("absent", true), {
+            let mut e = production("absent", true);
+            e["service_under_other_name"] = json!("TestSvc");
+            e
+        }] {
+            let p = verdict("", true, json!([e]));
+            assert!(matches!(p, Preflight::Go { .. }), "{p:?}");
+        }
+        // Its control: the same production with testing off is refused.
+        let p = verdict("", true, json!([production("absent", false)]));
+        assert_eq!(cause_of(&p).as_deref(), Some("TESTING_DISABLED"), "{p:?}");
     }
 
-    /// The fix is in the production class, and the test does not need the production running.
+    /// The fix is in the production class, and it does not ask for an item IRIS adds itself.
     #[test]
     fn the_refusal_carries_the_fix() {
         let Preflight::Refuse { extra, .. } =
-            verdict("", true, json!([production("absent", true)]))
+            verdict("", true, json!([production("absent", false)]))
         else {
             panic!("not refused")
         };
         let hint = extra["hint"].as_str().unwrap();
-        assert!(hint.contains(r#"Name="EnsLib.Testing.Service""#), "{hint}");
         assert!(hint.contains(r#"TestingEnabled="true""#), "{hint}");
+        assert!(
+            !hint.contains(r#"<Item Name="EnsLib.Testing.Service""#),
+            "{hint}"
+        );
     }
 
     /// A production that could not be read is a check NOT made: reported, never taken as a pass or a

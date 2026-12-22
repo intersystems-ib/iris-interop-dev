@@ -320,11 +320,20 @@ async fn iris_as_the_truth_the_file_gets_irises_compiled_text() {
     let dir = project(server.address().port());
     let out = hook(
         dir.path(),
-        &["--sync-store", ".claude/iris-dev-sync.json", "--truth", "iris"],
+        &[
+            "--sync-store",
+            ".claude/iris-dev-sync.json",
+            "--truth",
+            "iris",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let file = std::fs::read_to_string(dir.path().join("src/HOSP/MSG/Req.cls")).unwrap();
-    assert_eq!(file, iris_text(STORAGE), "IRIS's text, its blank lines included");
+    assert_eq!(
+        file,
+        iris_text(STORAGE),
+        "IRIS's text, its blank lines included"
+    );
     let store = std::fs::read_to_string(dir.path().join(".claude/iris-dev-sync.json")).unwrap();
     assert!(store.contains(T_COMPILED), "{store}");
 }
