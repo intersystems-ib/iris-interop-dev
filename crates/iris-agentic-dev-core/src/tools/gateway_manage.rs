@@ -1428,6 +1428,533 @@ pub fn parse_listing(body: &serde_json::Value) -> GatewayListing {
     GatewayListing::Found { rows, truncated }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// The JGService requirement — the interop half of #343's first failure mode
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The documented requirement a JDBC Business Operation cannot work without.
+///
+/// ONE copy, shared with the `<INVALID OREF> … initAdapterJG^EnsLib.JavaGateway.Common` abort hint
+/// in `tools::mod` (#209), which is where this text was already written. It is restated nowhere:
+/// `jgservice_requirement_is_not_restated` asserts both users carry this exact string.
+///
+/// It applies to the ADAPTER path only. Measured on 2026-09-22: `$SYSTEM.SQLGateway.TestConnection`
+/// succeeded against PG_COCINA_E2E on an instance with NO production running at all, so a SQL
+/// Gateway connection needs no `EnsLib.JavaGateway.Service`. A Business Operation over that same
+/// connection still does — which is exactly why a healthy `test` must say so rather than let the
+/// caller conclude the JDBC work is done.
+pub const JGSERVICE_REQUIREMENT: &str = "Per the SQL Gateway documentation, JGService is REQUIRED \
+     for all JDBC data sources, even with a working SQL gateway connection: a business service of \
+     type EnsLib.JavaGateway.Service must be present, and the adapter needs that configuration \
+     item's exact name. Check, in this order: (1) an EnsLib.JavaGateway.Service item exists in the \
+     production, (2) the production is started, (3) the operation's JGService setting names that \
+     item exactly — set it with iris_production_item(action=set_settings, item=<BO>, \
+     settings={\"Adapter.JGService\": \"<that item name>\"}).";
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Tool surface
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+// No struct-level `///` here: schemars promotes one into the advertised inputSchema's top-level
+// description, and that is wire traffic on every tools/list. Rationale stays in `//` comments.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GatewayManageParams {
+    /// What to do. "probe": can a JDBC SQL Gateway run on this instance at all — is the Java
+    /// external language server defined, and is its Java runtime present and supported. "list":
+    /// the SQL Gateway connections defined here, with driver, class path and username (never a
+    /// password). "test": take ONE connection all the way to the external database and name which
+    /// failure mode it is if it does not get there. "create": define a new JDBC connection.
+    /// "delete": remove one.
+    // #112: the values belong in the SCHEMA, not only in the UNKNOWN_ACTION message. Naming the
+    // field without them moves the guess one level down, which cost nine of the campaign's 31
+    // parameter errors. `every_tool_advertises_the_parameters_it_reads` enforces it — and caught
+    // this one. Kept in step with [`ACTIONS`] by `the_advertised_enum_is_the_action_list`.
+    #[schemars(extend("enum" = ["probe", "list", "test", "create", "delete"]))]
+    pub action: String,
+    /// NAME of a SQL Gateway connection (for example "PG_COCINA"). Required for test, create and
+    /// delete.
+    #[serde(default)]
+    pub connection: Option<String>,
+    /// JDBC URL of the external database, for action=create — for example
+    /// "jdbc:postgresql://dbhost:5432/Cocina". IRIS treats an entry containing a colon as a JDBC
+    /// URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// JDBC driver class, for action=create — for example "org.postgresql.Driver".
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Full path to the driver jar AS IRIS SEES IT, for action=create — inside the IRIS container,
+    /// not on the client host. Separate several with the target OS's path separator. action=test
+    /// checks each entry against the filesystem, because a jar that is not there makes a connection
+    /// that works until the Java server next restarts.
+    #[serde(default)]
+    pub classpath: Option<String>,
+    /// Username the connection logs in as, for action=create.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Password for `user`, for action=create. It is stored in the IRIS gateway definition and is
+    /// never returned by any action of this tool.
+    //
+    // WHY THIS IS PLAINTEXT, and what was considered instead. Read this before "fixing" it.
+    //
+    // #214 built this family of tools so that no credential crosses the MCP boundary: iris_gateway_
+    // query takes a connection NAME precisely so the password stays where an administrator put it.
+    // `create` cannot honour that, and the maintainer relaxed the charter deliberately for this
+    // action. It is not an oversight and it is not fixable by being cleverer about the API:
+    //
+    //   * `%Library.SQLConnection` stores its own `Usr` and `pwd`. It does not read
+    //     `Ens.Config.Credentials`, so an interop credential id cannot be pointed at — verified
+    //     against the class, whose properties are `Usr`, `pwd` (`%CSP.Util.Passwd`) and `Secret`.
+    //   * `Secret` names an entry in the secure store, but creating THAT entry needs the password
+    //     too, so routing through it moves the plaintext one call earlier and removes nothing.
+    //   * There is no SQL write path to substitute a bound parameter for:
+    //     `%Library.sys_SQLConnection` is a read-only projection and the class has a numeric IDKEY,
+    //     so `create` is object access from generated ObjectScript, and the password is therefore
+    //     inside the program text.
+    //
+    // What is mitigated instead is the way OUT: see `redact_secret` and `Secret`. Do not add a
+    // credential-lookup parameter believing it removes the plaintext — it does not, and it would
+    // give a caller a reason to think the password is safe when it is in the transcript either way.
+    //
+    // KNOWN RESIDUE, stated rather than papered over. `execute_via_generator` PUTs the program as a
+    // class document, compiles it, runs it and deletes it — and that delete is best effort, so a
+    // process killed between compile and delete leaves an `IrisDevTmp.Run<id>` class on the instance
+    // whose source contains this password in clear. It is the SAME instance that is about to store
+    // the password in the gateway definition anyway, so this exposes it to no new party, but it does
+    // sit in a class document rather than in `pwd`. If that matters for a deployment, the fix is at
+    // the generator, not here: nothing this module can do about it, and pretending otherwise would
+    // be worse than the note.
+    //
+    // The redaction covers the way back to the CALLER. It does not and cannot cover the instance.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Extra JDBC driver properties, for action=create. Optional.
+    #[serde(default)]
+    pub properties: Option<String>,
+    /// Statement to run on the remote system immediately after connecting, for action=create.
+    /// Optional — an Oracle session NLS setting is the usual use.
+    #[serde(default)]
+    pub on_connect_statement: Option<String>,
+    /// Optional read-only SELECT for action=test, in the EXTERNAL database's own dialect. Once the
+    /// connection is proven, this statement is run through it — so "the gateway is broken" and
+    /// "the gateway works and the target refused this statement" come back as different answers.
+    /// Mutating statements are refused and never sent.
+    #[serde(default)]
+    pub probe_query: Option<String>,
+    /// IRIS namespace whose gateway definitions to use. OMIT this field to use the connection's
+    /// configured namespace (IRIS_NAMESPACE) — only pass a value to deliberately target a
+    /// different namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+fn server_json(server: &ServerFacts) -> serde_json::Value {
+    match server {
+        ServerFacts::NotDefined { detail } => serde_json::json!({
+            "name": JDBC_SERVER,
+            "defined": false,
+            "detail": detail,
+        }),
+        ServerFacts::Defined {
+            name,
+            port,
+            address,
+            server_classpath,
+            listening,
+            listen_detail,
+            java,
+        } => {
+            let (java_found, java_version, java_supported, java_detail) = match java {
+                JavaFacts::Found { version, supported } => {
+                    (Some(true), version.clone(), Some(*supported), String::new())
+                }
+                JavaFacts::Absent { detail } => {
+                    (Some(false), String::new(), Some(false), detail.clone())
+                }
+                JavaFacts::NotChecked => (None, String::new(), None, String::new()),
+            };
+            serde_json::json!({
+                "name": name,
+                "defined": true,
+                "port": port,
+                "address": address,
+                "server_class_path": server_classpath,
+                // Reported as a FACT, never as a verdict: measured, a server that is not listening
+                // starts on demand and the connection still succeeds.
+                "listening": listening,
+                "listening_detail": listen_detail,
+                "listening_note": "not listening is normal — this server starts on demand when a \
+                                   JDBC gateway connection is used",
+                "java_found": java_found,
+                "java_version": java_version,
+                "java_supported": java_supported,
+                "java_detail": java_detail,
+            })
+        }
+    }
+}
+
+fn connection_json(c: &ConnectionFacts) -> serde_json::Value {
+    serde_json::json!({
+        "name": c.name,
+        "driver": c.driver,
+        "url": c.url,
+        "dsn": c.dsn,
+        "user": c.user,
+        "is_jdbc": c.is_jdbc,
+        "class_path_entries": c.classpath_entries,
+        "class_path_missing": c.classpath_missing,
+        "connect_test_ok": c.test_ok,
+        "connect_test_error": c.test_error,
+        "database": c.database,
+        "driver_name": c.driver_name,
+        "driver_version": c.driver_version,
+        "probe_ok": c.probe_ok,
+        "probe_error": c.probe_error,
+        "probe_rows": c.probe_rows,
+    })
+}
+
+/// `probe` takes no connection. Is the caller passing one anyway, and what should they be told?
+///
+/// #385: the probe program deliberately reads the Java side and nothing else — that is asserted by
+/// `the_probe_program_reads_the_java_side_and_no_connection`, and it is the right design: "a probe
+/// is about the gateway, not about a target". So a `connection` argument could never affect the
+/// answer. The problem was that the answer it gave was `GATEWAY_OK`, `success: true` — exactly what
+/// a caller was hoping to hear about the connection they had just named.
+///
+/// Measured 2026-09-24 against an instance with no connections defined:
+/// `action=probe, connection="ZzNoSuchGateway"` returned `GATEWAY_OK` with no `connection` key
+/// anywhere in the reply, while `action=test` on the same name returned
+/// GATEWAY_CONNECTION_NOT_DEFINED and `action=delete` likewise. The instance-level answer was true;
+/// it answered a different question than the one asked.
+///
+/// This is the call this repo already made twice: #356 (`iris_doc(put)` refuses a `names` array
+/// instead of discarding it) and #382 (`rule_name` was discarded when no action was given).
+///
+/// Returns `None` when nothing was passed, or when what was passed is blank — a blank string names
+/// no connection, so there is nothing to refuse and nothing was discarded.
+pub fn probe_ignores_connection(connection: Option<&str>) -> Option<String> {
+    let named = connection.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!(
+        "action=probe does not take a connection: it asks whether a JDBC SQL Gateway can run on \
+         this instance at all — whether the Java external language server is defined and its Java \
+         runtime is present and supported — and never looks at any one connection. '{named}' was \
+         NOT checked, so this call was refused rather than answered about something else. Use \
+         action=test with connection='{named}' to take that connection all the way to its \
+         database, or action=list to see which names are defined here."
+    ))
+}
+
+pub async fn handle_gateway_manage(
+    iris: &crate::iris::connection::IrisConnection,
+    client: &reqwest::Client,
+    p: GatewayManageParams,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
+    let action_raw = p.action.trim().to_string();
+
+    match parse_action(&action_raw) {
+        Some(Action::Probe) => {
+            // #385: accepting a connection here and answering GATEWAY_OK told the caller the
+            // connection they named was fine, about a name this action never reads.
+            if let Some(msg) = probe_ignores_connection(p.connection.as_deref()) {
+                // The code literal stays ADJACENT to `fail_with(` deliberately. The #329 remedy
+                // gate finds codes by scanning for `fail_with("`, so a rustfmt-wrapped call is
+                // invisible to it and its REMEDIES row reads as stale (#361). Measured: 0 of the 11
+                // `fail_with(` calls in this file are visible to that scan, which is why none of
+                // the GATEWAY_* codes carry a remedy on record. If this line is ever re-wrapped the
+                // gate fails loudly naming PARAM_NOT_FOR_ACTION, which is the intended tripwire.
+                let extra = serde_json::json!({ "namespace": namespace, "action": "probe" });
+                return crate::tools::envelope::fail_with("PARAM_NOT_FOR_ACTION", &msg, extra);
+            }
+            let out = match iris
+                .execute_via_generator(&build_probe_code(), &namespace, client)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::envelope::transport_fail(
+                        "handle_gateway_manage",
+                        &e.to_string(),
+                    )
+                }
+            };
+            let facts = parse_facts(&out);
+            let diagnosis = diagnose(&facts);
+            emit(&facts, &diagnosis, &namespace, "probe")
+        }
+        Some(Action::List) => {
+            let body = match iris.query(&list_sql(), vec![], &namespace, client).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // An unreadable listing must never arrive as "this instance has none".
+                    return crate::tools::envelope::fail_with(
+                        "GATEWAY_LIST_UNAVAILABLE",
+                        &format!(
+                            "the SQL Gateway connections on this instance could not be read, so \
+                             whether any are defined is unknown — this is NOT an empty list. IRIS \
+                             reported: {e}"
+                        ),
+                        serde_json::json!({ "namespace": namespace }),
+                    );
+                }
+            };
+            match parse_listing(&body) {
+                GatewayListing::Unavailable { detail } => crate::tools::envelope::fail_with(
+                    "GATEWAY_LIST_UNAVAILABLE",
+                    &detail,
+                    serde_json::json!({ "namespace": namespace }),
+                ),
+                GatewayListing::Empty => crate::tools::envelope::ok_json(serde_json::json!({
+                    "success": true,
+                    "namespace": namespace,
+                    "action": "list",
+                    "connections": [],
+                    "count": 0,
+                    "note": "this instance has NO SQL Gateway connections defined. The query ran \
+                             and returned nothing, which is an answer rather than a failure. \
+                             Create one in the Management Portal under System Administration > \
+                             Configuration > Connectivity > SQL Gateway Connections.",
+                })),
+                GatewayListing::Found { rows, truncated } => {
+                    let mut obj = serde_json::json!({
+                        "success": true,
+                        "namespace": namespace,
+                        "action": "list",
+                        "count": rows.len(),
+                        "connections": rows,
+                        "note": "the stored password is never returned by this tool. Use \
+                                 action=test to find out whether a connection actually works.",
+                    });
+                    if truncated {
+                        obj["truncated"] = true.into();
+                        obj["note"] =
+                            format!("listed the first {LIST_LIMIT} connections; there are more.")
+                                .into();
+                    }
+                    crate::tools::envelope::ok_json(obj)
+                }
+            }
+        }
+        Some(Action::Test) => {
+            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
+            if connection.is_empty() {
+                return crate::tools::envelope::fail_with(
+                    "MISSING_PARAMS",
+                    "action=test needs 'connection' — the NAME of a SQL Gateway connection on this \
+                     instance. Nothing was run. Use action=list to see which names exist.",
+                    serde_json::json!({ "namespace": namespace }),
+                );
+            }
+            let probe_sql = p
+                .probe_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sql) = probe_sql {
+                if let Err(keyword) = crate::tools::gateway::validate_gateway_sql(sql) {
+                    return crate::tools::envelope::fail_with(
+                        "SQL_NOT_READ_ONLY",
+                        &crate::tools::gateway::rejected_sql_message(&keyword),
+                        serde_json::json!({
+                            "connection": connection,
+                            "namespace": namespace,
+                            "rejected": keyword,
+                        }),
+                    );
+                }
+            }
+            let out = match iris
+                .execute_via_generator(&build_test_code(&connection, probe_sql), &namespace, client)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::envelope::transport_fail(
+                        "handle_gateway_manage",
+                        &e.to_string(),
+                    )
+                }
+            };
+            let facts = parse_facts(&out);
+            let diagnosis = diagnose(&facts);
+            emit(&facts, &diagnosis, &namespace, "test")
+        }
+        Some(Action::Create) => {
+            // The password is in scope from here to the end of this arm. NOTHING in it may put a
+            // string into an envelope without `redact_secret` — including IRIS's own error text,
+            // which can quote the line it failed on.
+            let password = Secret::new(p.password.clone().unwrap_or_default());
+
+            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
+            let mut missing: Vec<&str> = Vec::new();
+            if connection.is_empty() {
+                missing.push("connection");
+            }
+            if p.url.as_deref().unwrap_or("").trim().is_empty() {
+                missing.push("url");
+            }
+            if p.driver.as_deref().unwrap_or("").trim().is_empty() {
+                missing.push("driver");
+            }
+            if p.user.as_deref().unwrap_or("").trim().is_empty() {
+                missing.push("user");
+            }
+            if password.is_empty() {
+                missing.push("password");
+            }
+            if !missing.is_empty() {
+                return crate::tools::envelope::fail_with(
+                    "MISSING_PARAMS",
+                    &format!(
+                        "action=create needs {} — nothing was created. 'connection' is the NAME to \
+                         give the definition, 'url' the JDBC URL as IRIS will reach the database, \
+                         'driver' the JDBC driver class, and 'user'/'password' the login it stores. \
+                         'classpath' should name the driver jar as IRIS sees it.",
+                        missing.join(", ")
+                    ),
+                    // Deliberately no echo of the arguments: one of them is the password.
+                    serde_json::json!({ "namespace": namespace, "missing": missing }),
+                );
+            }
+
+            let spec = NewConnection {
+                name: connection.clone(),
+                url: p.url.as_deref().unwrap_or("").trim().to_string(),
+                driver: p.driver.as_deref().unwrap_or("").trim().to_string(),
+                classpath: p.classpath.as_deref().unwrap_or("").trim().to_string(),
+                user: p.user.as_deref().unwrap_or("").trim().to_string(),
+                password,
+                properties: p.properties.as_deref().unwrap_or("").trim().to_string(),
+                on_connect_statement: p
+                    .on_connect_statement
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            };
+            let out = match iris
+                .execute_via_generator(&build_create_code(&spec), &namespace, client)
+                .await
+            {
+                Ok(v) => v,
+                // The transport error can quote the request body, which held the program.
+                Err(e) => {
+                    return crate::tools::envelope::transport_fail(
+                        "handle_gateway_manage",
+                        &spec.password.scrub(&e.to_string()),
+                    )
+                }
+            };
+            let outcome = parse_create(&out, &connection, &spec.password);
+            let detail = serde_json::json!({
+                "namespace": namespace,
+                "action": "create",
+                "connection": connection,
+                "outcome": outcome.code(),
+                // Echoed back so a caller can see what was stored — MINUS the password, which is
+                // simply not a field of this object.
+                "url": spec.url,
+                "driver": spec.driver,
+                "class_path": spec.classpath,
+                "user": spec.user,
+            });
+            if outcome.succeeded() {
+                let mut obj = detail;
+                obj["success"] = true.into();
+                obj["message"] = spec.password.scrub(&outcome.message()).into();
+                obj["next_step"] = format!(
+                    "run action=test connection={connection} — a definition that saved is not a \
+                     connection that works, and the class path is only checked there."
+                )
+                .into();
+                return crate::tools::envelope::ok_json(obj);
+            }
+            crate::tools::envelope::fail_with(
+                outcome.code(),
+                &spec.password.scrub(&outcome.message()),
+                detail,
+            )
+        }
+        Some(Action::Delete) => {
+            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
+            if connection.is_empty() {
+                return crate::tools::envelope::fail_with(
+                    "MISSING_PARAMS",
+                    "action=delete needs 'connection' — the NAME of the SQL Gateway connection to \
+                     remove. Nothing was deleted. Use action=list to see which names exist.",
+                    serde_json::json!({ "namespace": namespace }),
+                );
+            }
+            let out = match iris
+                .execute_via_generator(&build_delete_code(&connection), &namespace, client)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::envelope::transport_fail(
+                        "handle_gateway_manage",
+                        &e.to_string(),
+                    )
+                }
+            };
+            let outcome = parse_delete(&out, &connection);
+            let detail = serde_json::json!({
+                "namespace": namespace,
+                "action": "delete",
+                "connection": connection,
+                "outcome": outcome.code(),
+            });
+            if outcome.succeeded() {
+                let mut obj = detail;
+                obj["success"] = true.into();
+                obj["message"] = outcome.message().into();
+                return crate::tools::envelope::ok_json(obj);
+            }
+            crate::tools::envelope::fail_with(outcome.code(), &outcome.message(), detail)
+        }
+        None => crate::tools::envelope::fail_with(
+            "UNKNOWN_ACTION",
+            &unknown_action_message(&action_raw),
+            serde_json::json!({ "namespace": namespace, "valid_actions": ACTIONS }),
+        ),
+    }
+}
+
+/// Render a diagnosis. A failed mode goes out through the FAILURE envelope carrying its own code,
+/// so a caller that only reads `success` still cannot mistake a broken gateway for a working one.
+fn emit(
+    facts: &GatewayFacts,
+    diagnosis: &GatewayDiagnosis,
+    namespace: &str,
+    action: &str,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let mut detail = serde_json::json!({
+        "namespace": namespace,
+        "action": action,
+        "diagnosis": diagnosis.code(),
+        "remedy": diagnosis.remedy(),
+    });
+    if let GatewayFacts::Read { server, connection } = facts {
+        detail["java_gateway"] = server_json(server);
+        if let Some(c) = connection {
+            detail["connection"] = connection_json(c);
+        }
+    }
+    if diagnosis.is_healthy() {
+        detail["success"] = true.into();
+        // A working SQL Gateway connection is NOT a working JDBC Business Operation. Said on the
+        // healthy path deliberately: this is where a caller stops looking.
+        detail["business_operation_note"] = JGSERVICE_REQUIREMENT.into();
+        return crate::tools::envelope::ok_json(detail);
+    }
+    crate::tools::envelope::fail_with(diagnosis.code(), &diagnosis.remedy(), detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2900,531 +3427,4 @@ mod tests {
              run with one thing changed, so the comparison proves nothing"
         );
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// The JGService requirement — the interop half of #343's first failure mode
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-/// The documented requirement a JDBC Business Operation cannot work without.
-///
-/// ONE copy, shared with the `<INVALID OREF> … initAdapterJG^EnsLib.JavaGateway.Common` abort hint
-/// in `tools::mod` (#209), which is where this text was already written. It is restated nowhere:
-/// `jgservice_requirement_is_not_restated` asserts both users carry this exact string.
-///
-/// It applies to the ADAPTER path only. Measured on 2026-09-22: `$SYSTEM.SQLGateway.TestConnection`
-/// succeeded against PG_COCINA_E2E on an instance with NO production running at all, so a SQL
-/// Gateway connection needs no `EnsLib.JavaGateway.Service`. A Business Operation over that same
-/// connection still does — which is exactly why a healthy `test` must say so rather than let the
-/// caller conclude the JDBC work is done.
-pub const JGSERVICE_REQUIREMENT: &str = "Per the SQL Gateway documentation, JGService is REQUIRED \
-     for all JDBC data sources, even with a working SQL gateway connection: a business service of \
-     type EnsLib.JavaGateway.Service must be present, and the adapter needs that configuration \
-     item's exact name. Check, in this order: (1) an EnsLib.JavaGateway.Service item exists in the \
-     production, (2) the production is started, (3) the operation's JGService setting names that \
-     item exactly — set it with iris_production_item(action=set_settings, item=<BO>, \
-     settings={\"Adapter.JGService\": \"<that item name>\"}).";
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// Tool surface
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-use schemars::JsonSchema;
-use serde::Deserialize;
-
-// No struct-level `///` here: schemars promotes one into the advertised inputSchema's top-level
-// description, and that is wire traffic on every tools/list. Rationale stays in `//` comments.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GatewayManageParams {
-    /// What to do. "probe": can a JDBC SQL Gateway run on this instance at all — is the Java
-    /// external language server defined, and is its Java runtime present and supported. "list":
-    /// the SQL Gateway connections defined here, with driver, class path and username (never a
-    /// password). "test": take ONE connection all the way to the external database and name which
-    /// failure mode it is if it does not get there. "create": define a new JDBC connection.
-    /// "delete": remove one.
-    // #112: the values belong in the SCHEMA, not only in the UNKNOWN_ACTION message. Naming the
-    // field without them moves the guess one level down, which cost nine of the campaign's 31
-    // parameter errors. `every_tool_advertises_the_parameters_it_reads` enforces it — and caught
-    // this one. Kept in step with [`ACTIONS`] by `the_advertised_enum_is_the_action_list`.
-    #[schemars(extend("enum" = ["probe", "list", "test", "create", "delete"]))]
-    pub action: String,
-    /// NAME of a SQL Gateway connection (for example "PG_COCINA"). Required for test, create and
-    /// delete.
-    #[serde(default)]
-    pub connection: Option<String>,
-    /// JDBC URL of the external database, for action=create — for example
-    /// "jdbc:postgresql://dbhost:5432/Cocina". IRIS treats an entry containing a colon as a JDBC
-    /// URL.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// JDBC driver class, for action=create — for example "org.postgresql.Driver".
-    #[serde(default)]
-    pub driver: Option<String>,
-    /// Full path to the driver jar AS IRIS SEES IT, for action=create — inside the IRIS container,
-    /// not on the client host. Separate several with the target OS's path separator. action=test
-    /// checks each entry against the filesystem, because a jar that is not there makes a connection
-    /// that works until the Java server next restarts.
-    #[serde(default)]
-    pub classpath: Option<String>,
-    /// Username the connection logs in as, for action=create.
-    #[serde(default)]
-    pub user: Option<String>,
-    /// Password for `user`, for action=create. It is stored in the IRIS gateway definition and is
-    /// never returned by any action of this tool.
-    //
-    // WHY THIS IS PLAINTEXT, and what was considered instead. Read this before "fixing" it.
-    //
-    // #214 built this family of tools so that no credential crosses the MCP boundary: iris_gateway_
-    // query takes a connection NAME precisely so the password stays where an administrator put it.
-    // `create` cannot honour that, and the maintainer relaxed the charter deliberately for this
-    // action. It is not an oversight and it is not fixable by being cleverer about the API:
-    //
-    //   * `%Library.SQLConnection` stores its own `Usr` and `pwd`. It does not read
-    //     `Ens.Config.Credentials`, so an interop credential id cannot be pointed at — verified
-    //     against the class, whose properties are `Usr`, `pwd` (`%CSP.Util.Passwd`) and `Secret`.
-    //   * `Secret` names an entry in the secure store, but creating THAT entry needs the password
-    //     too, so routing through it moves the plaintext one call earlier and removes nothing.
-    //   * There is no SQL write path to substitute a bound parameter for:
-    //     `%Library.sys_SQLConnection` is a read-only projection and the class has a numeric IDKEY,
-    //     so `create` is object access from generated ObjectScript, and the password is therefore
-    //     inside the program text.
-    //
-    // What is mitigated instead is the way OUT: see `redact_secret` and `Secret`. Do not add a
-    // credential-lookup parameter believing it removes the plaintext — it does not, and it would
-    // give a caller a reason to think the password is safe when it is in the transcript either way.
-    //
-    // KNOWN RESIDUE, stated rather than papered over. `execute_via_generator` PUTs the program as a
-    // class document, compiles it, runs it and deletes it — and that delete is best effort, so a
-    // process killed between compile and delete leaves an `IrisDevTmp.Run<id>` class on the instance
-    // whose source contains this password in clear. It is the SAME instance that is about to store
-    // the password in the gateway definition anyway, so this exposes it to no new party, but it does
-    // sit in a class document rather than in `pwd`. If that matters for a deployment, the fix is at
-    // the generator, not here: nothing this module can do about it, and pretending otherwise would
-    // be worse than the note.
-    //
-    // The redaction covers the way back to the CALLER. It does not and cannot cover the instance.
-    #[serde(default)]
-    pub password: Option<String>,
-    /// Extra JDBC driver properties, for action=create. Optional.
-    #[serde(default)]
-    pub properties: Option<String>,
-    /// Statement to run on the remote system immediately after connecting, for action=create.
-    /// Optional — an Oracle session NLS setting is the usual use.
-    #[serde(default)]
-    pub on_connect_statement: Option<String>,
-    /// Optional read-only SELECT for action=test, in the EXTERNAL database's own dialect. Once the
-    /// connection is proven, this statement is run through it — so "the gateway is broken" and
-    /// "the gateway works and the target refused this statement" come back as different answers.
-    /// Mutating statements are refused and never sent.
-    #[serde(default)]
-    pub probe_query: Option<String>,
-    /// IRIS namespace whose gateway definitions to use. OMIT this field to use the connection's
-    /// configured namespace (IRIS_NAMESPACE) — only pass a value to deliberately target a
-    /// different namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-}
-
-fn server_json(server: &ServerFacts) -> serde_json::Value {
-    match server {
-        ServerFacts::NotDefined { detail } => serde_json::json!({
-            "name": JDBC_SERVER,
-            "defined": false,
-            "detail": detail,
-        }),
-        ServerFacts::Defined {
-            name,
-            port,
-            address,
-            server_classpath,
-            listening,
-            listen_detail,
-            java,
-        } => {
-            let (java_found, java_version, java_supported, java_detail) = match java {
-                JavaFacts::Found { version, supported } => {
-                    (Some(true), version.clone(), Some(*supported), String::new())
-                }
-                JavaFacts::Absent { detail } => {
-                    (Some(false), String::new(), Some(false), detail.clone())
-                }
-                JavaFacts::NotChecked => (None, String::new(), None, String::new()),
-            };
-            serde_json::json!({
-                "name": name,
-                "defined": true,
-                "port": port,
-                "address": address,
-                "server_class_path": server_classpath,
-                // Reported as a FACT, never as a verdict: measured, a server that is not listening
-                // starts on demand and the connection still succeeds.
-                "listening": listening,
-                "listening_detail": listen_detail,
-                "listening_note": "not listening is normal — this server starts on demand when a \
-                                   JDBC gateway connection is used",
-                "java_found": java_found,
-                "java_version": java_version,
-                "java_supported": java_supported,
-                "java_detail": java_detail,
-            })
-        }
-    }
-}
-
-fn connection_json(c: &ConnectionFacts) -> serde_json::Value {
-    serde_json::json!({
-        "name": c.name,
-        "driver": c.driver,
-        "url": c.url,
-        "dsn": c.dsn,
-        "user": c.user,
-        "is_jdbc": c.is_jdbc,
-        "class_path_entries": c.classpath_entries,
-        "class_path_missing": c.classpath_missing,
-        "connect_test_ok": c.test_ok,
-        "connect_test_error": c.test_error,
-        "database": c.database,
-        "driver_name": c.driver_name,
-        "driver_version": c.driver_version,
-        "probe_ok": c.probe_ok,
-        "probe_error": c.probe_error,
-        "probe_rows": c.probe_rows,
-    })
-}
-
-/// `probe` takes no connection. Is the caller passing one anyway, and what should they be told?
-///
-/// #385: the probe program deliberately reads the Java side and nothing else — that is asserted by
-/// `the_probe_program_reads_the_java_side_and_no_connection`, and it is the right design: "a probe
-/// is about the gateway, not about a target". So a `connection` argument could never affect the
-/// answer. The problem was that the answer it gave was `GATEWAY_OK`, `success: true` — exactly what
-/// a caller was hoping to hear about the connection they had just named.
-///
-/// Measured 2026-09-24 against an instance with no connections defined:
-/// `action=probe, connection="ZzNoSuchGateway"` returned `GATEWAY_OK` with no `connection` key
-/// anywhere in the reply, while `action=test` on the same name returned
-/// GATEWAY_CONNECTION_NOT_DEFINED and `action=delete` likewise. The instance-level answer was true;
-/// it answered a different question than the one asked.
-///
-/// This is the call this repo already made twice: #356 (`iris_doc(put)` refuses a `names` array
-/// instead of discarding it) and #382 (`rule_name` was discarded when no action was given).
-///
-/// Returns `None` when nothing was passed, or when what was passed is blank — a blank string names
-/// no connection, so there is nothing to refuse and nothing was discarded.
-pub fn probe_ignores_connection(connection: Option<&str>) -> Option<String> {
-    let named = connection.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(format!(
-        "action=probe does not take a connection: it asks whether a JDBC SQL Gateway can run on \
-         this instance at all — whether the Java external language server is defined and its Java \
-         runtime is present and supported — and never looks at any one connection. '{named}' was \
-         NOT checked, so this call was refused rather than answered about something else. Use \
-         action=test with connection='{named}' to take that connection all the way to its \
-         database, or action=list to see which names are defined here."
-    ))
-}
-
-pub async fn handle_gateway_manage(
-    iris: &crate::iris::connection::IrisConnection,
-    client: &reqwest::Client,
-    p: GatewayManageParams,
-) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
-    let action_raw = p.action.trim().to_string();
-
-    match parse_action(&action_raw) {
-        Some(Action::Probe) => {
-            // #385: accepting a connection here and answering GATEWAY_OK told the caller the
-            // connection they named was fine, about a name this action never reads.
-            if let Some(msg) = probe_ignores_connection(p.connection.as_deref()) {
-                // The code literal stays ADJACENT to `fail_with(` deliberately. The #329 remedy
-                // gate finds codes by scanning for `fail_with("`, so a rustfmt-wrapped call is
-                // invisible to it and its REMEDIES row reads as stale (#361). Measured: 0 of the 11
-                // `fail_with(` calls in this file are visible to that scan, which is why none of
-                // the GATEWAY_* codes carry a remedy on record. If this line is ever re-wrapped the
-                // gate fails loudly naming PARAM_NOT_FOR_ACTION, which is the intended tripwire.
-                let extra = serde_json::json!({ "namespace": namespace, "action": "probe" });
-                return crate::tools::envelope::fail_with("PARAM_NOT_FOR_ACTION", &msg, extra);
-            }
-            let out = match iris
-                .execute_via_generator(&build_probe_code(), &namespace, client)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return crate::tools::envelope::transport_fail(
-                        "handle_gateway_manage",
-                        &e.to_string(),
-                    )
-                }
-            };
-            let facts = parse_facts(&out);
-            let diagnosis = diagnose(&facts);
-            emit(&facts, &diagnosis, &namespace, "probe")
-        }
-        Some(Action::List) => {
-            let body = match iris.query(&list_sql(), vec![], &namespace, client).await {
-                Ok(v) => v,
-                Err(e) => {
-                    // An unreadable listing must never arrive as "this instance has none".
-                    return crate::tools::envelope::fail_with(
-                        "GATEWAY_LIST_UNAVAILABLE",
-                        &format!(
-                            "the SQL Gateway connections on this instance could not be read, so \
-                             whether any are defined is unknown — this is NOT an empty list. IRIS \
-                             reported: {e}"
-                        ),
-                        serde_json::json!({ "namespace": namespace }),
-                    );
-                }
-            };
-            match parse_listing(&body) {
-                GatewayListing::Unavailable { detail } => crate::tools::envelope::fail_with(
-                    "GATEWAY_LIST_UNAVAILABLE",
-                    &detail,
-                    serde_json::json!({ "namespace": namespace }),
-                ),
-                GatewayListing::Empty => crate::tools::envelope::ok_json(serde_json::json!({
-                    "success": true,
-                    "namespace": namespace,
-                    "action": "list",
-                    "connections": [],
-                    "count": 0,
-                    "note": "this instance has NO SQL Gateway connections defined. The query ran \
-                             and returned nothing, which is an answer rather than a failure. \
-                             Create one in the Management Portal under System Administration > \
-                             Configuration > Connectivity > SQL Gateway Connections.",
-                })),
-                GatewayListing::Found { rows, truncated } => {
-                    let mut obj = serde_json::json!({
-                        "success": true,
-                        "namespace": namespace,
-                        "action": "list",
-                        "count": rows.len(),
-                        "connections": rows,
-                        "note": "the stored password is never returned by this tool. Use \
-                                 action=test to find out whether a connection actually works.",
-                    });
-                    if truncated {
-                        obj["truncated"] = true.into();
-                        obj["note"] =
-                            format!("listed the first {LIST_LIMIT} connections; there are more.")
-                                .into();
-                    }
-                    crate::tools::envelope::ok_json(obj)
-                }
-            }
-        }
-        Some(Action::Test) => {
-            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
-            if connection.is_empty() {
-                return crate::tools::envelope::fail_with(
-                    "MISSING_PARAMS",
-                    "action=test needs 'connection' — the NAME of a SQL Gateway connection on this \
-                     instance. Nothing was run. Use action=list to see which names exist.",
-                    serde_json::json!({ "namespace": namespace }),
-                );
-            }
-            let probe_sql = p
-                .probe_query
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(sql) = probe_sql {
-                if let Err(keyword) = crate::tools::gateway::validate_gateway_sql(sql) {
-                    return crate::tools::envelope::fail_with(
-                        "SQL_NOT_READ_ONLY",
-                        &crate::tools::gateway::rejected_sql_message(&keyword),
-                        serde_json::json!({
-                            "connection": connection,
-                            "namespace": namespace,
-                            "rejected": keyword,
-                        }),
-                    );
-                }
-            }
-            let out = match iris
-                .execute_via_generator(&build_test_code(&connection, probe_sql), &namespace, client)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return crate::tools::envelope::transport_fail(
-                        "handle_gateway_manage",
-                        &e.to_string(),
-                    )
-                }
-            };
-            let facts = parse_facts(&out);
-            let diagnosis = diagnose(&facts);
-            emit(&facts, &diagnosis, &namespace, "test")
-        }
-        Some(Action::Create) => {
-            // The password is in scope from here to the end of this arm. NOTHING in it may put a
-            // string into an envelope without `redact_secret` — including IRIS's own error text,
-            // which can quote the line it failed on.
-            let password = Secret::new(p.password.clone().unwrap_or_default());
-
-            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
-            let mut missing: Vec<&str> = Vec::new();
-            if connection.is_empty() {
-                missing.push("connection");
-            }
-            if p.url.as_deref().unwrap_or("").trim().is_empty() {
-                missing.push("url");
-            }
-            if p.driver.as_deref().unwrap_or("").trim().is_empty() {
-                missing.push("driver");
-            }
-            if p.user.as_deref().unwrap_or("").trim().is_empty() {
-                missing.push("user");
-            }
-            if password.is_empty() {
-                missing.push("password");
-            }
-            if !missing.is_empty() {
-                return crate::tools::envelope::fail_with(
-                    "MISSING_PARAMS",
-                    &format!(
-                        "action=create needs {} — nothing was created. 'connection' is the NAME to \
-                         give the definition, 'url' the JDBC URL as IRIS will reach the database, \
-                         'driver' the JDBC driver class, and 'user'/'password' the login it stores. \
-                         'classpath' should name the driver jar as IRIS sees it.",
-                        missing.join(", ")
-                    ),
-                    // Deliberately no echo of the arguments: one of them is the password.
-                    serde_json::json!({ "namespace": namespace, "missing": missing }),
-                );
-            }
-
-            let spec = NewConnection {
-                name: connection.clone(),
-                url: p.url.as_deref().unwrap_or("").trim().to_string(),
-                driver: p.driver.as_deref().unwrap_or("").trim().to_string(),
-                classpath: p.classpath.as_deref().unwrap_or("").trim().to_string(),
-                user: p.user.as_deref().unwrap_or("").trim().to_string(),
-                password,
-                properties: p.properties.as_deref().unwrap_or("").trim().to_string(),
-                on_connect_statement: p
-                    .on_connect_statement
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
-            };
-            let out = match iris
-                .execute_via_generator(&build_create_code(&spec), &namespace, client)
-                .await
-            {
-                Ok(v) => v,
-                // The transport error can quote the request body, which held the program.
-                Err(e) => {
-                    return crate::tools::envelope::transport_fail(
-                        "handle_gateway_manage",
-                        &spec.password.scrub(&e.to_string()),
-                    )
-                }
-            };
-            let outcome = parse_create(&out, &connection, &spec.password);
-            let detail = serde_json::json!({
-                "namespace": namespace,
-                "action": "create",
-                "connection": connection,
-                "outcome": outcome.code(),
-                // Echoed back so a caller can see what was stored — MINUS the password, which is
-                // simply not a field of this object.
-                "url": spec.url,
-                "driver": spec.driver,
-                "class_path": spec.classpath,
-                "user": spec.user,
-            });
-            if outcome.succeeded() {
-                let mut obj = detail;
-                obj["success"] = true.into();
-                obj["message"] = spec.password.scrub(&outcome.message()).into();
-                obj["next_step"] = format!(
-                    "run action=test connection={connection} — a definition that saved is not a \
-                     connection that works, and the class path is only checked there."
-                )
-                .into();
-                return crate::tools::envelope::ok_json(obj);
-            }
-            crate::tools::envelope::fail_with(
-                outcome.code(),
-                &spec.password.scrub(&outcome.message()),
-                detail,
-            )
-        }
-        Some(Action::Delete) => {
-            let connection = p.connection.as_deref().unwrap_or("").trim().to_string();
-            if connection.is_empty() {
-                return crate::tools::envelope::fail_with(
-                    "MISSING_PARAMS",
-                    "action=delete needs 'connection' — the NAME of the SQL Gateway connection to \
-                     remove. Nothing was deleted. Use action=list to see which names exist.",
-                    serde_json::json!({ "namespace": namespace }),
-                );
-            }
-            let out = match iris
-                .execute_via_generator(&build_delete_code(&connection), &namespace, client)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return crate::tools::envelope::transport_fail(
-                        "handle_gateway_manage",
-                        &e.to_string(),
-                    )
-                }
-            };
-            let outcome = parse_delete(&out, &connection);
-            let detail = serde_json::json!({
-                "namespace": namespace,
-                "action": "delete",
-                "connection": connection,
-                "outcome": outcome.code(),
-            });
-            if outcome.succeeded() {
-                let mut obj = detail;
-                obj["success"] = true.into();
-                obj["message"] = outcome.message().into();
-                return crate::tools::envelope::ok_json(obj);
-            }
-            crate::tools::envelope::fail_with(outcome.code(), &outcome.message(), detail)
-        }
-        None => crate::tools::envelope::fail_with(
-            "UNKNOWN_ACTION",
-            &unknown_action_message(&action_raw),
-            serde_json::json!({ "namespace": namespace, "valid_actions": ACTIONS }),
-        ),
-    }
-}
-
-/// Render a diagnosis. A failed mode goes out through the FAILURE envelope carrying its own code,
-/// so a caller that only reads `success` still cannot mistake a broken gateway for a working one.
-fn emit(
-    facts: &GatewayFacts,
-    diagnosis: &GatewayDiagnosis,
-    namespace: &str,
-    action: &str,
-) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    let mut detail = serde_json::json!({
-        "namespace": namespace,
-        "action": action,
-        "diagnosis": diagnosis.code(),
-        "remedy": diagnosis.remedy(),
-    });
-    if let GatewayFacts::Read { server, connection } = facts {
-        detail["java_gateway"] = server_json(server);
-        if let Some(c) = connection {
-            detail["connection"] = connection_json(c);
-        }
-    }
-    if diagnosis.is_healthy() {
-        detail["success"] = true.into();
-        // A working SQL Gateway connection is NOT a working JDBC Business Operation. Said on the
-        // healthy path deliberately: this is where a caller stops looking.
-        detail["business_operation_note"] = JGSERVICE_REQUIREMENT.into();
-        return crate::tools::envelope::ok_json(detail);
-    }
-    crate::tools::envelope::fail_with(diagnosis.code(), &diagnosis.remedy(), detail)
 }

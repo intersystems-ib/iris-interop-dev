@@ -25,8 +25,12 @@ jobs:
             arch: x86_64
           # macos-14 was DEPRECATED by actions/runner-images (#13518). A deprecated image is
           # removed on a schedule nothing here controls, and the first symptom would be a tag
-          # push that cannot build the only macOS asset. macos-15 is the current arm64 label.
-          - os: macos-15
+          # push that cannot build the only macOS asset. macos-15 then stopped getting runners:
+          # from 2026-12-22 its arm64 jobs were cancelled after 15 min with no step run
+          # (actions/runner-images#15291), and the v0.34.1-interop release waited on it twice.
+          # macos-26 is the arm64 label macos-latest points to. rustc still links for macOS 11.0
+          # (the aarch64-apple-darwin default), so the newer runner does not raise the minimum.
+          - os: macos-26
             target: aarch64-apple-darwin
             asset: iris-interop-dev-macos-arm64
             bin: iris-interop-dev

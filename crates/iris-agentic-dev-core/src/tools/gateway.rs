@@ -375,6 +375,253 @@ pub fn rejected_sql_message(keyword: &str) -> String {
     )
 }
 
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GatewayQueryParams {
+    /// NAME of a SQL Gateway connection configured on this IRIS instance (for example
+    /// "PG_COCINA"). This tool never accepts a host, user, or password: the credential stays in
+    /// the IRIS gateway definition, which is the point — running `psql` by hand puts PGPASSWORD
+    /// into the transcript and shell history.
+    ///
+    /// May be omitted when the instance defines exactly ONE connection, which is then used and
+    /// named in `connection_defaulted`; with several, the refusal lists them.
+    // #627 (kept out of the doc comment above: that text is the advertised schema).
+    #[serde(default)]
+    pub connection: String,
+    /// A read-only SELECT to run on the EXTERNAL database, in THAT database's SQL dialect (not
+    /// IRIS SQL). Mutating statements are refused and never sent.
+    pub query: String,
+    /// Maximum rows to return. Default 100, hard maximum 1000. A truncated result says so.
+    #[serde(default)]
+    pub max_rows: Option<u32>,
+    /// IRIS namespace whose gateway definitions to use. OMIT this field to use the connection's
+    /// configured namespace (IRIS_NAMESPACE) — only pass a value to deliberately target a
+    /// different namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// #627: the one SQL Gateway connection this namespace defines, or why there is not exactly one (with
+/// the names, when they could be read). An unreadable list is said to be unreadable, never "none".
+async fn only_connection(
+    iris: &crate::iris::connection::IrisConnection,
+    client: &reqwest::Client,
+    namespace: &str,
+) -> Result<String, (String, Vec<String>)> {
+    use crate::tools::gateway_manage::{list_sql, parse_listing, GatewayListing};
+    let body = iris
+        .query(&list_sql(), vec![], namespace, client)
+        .await
+        .map_err(|e| {
+            (
+                format!("The connection list could not be read either ({e}), so none was chosen."),
+                vec![],
+            )
+        })?;
+    match parse_listing(&body) {
+        GatewayListing::Found { rows, .. } if rows.len() == 1 => Ok(rows[0].name.clone()),
+        GatewayListing::Found { rows, .. } => Err((
+            format!(
+                "This instance defines {} connections, so none was chosen: pass one of \
+                 `available_connections`.",
+                rows.len()
+            ),
+            rows.into_iter().map(|r| r.name).collect(),
+        )),
+        GatewayListing::Empty => Err((
+            "This instance defines no SQL Gateway connection; create one with \
+             iris_gateway_manage(action=create)."
+                .into(),
+            vec![],
+        )),
+        GatewayListing::Unavailable { detail } => Err((
+            format!("The connection list could not be read ({detail}), so none was chosen."),
+            vec![],
+        )),
+    }
+}
+
+pub async fn handle_gateway_query(
+    iris: &crate::iris::connection::IrisConnection,
+    client: &reqwest::Client,
+    p: GatewayQueryParams,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
+
+    let connection = p.connection.trim();
+    if connection.is_empty() {
+        // #627: the only connection is the one meant; several (or none) are a question for the
+        // caller, answered with the names so the retry is one step.
+        return match only_connection(iris, client, &namespace).await {
+            Ok(name) => {
+                let again = GatewayQueryParams {
+                    connection: name.clone(),
+                    ..p
+                };
+                let r = Box::pin(handle_gateway_query(iris, client, again)).await;
+                crate::tools::envelope::annotate(
+                    r,
+                    "connection_defaulted",
+                    serde_json::Value::String(name),
+                )
+            }
+            Err((why, names)) => crate::tools::envelope::fail_with(
+                "MISSING_PARAMS",
+                &format!(
+                    "'connection' is required — the NAME of a SQL Gateway connection configured \
+                     on this IRIS instance. {why} Nothing was run."
+                ),
+                serde_json::json!({ "namespace": namespace, "available_connections": names }),
+            ),
+        };
+    }
+    let sql = p.query.trim();
+    if sql.is_empty() {
+        return crate::tools::envelope::fail_with(
+            "MISSING_PARAMS",
+            "'query' is required — a read-only SELECT in the external database's SQL dialect. \
+             Nothing was run.",
+            serde_json::json!({ "connection": connection, "namespace": namespace }),
+        );
+    }
+
+    if let Err(keyword) = validate_gateway_sql(sql) {
+        return crate::tools::envelope::fail_with(
+            "SQL_NOT_READ_ONLY",
+            &rejected_sql_message(&keyword),
+            serde_json::json!({
+                "connection": connection,
+                "namespace": namespace,
+                "rejected": keyword,
+            }),
+        );
+    }
+
+    let max_rows = clamp_max_rows(p.max_rows);
+
+    // Does the connection exist and connect? Asked first so that "not defined" and "the database
+    // refused the query" are different answers rather than one opaque failure.
+    let test_out = match iris
+        .execute_via_generator_read_only(
+            &build_connection_test_code(connection),
+            &namespace,
+            client,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return crate::tools::envelope::transport_fail("handle_gateway_query", &e.to_string())
+        }
+    };
+    // The connection test has no second stage behind it, so "found no failure" must not be the same
+    // answer as "could not tell". Without this, an IRIS-side exception in the test program — which
+    // carries no $ZTRAP — escaped as raw text, read as no-error, and the query ran anyway.
+    if let GatewayVerdict::NoVerdict(raw) = parse_gateway_verdict(&test_out) {
+        return crate::tools::envelope::fail_with(
+            "GATEWAY_BAD_OUTPUT",
+            &format!(
+                "the SQL Gateway connection test for '{connection}' returned output that is not a \
+                 verdict, so whether the connection works is unknown and no query was sent. IRIS \
+                 wrote: {raw}"
+            ),
+            serde_json::json!({
+                "connection": connection,
+                "namespace": namespace,
+                "iris_output": raw,
+            }),
+        );
+    }
+    if let Some(msg) = parse_gateway_error(&test_out) {
+        let not_defined = msg.to_lowercase().contains("not defined");
+        return crate::tools::envelope::fail_with(
+            if not_defined {
+                "GATEWAY_CONNECTION_NOT_DEFINED"
+            } else {
+                "GATEWAY_CONNECT_FAILED"
+            },
+            &if not_defined {
+                connection_not_defined_message(connection)
+            } else {
+                format!(
+                    "SQL Gateway connection '{connection}' is defined but did not connect, so no \
+                     query was sent. IRIS reported: {msg}"
+                )
+            },
+            serde_json::json!({
+                "connection": connection,
+                "namespace": namespace,
+                "iris_error": msg,
+            }),
+        );
+    }
+
+    let out = match iris
+        .execute_via_generator_read_only(
+            &build_query_code(connection, sql, max_rows),
+            &namespace,
+            client,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return crate::tools::envelope::transport_fail("handle_gateway_query", &e.to_string())
+        }
+    };
+
+    if let Some(msg) = parse_gateway_error(&out) {
+        return crate::tools::envelope::fail_with(
+            "GATEWAY_QUERY_FAILED",
+            &format!(
+                "the external database rejected the query. This is the remote database's own \
+                 error, passed through unchanged: {msg}"
+            ),
+            serde_json::json!({
+                "connection": connection,
+                "namespace": namespace,
+                "iris_error": msg,
+            }),
+        );
+    }
+
+    let result = match parse_gateway_json(&out) {
+        Ok(r) => r,
+        Err(e) => {
+            return crate::tools::envelope::fail_with(
+                "GATEWAY_BAD_OUTPUT",
+                &e,
+                serde_json::json!({ "connection": connection, "namespace": namespace }),
+            )
+        }
+    };
+
+    let mut obj = serde_json::json!({
+        "success": true,
+        "connection": connection,
+        "namespace": namespace,
+        "columns": result.columns,
+        "rows": result.rows,
+        "row_count": result.rows.len(),
+        "truncated": result.truncated,
+    });
+    if result.truncated {
+        obj["note"] = format!(
+            "truncated at max_rows={max_rows}; there are more rows. Raise max_rows (maximum \
+             {MAX_MAX_ROWS}) or narrow the query — a COUNT(*) is cheaper than paging."
+        )
+        .into();
+    }
+    if result.rows.is_empty() {
+        obj["note"] = "the query succeeded and matched zero rows. This is an empty result set, \
+                       not a failure — the connection worked and the external database answered."
+            .into();
+    }
+    crate::tools::envelope::ok_json(obj)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,251 +870,4 @@ mod tests {
             "that API cannot tell a live port from a dead one: {code}"
         );
     }
-}
-
-use schemars::JsonSchema;
-use serde::Deserialize;
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GatewayQueryParams {
-    /// NAME of a SQL Gateway connection configured on this IRIS instance (for example
-    /// "PG_COCINA"). This tool never accepts a host, user, or password: the credential stays in
-    /// the IRIS gateway definition, which is the point — running `psql` by hand puts PGPASSWORD
-    /// into the transcript and shell history.
-    ///
-    /// May be omitted when the instance defines exactly ONE connection, which is then used and
-    /// named in `connection_defaulted`; with several, the refusal lists them.
-    // #627 (kept out of the doc comment above: that text is the advertised schema).
-    #[serde(default)]
-    pub connection: String,
-    /// A read-only SELECT to run on the EXTERNAL database, in THAT database's SQL dialect (not
-    /// IRIS SQL). Mutating statements are refused and never sent.
-    pub query: String,
-    /// Maximum rows to return. Default 100, hard maximum 1000. A truncated result says so.
-    #[serde(default)]
-    pub max_rows: Option<u32>,
-    /// IRIS namespace whose gateway definitions to use. OMIT this field to use the connection's
-    /// configured namespace (IRIS_NAMESPACE) — only pass a value to deliberately target a
-    /// different namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-}
-
-/// #627: the one SQL Gateway connection this namespace defines, or why there is not exactly one (with
-/// the names, when they could be read). An unreadable list is said to be unreadable, never "none".
-async fn only_connection(
-    iris: &crate::iris::connection::IrisConnection,
-    client: &reqwest::Client,
-    namespace: &str,
-) -> Result<String, (String, Vec<String>)> {
-    use crate::tools::gateway_manage::{list_sql, parse_listing, GatewayListing};
-    let body = iris
-        .query(&list_sql(), vec![], namespace, client)
-        .await
-        .map_err(|e| {
-            (
-                format!("The connection list could not be read either ({e}), so none was chosen."),
-                vec![],
-            )
-        })?;
-    match parse_listing(&body) {
-        GatewayListing::Found { rows, .. } if rows.len() == 1 => Ok(rows[0].name.clone()),
-        GatewayListing::Found { rows, .. } => Err((
-            format!(
-                "This instance defines {} connections, so none was chosen: pass one of \
-                 `available_connections`.",
-                rows.len()
-            ),
-            rows.into_iter().map(|r| r.name).collect(),
-        )),
-        GatewayListing::Empty => Err((
-            "This instance defines no SQL Gateway connection; create one with \
-             iris_gateway_manage(action=create)."
-                .into(),
-            vec![],
-        )),
-        GatewayListing::Unavailable { detail } => Err((
-            format!("The connection list could not be read ({detail}), so none was chosen."),
-            vec![],
-        )),
-    }
-}
-
-pub async fn handle_gateway_query(
-    iris: &crate::iris::connection::IrisConnection,
-    client: &reqwest::Client,
-    p: GatewayQueryParams,
-) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    let namespace = crate::tools::interop::resolve_namespace(p.namespace.as_deref(), Some(iris));
-
-    let connection = p.connection.trim();
-    if connection.is_empty() {
-        // #627: the only connection is the one meant; several (or none) are a question for the
-        // caller, answered with the names so the retry is one step.
-        return match only_connection(iris, client, &namespace).await {
-            Ok(name) => {
-                let again = GatewayQueryParams {
-                    connection: name.clone(),
-                    ..p
-                };
-                let r = Box::pin(handle_gateway_query(iris, client, again)).await;
-                crate::tools::envelope::annotate(
-                    r,
-                    "connection_defaulted",
-                    serde_json::Value::String(name),
-                )
-            }
-            Err((why, names)) => crate::tools::envelope::fail_with(
-                "MISSING_PARAMS",
-                &format!(
-                    "'connection' is required — the NAME of a SQL Gateway connection configured \
-                     on this IRIS instance. {why} Nothing was run."
-                ),
-                serde_json::json!({ "namespace": namespace, "available_connections": names }),
-            ),
-        };
-    }
-    let sql = p.query.trim();
-    if sql.is_empty() {
-        return crate::tools::envelope::fail_with(
-            "MISSING_PARAMS",
-            "'query' is required — a read-only SELECT in the external database's SQL dialect. \
-             Nothing was run.",
-            serde_json::json!({ "connection": connection, "namespace": namespace }),
-        );
-    }
-
-    if let Err(keyword) = validate_gateway_sql(sql) {
-        return crate::tools::envelope::fail_with(
-            "SQL_NOT_READ_ONLY",
-            &rejected_sql_message(&keyword),
-            serde_json::json!({
-                "connection": connection,
-                "namespace": namespace,
-                "rejected": keyword,
-            }),
-        );
-    }
-
-    let max_rows = clamp_max_rows(p.max_rows);
-
-    // Does the connection exist and connect? Asked first so that "not defined" and "the database
-    // refused the query" are different answers rather than one opaque failure.
-    let test_out = match iris
-        .execute_via_generator_read_only(
-            &build_connection_test_code(connection),
-            &namespace,
-            client,
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return crate::tools::envelope::transport_fail("handle_gateway_query", &e.to_string())
-        }
-    };
-    // The connection test has no second stage behind it, so "found no failure" must not be the same
-    // answer as "could not tell". Without this, an IRIS-side exception in the test program — which
-    // carries no $ZTRAP — escaped as raw text, read as no-error, and the query ran anyway.
-    if let GatewayVerdict::NoVerdict(raw) = parse_gateway_verdict(&test_out) {
-        return crate::tools::envelope::fail_with(
-            "GATEWAY_BAD_OUTPUT",
-            &format!(
-                "the SQL Gateway connection test for '{connection}' returned output that is not a \
-                 verdict, so whether the connection works is unknown and no query was sent. IRIS \
-                 wrote: {raw}"
-            ),
-            serde_json::json!({
-                "connection": connection,
-                "namespace": namespace,
-                "iris_output": raw,
-            }),
-        );
-    }
-    if let Some(msg) = parse_gateway_error(&test_out) {
-        let not_defined = msg.to_lowercase().contains("not defined");
-        return crate::tools::envelope::fail_with(
-            if not_defined {
-                "GATEWAY_CONNECTION_NOT_DEFINED"
-            } else {
-                "GATEWAY_CONNECT_FAILED"
-            },
-            &if not_defined {
-                connection_not_defined_message(connection)
-            } else {
-                format!(
-                    "SQL Gateway connection '{connection}' is defined but did not connect, so no \
-                     query was sent. IRIS reported: {msg}"
-                )
-            },
-            serde_json::json!({
-                "connection": connection,
-                "namespace": namespace,
-                "iris_error": msg,
-            }),
-        );
-    }
-
-    let out = match iris
-        .execute_via_generator_read_only(
-            &build_query_code(connection, sql, max_rows),
-            &namespace,
-            client,
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return crate::tools::envelope::transport_fail("handle_gateway_query", &e.to_string())
-        }
-    };
-
-    if let Some(msg) = parse_gateway_error(&out) {
-        return crate::tools::envelope::fail_with(
-            "GATEWAY_QUERY_FAILED",
-            &format!(
-                "the external database rejected the query. This is the remote database's own \
-                 error, passed through unchanged: {msg}"
-            ),
-            serde_json::json!({
-                "connection": connection,
-                "namespace": namespace,
-                "iris_error": msg,
-            }),
-        );
-    }
-
-    let result = match parse_gateway_json(&out) {
-        Ok(r) => r,
-        Err(e) => {
-            return crate::tools::envelope::fail_with(
-                "GATEWAY_BAD_OUTPUT",
-                &e,
-                serde_json::json!({ "connection": connection, "namespace": namespace }),
-            )
-        }
-    };
-
-    let mut obj = serde_json::json!({
-        "success": true,
-        "connection": connection,
-        "namespace": namespace,
-        "columns": result.columns,
-        "rows": result.rows,
-        "row_count": result.rows.len(),
-        "truncated": result.truncated,
-    });
-    if result.truncated {
-        obj["note"] = format!(
-            "truncated at max_rows={max_rows}; there are more rows. Raise max_rows (maximum \
-             {MAX_MAX_ROWS}) or narrow the query — a COUNT(*) is cheaper than paging."
-        )
-        .into();
-    }
-    if result.rows.is_empty() {
-        obj["note"] = "the query succeeded and matched zero rows. This is an empty result set, \
-                       not a failure — the connection worked and the external database answered."
-            .into();
-    }
-    crate::tools::envelope::ok_json(obj)
 }

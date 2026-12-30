@@ -327,205 +327,6 @@ pub fn empty_fields_message(category: &str, segment: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The `()` that broke GetFieldNameFromNumber is the repeat marker, and it is the whole
-    // reason #246 thought repeating fields could not be named.
-    #[test]
-    fn a_repeating_field_is_named_and_flagged() {
-        assert_eq!(
-            parse_field_name(":PatientIdentifierList()"),
-            ("PatientIdentifierList".to_string(), true)
-        );
-        assert_eq!(
-            parse_field_name(":PatientName()"),
-            ("PatientName".to_string(), true)
-        );
-        assert_eq!(
-            parse_field_name(":DateTimeofBirth"),
-            ("DateTimeofBirth".to_string(), false)
-        );
-        assert_eq!(
-            parse_field_name(" SetIDPID "),
-            ("SetIDPID".to_string(), false)
-        );
-    }
-
-    #[test]
-    fn the_data_type_drops_the_schema_plumbing_and_the_repeat_suffix() {
-        assert_eq!(parse_data_type("DS:2.5:CX()"), "CX");
-        assert_eq!(parse_data_type("DS:2.5:TS"), "TS");
-        // A BOUNDED repeat, measured on PID:38 as `DS:2.5:CE(2)`. Guessing `()` only would
-        // have left the type as "CE(2)".
-        assert_eq!(parse_data_type("DS:2.5:CE(2)"), "CE");
-        // PID:32's type is literally `()`.
-        assert_eq!(parse_data_type("()"), "");
-        assert_eq!(parse_data_type("SI"), "SI");
-        assert_eq!(parse_data_type(""), "");
-    }
-
-    // IRIS's `...` means "I did not list them all". Reporting it as a permitted value would
-    // state something false about the schema.
-    #[test]
-    fn an_ellipsis_is_a_truncation_flag_not_a_value() {
-        let (v, trunc) = parse_values("...");
-        assert!(v.is_empty(), "'...' is not a value: {v:?}");
-        assert!(trunc);
-
-        let (v, trunc) = parse_values("...,1002-5,2028-9");
-        assert_eq!(v, vec!["1002-5", "2028-9"]);
-        assert!(trunc, "a partial list must say so");
-
-        let (v, trunc) = parse_values("A,F,M,N,O,U");
-        assert_eq!(v, vec!["A", "F", "M", "N", "O", "U"]);
-        assert!(!trunc, "a complete list must not be flagged");
-
-        let (v, trunc) = parse_values("");
-        assert!(v.is_empty());
-        assert!(!trunc);
-    }
-
-    /// Real rows, exactly as IRIS emitted them for PID in 2.5.
-    #[test]
-    fn fields_parse_from_the_json_iris_actually_sends() {
-        let out = r#"[
-          {"n":3,"name":":PatientIdentifierList()","opt":"R","type":"DS:2.5:CX()","vals":"","desc":"Patient Identifier List"},
-          {"n":7,"name":":DateTimeofBirth","opt":"O","type":"DS:2.5:TS","vals":"","desc":"Date/Time of Birth"},
-          {"n":8,"name":":AdministrativeSex","opt":"O","type":"IS","vals":"A,F,M,N,O,U","desc":"Administrative Sex"},
-          {"n":12,"name":":CountyCode","opt":"B","type":"IS","vals":"...","desc":"County Code"},
-          {"n":35,"name":":SpeciesCode","opt":"C","type":"DS:2.5:CE","vals":"...","desc":"Species Code"}
-        ]"#;
-        let f = parse_fields_json(out).expect("must parse");
-        assert_eq!(f.len(), 5);
-
-        // `n` arrives as a JSON NUMBER, not a string.
-        assert_eq!(f[0].number, "3");
-        assert_eq!(f[0].name, "PatientIdentifierList");
-        assert!(f[0].repeating, "PID:3 repeats");
-        assert_eq!(f[0].data_type, "CX");
-        assert_eq!(f[0].optionality, "R");
-        assert_eq!(f[0].description, "Patient Identifier List");
-
-        assert!(!f[1].repeating, "PID:7 does not repeat");
-        assert_eq!(f[2].values, vec!["A", "F", "M", "N", "O", "U"]);
-        assert!(!f[2].values_truncated);
-        assert!(f[3].values_truncated, "PID:12's list is truncated");
-        // `C` (conditional) is a fourth optionality beyond R/O/B.
-        assert_eq!(f[4].optionality, "C");
-    }
-
-    // Free text keeps its commas and apostrophes because nothing is delimited any more.
-    #[test]
-    fn free_text_survives_because_the_protocol_is_json() {
-        let out = r#"[{"n":6,"name":":MothersMaidenName()","opt":"O","type":"DS:2.5:XPN()","vals":"","desc":"Mother's Maiden Name, first|last"}]"#;
-        let f = parse_fields_json(out).expect("must parse");
-        assert_eq!(f[0].description, "Mother's Maiden Name, first|last");
-        assert_eq!(f[0].name, "MothersMaidenName");
-    }
-
-    // The transport bug returned plain text where JSON was expected. That must surface as an
-    // error, never as an empty field list.
-    #[test]
-    fn non_json_output_is_an_error_not_an_empty_list() {
-        assert!(parse_fields_json("3\n:PatientName()\nR\n").is_err());
-        assert!(parse_fields_json("").is_err());
-        // Valid JSON of the wrong shape is also an error, not a silent empty.
-        assert!(parse_fields_json(r#"{"oops":1}"#).is_err());
-        assert!(parse_segments_json("not json").is_err());
-        assert!(parse_categories_json("not json").is_err());
-    }
-
-    #[test]
-    fn an_iris_status_error_is_not_an_empty_list() {
-        assert_eq!(
-            generator_error("HSERR:ERROR <Ens>ErrGeneral: Unknown segment type '2.5:ZZQ'"),
-            Some("ERROR <Ens>ErrGeneral: Unknown segment type '2.5:ZZQ'")
-        );
-        assert_eq!(generator_error("[]"), None);
-        assert_eq!(generator_error(""), None);
-    }
-
-    // Both halves produce the same IRIS message, so the text must not accuse one of them.
-    #[test]
-    fn the_unknown_segment_message_blames_neither_half_alone() {
-        let m = unknown_segment_message("9.9", "PID");
-        assert!(m.contains("9.9") && m.contains("PID"), "{m}");
-        assert!(
-            m.contains("does not say which"),
-            "must not claim which half is wrong: {m}"
-        );
-        assert!(m.contains("hl7_schema_list"), "must route onward: {m}");
-    }
-
-    // The $CHAR(1) bug produced `success: true, field_count: 0` for a 39-field segment. The
-    // message must deny that an empty read is a fact about the schema.
-    #[test]
-    fn an_empty_field_read_is_refused_not_reported() {
-        let m = empty_fields_message("2.5", "PID");
-        assert!(m.contains("2.5") && m.contains("PID"), "{m}");
-        assert!(m.contains("NOT evidence"), "{m}");
-        assert!(
-            m.contains("failed read"),
-            "must name it a failed read, not an empty segment: {m}"
-        );
-    }
-
-    #[test]
-    fn categories_parse_with_the_standard_flag() {
-        // IsStandard arrives as the STRING "1", which is why the parse accepts three shapes.
-        let out = r#"[
-          {"category":"2.5","description":"","is_standard":"1","base":""},
-          {"category":"Custom","description":"my schema","is_standard":"0","base":"2.5"}
-        ]"#;
-        let c = parse_categories_json(out).expect("must parse");
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0]["category"], "2.5");
-        assert_eq!(c[0]["is_standard"], serde_json::json!(true));
-        assert_eq!(c[1]["is_standard"], serde_json::json!(false));
-        assert_eq!(c[1]["base"], "2.5");
-        assert_eq!(c[1]["description"], "my schema");
-    }
-
-    #[test]
-    fn segments_parse_and_drop_blanks() {
-        assert_eq!(
-            parse_segments_json(r#"["ABS","ACC","","PID"]"#).expect("parse"),
-            vec!["ABS", "ACC", "PID"]
-        );
-        assert!(parse_segments_json("[]").expect("parse").is_empty());
-    }
-
-    // Upstream interpolated the caller's strings straight into ObjectScript. A category with a
-    // quote in it would have broken the line; here it must be escaped, not spliced.
-    #[test]
-    fn caller_strings_are_escaped_into_the_generated_code() {
-        let code = build_fields_code("2.5\"evil", "PID");
-        assert!(
-            code.contains("\"2.5\"\"evil\""),
-            "a quote must be DOUBLED, never backslash-escaped: {code}"
-        );
-        assert!(code.contains("\"PID\""), "{code}");
-        let seg_code = build_segments_code("2.5");
-        assert!(seg_code.contains("Execute(\"2.5\",\"\",0)"), "{seg_code}");
-    }
-
-    #[test]
-    fn the_generated_code_asks_for_extra_details_and_emits_json() {
-        let code = build_fields_code("2.5", "PID");
-        // extraDetails=1 is what populates desc and vals.
-        assert!(code.contains(",1,1)"), "{code}");
-        assert!(code.contains("getFieldsContentArray"), "{code}");
-        // JSON, not a delimiter — a written $CHAR(1) arrives as a newline.
-        assert!(code.contains("%ToJSON()"), "{code}");
-        assert!(!code.contains("$char(1)"), "delimiters are the bug: {code}");
-        assert!(build_categories_code().contains("%ToJSON()"));
-        assert!(!build_categories_code().contains("$char(1)"));
-        assert!(build_segments_code("2.5").contains("%ToJSON()"));
-    }
-}
-
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -753,5 +554,204 @@ pub async fn handle_hl7_schema_inspect(
                 "note": "Pass 'segment' to get one segment's field names, types and repeat flags.",
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The `()` that broke GetFieldNameFromNumber is the repeat marker, and it is the whole
+    // reason #246 thought repeating fields could not be named.
+    #[test]
+    fn a_repeating_field_is_named_and_flagged() {
+        assert_eq!(
+            parse_field_name(":PatientIdentifierList()"),
+            ("PatientIdentifierList".to_string(), true)
+        );
+        assert_eq!(
+            parse_field_name(":PatientName()"),
+            ("PatientName".to_string(), true)
+        );
+        assert_eq!(
+            parse_field_name(":DateTimeofBirth"),
+            ("DateTimeofBirth".to_string(), false)
+        );
+        assert_eq!(
+            parse_field_name(" SetIDPID "),
+            ("SetIDPID".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn the_data_type_drops_the_schema_plumbing_and_the_repeat_suffix() {
+        assert_eq!(parse_data_type("DS:2.5:CX()"), "CX");
+        assert_eq!(parse_data_type("DS:2.5:TS"), "TS");
+        // A BOUNDED repeat, measured on PID:38 as `DS:2.5:CE(2)`. Guessing `()` only would
+        // have left the type as "CE(2)".
+        assert_eq!(parse_data_type("DS:2.5:CE(2)"), "CE");
+        // PID:32's type is literally `()`.
+        assert_eq!(parse_data_type("()"), "");
+        assert_eq!(parse_data_type("SI"), "SI");
+        assert_eq!(parse_data_type(""), "");
+    }
+
+    // IRIS's `...` means "I did not list them all". Reporting it as a permitted value would
+    // state something false about the schema.
+    #[test]
+    fn an_ellipsis_is_a_truncation_flag_not_a_value() {
+        let (v, trunc) = parse_values("...");
+        assert!(v.is_empty(), "'...' is not a value: {v:?}");
+        assert!(trunc);
+
+        let (v, trunc) = parse_values("...,1002-5,2028-9");
+        assert_eq!(v, vec!["1002-5", "2028-9"]);
+        assert!(trunc, "a partial list must say so");
+
+        let (v, trunc) = parse_values("A,F,M,N,O,U");
+        assert_eq!(v, vec!["A", "F", "M", "N", "O", "U"]);
+        assert!(!trunc, "a complete list must not be flagged");
+
+        let (v, trunc) = parse_values("");
+        assert!(v.is_empty());
+        assert!(!trunc);
+    }
+
+    /// Real rows, exactly as IRIS emitted them for PID in 2.5.
+    #[test]
+    fn fields_parse_from_the_json_iris_actually_sends() {
+        let out = r#"[
+          {"n":3,"name":":PatientIdentifierList()","opt":"R","type":"DS:2.5:CX()","vals":"","desc":"Patient Identifier List"},
+          {"n":7,"name":":DateTimeofBirth","opt":"O","type":"DS:2.5:TS","vals":"","desc":"Date/Time of Birth"},
+          {"n":8,"name":":AdministrativeSex","opt":"O","type":"IS","vals":"A,F,M,N,O,U","desc":"Administrative Sex"},
+          {"n":12,"name":":CountyCode","opt":"B","type":"IS","vals":"...","desc":"County Code"},
+          {"n":35,"name":":SpeciesCode","opt":"C","type":"DS:2.5:CE","vals":"...","desc":"Species Code"}
+        ]"#;
+        let f = parse_fields_json(out).expect("must parse");
+        assert_eq!(f.len(), 5);
+
+        // `n` arrives as a JSON NUMBER, not a string.
+        assert_eq!(f[0].number, "3");
+        assert_eq!(f[0].name, "PatientIdentifierList");
+        assert!(f[0].repeating, "PID:3 repeats");
+        assert_eq!(f[0].data_type, "CX");
+        assert_eq!(f[0].optionality, "R");
+        assert_eq!(f[0].description, "Patient Identifier List");
+
+        assert!(!f[1].repeating, "PID:7 does not repeat");
+        assert_eq!(f[2].values, vec!["A", "F", "M", "N", "O", "U"]);
+        assert!(!f[2].values_truncated);
+        assert!(f[3].values_truncated, "PID:12's list is truncated");
+        // `C` (conditional) is a fourth optionality beyond R/O/B.
+        assert_eq!(f[4].optionality, "C");
+    }
+
+    // Free text keeps its commas and apostrophes because nothing is delimited any more.
+    #[test]
+    fn free_text_survives_because_the_protocol_is_json() {
+        let out = r#"[{"n":6,"name":":MothersMaidenName()","opt":"O","type":"DS:2.5:XPN()","vals":"","desc":"Mother's Maiden Name, first|last"}]"#;
+        let f = parse_fields_json(out).expect("must parse");
+        assert_eq!(f[0].description, "Mother's Maiden Name, first|last");
+        assert_eq!(f[0].name, "MothersMaidenName");
+    }
+
+    // The transport bug returned plain text where JSON was expected. That must surface as an
+    // error, never as an empty field list.
+    #[test]
+    fn non_json_output_is_an_error_not_an_empty_list() {
+        assert!(parse_fields_json("3\n:PatientName()\nR\n").is_err());
+        assert!(parse_fields_json("").is_err());
+        // Valid JSON of the wrong shape is also an error, not a silent empty.
+        assert!(parse_fields_json(r#"{"oops":1}"#).is_err());
+        assert!(parse_segments_json("not json").is_err());
+        assert!(parse_categories_json("not json").is_err());
+    }
+
+    #[test]
+    fn an_iris_status_error_is_not_an_empty_list() {
+        assert_eq!(
+            generator_error("HSERR:ERROR <Ens>ErrGeneral: Unknown segment type '2.5:ZZQ'"),
+            Some("ERROR <Ens>ErrGeneral: Unknown segment type '2.5:ZZQ'")
+        );
+        assert_eq!(generator_error("[]"), None);
+        assert_eq!(generator_error(""), None);
+    }
+
+    // Both halves produce the same IRIS message, so the text must not accuse one of them.
+    #[test]
+    fn the_unknown_segment_message_blames_neither_half_alone() {
+        let m = unknown_segment_message("9.9", "PID");
+        assert!(m.contains("9.9") && m.contains("PID"), "{m}");
+        assert!(
+            m.contains("does not say which"),
+            "must not claim which half is wrong: {m}"
+        );
+        assert!(m.contains("hl7_schema_list"), "must route onward: {m}");
+    }
+
+    // The $CHAR(1) bug produced `success: true, field_count: 0` for a 39-field segment. The
+    // message must deny that an empty read is a fact about the schema.
+    #[test]
+    fn an_empty_field_read_is_refused_not_reported() {
+        let m = empty_fields_message("2.5", "PID");
+        assert!(m.contains("2.5") && m.contains("PID"), "{m}");
+        assert!(m.contains("NOT evidence"), "{m}");
+        assert!(
+            m.contains("failed read"),
+            "must name it a failed read, not an empty segment: {m}"
+        );
+    }
+
+    #[test]
+    fn categories_parse_with_the_standard_flag() {
+        // IsStandard arrives as the STRING "1", which is why the parse accepts three shapes.
+        let out = r#"[
+          {"category":"2.5","description":"","is_standard":"1","base":""},
+          {"category":"Custom","description":"my schema","is_standard":"0","base":"2.5"}
+        ]"#;
+        let c = parse_categories_json(out).expect("must parse");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["category"], "2.5");
+        assert_eq!(c[0]["is_standard"], serde_json::json!(true));
+        assert_eq!(c[1]["is_standard"], serde_json::json!(false));
+        assert_eq!(c[1]["base"], "2.5");
+        assert_eq!(c[1]["description"], "my schema");
+    }
+
+    #[test]
+    fn segments_parse_and_drop_blanks() {
+        assert_eq!(
+            parse_segments_json(r#"["ABS","ACC","","PID"]"#).expect("parse"),
+            vec!["ABS", "ACC", "PID"]
+        );
+        assert!(parse_segments_json("[]").expect("parse").is_empty());
+    }
+
+    // Upstream interpolated the caller's strings straight into ObjectScript. A category with a
+    // quote in it would have broken the line; here it must be escaped, not spliced.
+    #[test]
+    fn caller_strings_are_escaped_into_the_generated_code() {
+        let code = build_fields_code("2.5\"evil", "PID");
+        assert!(
+            code.contains("\"2.5\"\"evil\""),
+            "a quote must be DOUBLED, never backslash-escaped: {code}"
+        );
+        assert!(code.contains("\"PID\""), "{code}");
+        let seg_code = build_segments_code("2.5");
+        assert!(seg_code.contains("Execute(\"2.5\",\"\",0)"), "{seg_code}");
+    }
+
+    #[test]
+    fn the_generated_code_asks_for_extra_details_and_emits_json() {
+        let code = build_fields_code("2.5", "PID");
+        // extraDetails=1 is what populates desc and vals.
+        assert!(code.contains(",1,1)"), "{code}");
+        assert!(code.contains("getFieldsContentArray"), "{code}");
+        // JSON, not a delimiter — a written $CHAR(1) arrives as a newline.
+        assert!(code.contains("%ToJSON()"), "{code}");
+        assert!(!code.contains("$char(1)"), "delimiters are the bug: {code}");
+        assert!(build_categories_code().contains("%ToJSON()"));
+        assert!(!build_categories_code().contains("$char(1)"));
+        assert!(build_segments_code("2.5").contains("%ToJSON()"));
     }
 }
