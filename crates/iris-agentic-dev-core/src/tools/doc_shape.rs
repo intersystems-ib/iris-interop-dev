@@ -38,6 +38,8 @@
 //! `statement` siblings, so the body is identified by its DELIMITERS: everything between the
 //! anonymous `{` and `}` children of `method_definition`. That span covers an ObjectScript body and
 //! a Python one alike, which is the reason to cut on the braces rather than on any body node kind.
+//! (Grammar 2.x moves an external-language body's braces into an `external_method` child of
+//! `method_definition` or `clientmethod`; [`body_span`] opens it.)
 //!
 //! `xdata` and `query` bodies are KEPT deliberately. An XData block is where a DTL and a BPL
 //! actually live, and a Query's body is its SQL — for those members the "body" IS the API surface,
@@ -272,11 +274,26 @@ fn collect_elisions(
 /// `a_method_definition_has_exactly_one_brace_pair_as_direct_children` pins the measurement, so if
 /// the grammar ever flattens nested blocks the assumption fails loudly instead of silently cutting
 /// a body short.
+///
+/// An EXTERNAL-language body (`[ Language = python ]`, and every ClientMethod) holds its braces one
+/// level down in grammar 2.x, in an `external_method` child; 1.x put them directly under the
+/// member, measured on both. Without opening that child, 2.x elided no Python or ClientMethod body
+/// at all. Only `external_method` is opened, never a `statement`, so the nested-block argument
+/// above still holds.
 fn body_span(method: tree_sitter::Node, source: &str) -> Option<std::ops::Range<usize>> {
     let mut cursor = method.walk();
     let mut open: Option<usize> = None;
     let mut close: Option<usize> = None;
+    let mut delimiters = Vec::new();
     for child in method.children(&mut cursor) {
+        if child.kind() == "external_method" {
+            let mut ec = child.walk();
+            delimiters.extend(child.children(&mut ec));
+        } else {
+            delimiters.push(child);
+        }
+    }
+    for child in delimiters {
         match child.kind() {
             "{" if open.is_none() => open = Some(child.end_byte()),
             "}" => close = Some(child.start_byte()),

@@ -69,6 +69,7 @@ mod a_wrong_arch_download_verifies_before_it_fails;
 mod admin_e2e_tests;
 mod admin_unit_tests;
 mod advertised_text_is_clean;
+mod an_external_language_body_is_elided;
 mod an_int_frame_maps_to_mac_on_a_live_instance;
 mod an_int_line_maps_back_to_its_mac_line;
 mod an_int_routine_header_is_stored_as_mac;
