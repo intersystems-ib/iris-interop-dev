@@ -117,18 +117,18 @@ impl SyncStore {
         self.data.docs.iter()
     }
 
-    /// Where the server's copy of a document goes when both sides changed: beside the store, under
-    /// `iris-legacy-conflicts/`, named after the document.
+    /// Where the server's copy of a document goes when both sides changed: beside the store, in the
+    /// folder [`conflicts_dir_name`] names after it, named after the document.
     pub fn conflict_path(&self, doc: &str) -> PathBuf {
         self.path
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join("iris-legacy-conflicts")
+            .join(conflicts_dir_name(&self.path))
             .join(doc)
     }
 
     /// Where local edits go when IRIS's version replaced them in the file (IRIS as the truth):
-    /// `<store dir>/iris-legacy-conflicts/yours/<doc>`.
+    /// `<store dir>/<conflicts folder>/yours/<doc>`.
     pub fn set_aside_path(&self, doc: &str) -> PathBuf {
         self.conflict_path("yours").join(doc)
     }
@@ -141,6 +141,23 @@ impl SyncStore {
     /// Write local edits of `doc` to its [`Self::set_aside_path`].
     pub fn write_set_aside(&self, doc: &str, text: &str) -> Result<PathBuf, String> {
         write_beside(self.set_aside_path(doc), text)
+    }
+}
+
+/// The conflicts folder that goes with a sync store, named after the store's file so that each
+/// plugin's hooks and docs find it where they say: `iris-dev-sync.json` and every instance's
+/// `iris-dev-sync.<instance>.json` share `iris-dev-conflicts`, and `iris-legacy-sync.json` keeps
+/// `iris-legacy-conflicts`. Any other name `<stem>[.<more>].json` gets `<stem>-conflicts`.
+pub fn conflicts_dir_name(store: &Path) -> String {
+    let file = store
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file.split('.').next().unwrap_or_default();
+    match stem.strip_suffix("-sync") {
+        Some(base) if !base.is_empty() => format!("{base}-conflicts"),
+        _ if !stem.is_empty() => format!("{stem}-conflicts"),
+        _ => "iris-dev-conflicts".to_string(),
     }
 }
 
@@ -207,6 +224,95 @@ pub fn text_sha(text: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The Storage blocks of a class's lines, as (first, last) line indexes in order: each runs from a
+/// `Storage <name>` line followed by `{` to the next line that is `}` alone. A Storage block holds
+/// XML, whose lines never are.
+fn storage_spans(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].starts_with("Storage ") && lines.get(i + 1).map(|l| l.trim_end()) == Some("{") {
+            if let Some(off) = lines[i + 2..].iter().position(|l| l.trim_end() == "}") {
+                let last = i + 2 + off;
+                spans.push((i, last));
+                i = last + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// A class file's text with its Storage blocks replaced by those of `iris_text`, the class as IRIS
+/// holds it after a compile: compiling a persistent class generates its Storage block, or adds a
+/// slot to it for a new property, and IRIS keeps that in the class definition. A file without it
+/// loses it at its next upload, and the next compile regenerates the layout from scratch, which
+/// moves the slots of data stored after a property was removed.
+///
+/// Only the Storage blocks change: the rest of the file stays as written (IRIS's text of the rest
+/// is its own serialisation, not the developer's). `None` when nothing changes: the blocks are
+/// already the same, IRIS's text has none, or the file has no closing `}` to put them before.
+/// The file's line ends are kept.
+pub fn with_iris_storage(local: &str, iris_text: &str) -> Option<String> {
+    let eol = if local.contains("\r\n") { "\r\n" } else { "\n" };
+    let (local_n, iris_n) = (normalize(local), normalize(iris_text));
+    let ll: Vec<&str> = local_n.lines().collect();
+    let il: Vec<&str> = iris_n.lines().collect();
+    let block = |lines: &[&str], (a, b): (usize, usize)| -> Vec<String> {
+        lines[a..=b]
+            .iter()
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    };
+    let iris_blocks: Vec<Vec<String>> = storage_spans(&il)
+        .into_iter()
+        .map(|s| block(&il, s))
+        .collect();
+    if iris_blocks.is_empty() {
+        return None;
+    }
+    let local_spans = storage_spans(&ll);
+    let local_blocks: Vec<Vec<String>> = local_spans.iter().map(|s| block(&ll, *s)).collect();
+    if local_blocks == iris_blocks {
+        return None;
+    }
+    // The file without its Storage blocks, nor the blank line before each.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut spans = local_spans.iter().peekable();
+    let mut i = 0;
+    while i < ll.len() {
+        if let Some(&&(first, last)) = spans.peek() {
+            if i == first {
+                if kept.last().is_some_and(|l| l.trim().is_empty()) {
+                    kept.pop();
+                }
+                spans.next();
+                i = last + 1;
+                continue;
+            }
+        }
+        kept.push(ll[i]);
+        i += 1;
+    }
+    // IRIS's layout: the blocks at the end of the class, each after a blank line, and a blank
+    // line before the class's closing brace.
+    let close = kept.iter().rposition(|l| l.trim_end() == "}")?;
+    let mut out: Vec<String> = kept[..close].iter().map(|l| l.to_string()).collect();
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    for b in iris_blocks {
+        out.push(String::new());
+        out.extend(b);
+    }
+    out.push(String::new());
+    out.extend(kept[close..].iter().map(|l| l.to_string()));
+    let mut text = out.join(eol);
+    text.push_str(eol);
+    Some(text)
 }
 
 /// A document as IRIS holds it.
@@ -504,6 +610,70 @@ pub async fn save_synced(
         }
         PutOutcome::Refused(msg) => SaveOutcome::Refused(msg),
         PutOutcome::Failed(msg) => SaveOutcome::Failed(msg),
+    }
+}
+
+/// The class as IRIS holds it after a clean compile, and the file brought in line with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterCompile {
+    /// IRIS's version after the compile: its timestamp is the base of the next checked save.
+    pub remote: RemoteDoc,
+    /// The file's text now.
+    pub text: String,
+    /// Whether the file was rewritten.
+    pub rewritten: bool,
+}
+
+/// After a clean compile of `doc`: read what IRIS holds, and bring `file` in line with it.
+///
+/// A compile changes the class IRIS holds: for a persistent class it generates the Storage block,
+/// or adds a slot to it for a new property, and that moves the document's timestamp. Measured on
+/// IRIS 2026.1: a class saved at ts T, then compiled, reads back with a Storage block at a later
+/// ts, and a save checked against T answers 409. So a save recorded before the compile made the
+/// next edit of every persistent class a conflict that was not one, and the file never had the
+/// Storage block that belongs in it.
+///
+/// `truth`: `None` for a save without a store (the file is the truth, no record to keep),
+/// `Files` (client): only the Storage blocks change, see [`with_iris_storage`]; `Iris` (server,
+/// none): the file gets IRIS's text, as after a save. A routine is read but never rewritten
+/// without IRIS as the truth.
+pub async fn after_compile(
+    iris: &IrisConnection,
+    client: &reqwest::Client,
+    doc: &str,
+    file: &Path,
+    truth: Option<Truth>,
+) -> Result<AfterCompile, String> {
+    let remote = fetch_doc(iris, client, doc)
+        .await?
+        .ok_or_else(|| format!("IRIS reported {doc} absent right after compiling it"))?;
+    let current = std::fs::read_to_string(file)
+        .map_err(|e| format!("{} could not be read again ({e})", file.display()))?;
+    let is_class = doc.to_ascii_lowercase().ends_with(".cls");
+    let new_text = match truth {
+        Some(Truth::Iris) => (normalize(&current) != remote.text).then(|| remote.text.clone()),
+        _ if is_class => with_iris_storage(&current, &remote.text),
+        _ => None,
+    };
+    match new_text {
+        Some(text) => {
+            std::fs::write(file, &text).map_err(|e| {
+                format!(
+                    "IRIS's compiled version of {doc} could not be written to {} ({e})",
+                    file.display()
+                )
+            })?;
+            Ok(AfterCompile {
+                remote,
+                text,
+                rewritten: true,
+            })
+        }
+        None => Ok(AfterCompile {
+            remote,
+            text: current,
+            rewritten: false,
+        }),
     }
 }
 
@@ -921,14 +1091,36 @@ mod tests {
     #[test]
     fn a_conflict_copy_goes_beside_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let s = SyncStore::load(&dir.path().join(".claude/s.json"), "h", "N").unwrap();
+        let s = SyncStore::load(&dir.path().join(".claude/iris-dev-sync.json"), "h", "N").unwrap();
         let p = s.write_conflict_copy("A.mac", "ROUTINE A\n").unwrap();
         assert!(
-            p.ends_with(".claude/iris-legacy-conflicts/A.mac"),
+            p.ends_with(".claude/iris-dev-conflicts/A.mac"),
             "{}",
             p.display()
         );
         assert_eq!(std::fs::read_to_string(p).unwrap(), "ROUTINE A\n");
+        let y = s.write_set_aside("A.mac", "mine\n").unwrap();
+        assert!(
+            y.ends_with(".claude/iris-dev-conflicts/yours/A.mac"),
+            "{}",
+            y.display()
+        );
+    }
+
+    /// The folder each plugin's hooks and docs name (iris-dev's CLAUDE.md block and .gitignore say
+    /// `.claude/iris-dev-conflicts/`; a campaign run found the copies under iris-legacy-conflicts).
+    #[test]
+    fn the_conflicts_folder_is_named_after_the_store() {
+        for (store, want) in [
+            ("iris-dev-sync.json", "iris-dev-conflicts"),
+            ("iris-dev-sync.oms.json", "iris-dev-conflicts"),
+            ("iris-dev-sync.int.json", "iris-dev-conflicts"),
+            ("iris-legacy-sync.json", "iris-legacy-conflicts"),
+            ("s.json", "s-conflicts"),
+        ] {
+            let got = conflicts_dir_name(Path::new(".claude").join(store).as_path());
+            assert_eq!(got, want, "{store}");
+        }
     }
 
     // ── against a mock Atelier ───────────────────────────────────────────────────────────────

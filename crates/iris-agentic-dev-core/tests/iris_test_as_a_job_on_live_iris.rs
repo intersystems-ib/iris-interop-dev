@@ -4,7 +4,9 @@
 //! there reaches the job. This test removes it from the child's environment. It covers what only a
 //! real IRIS can show: the job really runs a %UnitTest.TestProduction green, a suite that outlasts
 //! `timeout` is really stopped with its production, the production running before is really put
-//! back, and a production without the Testing Service is refused before anything runs.
+//! back, a production with testing on and no Testing Service item runs (IRIS adds the service
+//! when the production starts), and one whose item of that name is disabled is refused before
+//! anything runs.
 //!
 //! It refuses to run when a production is already running in the namespace, because it starts and
 //! stops productions there.
@@ -157,12 +159,39 @@ XData ProductionDefinition
 }
 "#;
 
+/// Testing on, no Testing Service item: IRIS adds the service when it starts. One operation, for a
+/// request to show the service it added really dispatches.
 const BARE: &str = r#"Class Wf619Live.Bare Extends Ens.Production
 {
 XData ProductionDefinition
 {
 <Production Name="Wf619Live.Bare" TestingEnabled="true" LogGeneralTraceEvents="false">
   <ActorPoolSize>1</ActorPoolSize>
+  <Item Name="Wf619Live.Echo" ClassName="Wf619Live.Echo" PoolSize="1" Enabled="true"></Item>
+</Production>
+}
+}
+"#;
+
+const ECHO: &str = r#"Class Wf619Live.Echo Extends Ens.BusinessOperation
+{
+Method OnMessage(pReq As Ens.StringRequest, Output pResp As Ens.StringResponse) As %Status
+{
+    Set pResp = ##class(Ens.StringResponse).%New()
+    Set pResp.StringValue = "echo:"_pReq.StringValue
+    Quit $$$OK
+}
+}
+"#;
+
+/// An item named EnsLib.Testing.Service that is disabled: it replaces the one IRIS would add.
+const OFF: &str = r#"Class Wf619Live.Off Extends Ens.Production
+{
+XData ProductionDefinition
+{
+<Production Name="Wf619Live.Off" TestingEnabled="true" LogGeneralTraceEvents="false">
+  <ActorPoolSize>1</ActorPoolSize>
+  <Item Name="EnsLib.Testing.Service" ClassName="EnsLib.Testing.Service" PoolSize="0" Enabled="false"></Item>
 </Production>
 }
 }
@@ -179,7 +208,9 @@ fn clean_up(s: &mut Session) {
         "iris_production",
         serde_json::json!({"action":"stop","namespace":ns()}),
     );
-    for c in ["Green", "Hang", "NoSvc", "Prod", "Bare"] {
+    for c in [
+        "Green", "Hang", "NoSvc", "OffSvc", "Prod", "Bare", "Off", "Echo",
+    ] {
         let _ = s.call(
             "iris_doc",
             serde_json::json!({"mode":"delete","name":format!("Wf619Live.{c}.cls"),"namespace":ns()}),
@@ -202,7 +233,9 @@ fn a_suite_runs_as_a_job_is_stopped_at_its_timeout_and_leaves_the_namespace_as_i
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         s.put("Wf619Live.Prod.cls", PROD);
+        s.put("Wf619Live.Echo.cls", ECHO);
         s.put("Wf619Live.Bare.cls", BARE);
+        s.put("Wf619Live.Off.cls", OFF);
         s.put(
             "Wf619Live.Green.cls",
             &test_class("Green", "Wf619Live.Prod", "do $$$AssertEquals(1,1,\"one\")"),
@@ -213,7 +246,13 @@ fn a_suite_runs_as_a_job_is_stopped_at_its_timeout_and_leaves_the_namespace_as_i
         );
         s.put(
             "Wf619Live.NoSvc.cls",
-            &test_class("NoSvc", "Wf619Live.Bare", "do $$$AssertEquals(1,1,\"one\")"),
+            // In OnAfterProductionStart: the framework runs the production's lifecycle in its own
+            // TestControl method, and a Test* method runs after the production has stopped.
+            "Class Wf619Live.NoSvc Extends %UnitTest.TestProduction\n{\nParameter PRODUCTION = \"Wf619Live.Bare\";\nMethod OnAfterProductionStart() As %Status\n{\n    set r=##class(Ens.StringRequest).%New(),r.StringValue=\"hi\"\n    do $$$AssertStatusOK(..SendRequest(\"Wf619Live.Echo\",r,.p,1,20),\"sent through the service IRIS added\")\n    do $$$AssertEquals($select($isobject($get(p)):p.StringValue,1:\"\"),\"echo:hi\",\"the reply came back\")\n    quit $$$OK\n}\n}\n",
+        );
+        s.put(
+            "Wf619Live.OffSvc.cls",
+            &test_class("OffSvc", "Wf619Live.Off", "do $$$AssertEquals(1,1,\"one\")"),
         );
 
         // 1. Green, through the job.
@@ -285,14 +324,23 @@ fn a_suite_runs_as_a_job_is_stopped_at_its_timeout_and_leaves_the_namespace_as_i
             serde_json::json!({"action":"stop","namespace":ns()}),
         );
 
-        // 4. No Testing Service: refused before anything runs.
+        // 4. No Testing Service item, testing on: it runs, and the request it sends through the
+        // service IRIS added comes back.
+        let v = s.call(
+            "iris_test",
+            serde_json::json!({"pattern":"Wf619Live.NoSvc","namespace":ns(),"timeout":120}),
+        );
+        assert_eq!(v["outcome"], "passed", "{v}");
+        assert_eq!(v["failed"], 0, "{v}");
+
+        // 5. An item of that name, disabled: refused before anything runs.
         let t = Instant::now();
         let v = s.call(
             "iris_test",
-            serde_json::json!({"pattern":"Wf619Live.NoSvc","namespace":ns(),"timeout":60}),
+            serde_json::json!({"pattern":"Wf619Live.OffSvc","namespace":ns(),"timeout":60}),
         );
         assert_eq!(v["error_code"], "TESTING_SERVICE_MISSING", "{v}");
-        assert_eq!(v["cause"], "SERVICE_ABSENT", "{v}");
+        assert_eq!(v["cause"], "SERVICE_DISABLED", "{v}");
         assert!(
             t.elapsed() < Duration::from_secs(10),
             "refused before the run: {:?}",

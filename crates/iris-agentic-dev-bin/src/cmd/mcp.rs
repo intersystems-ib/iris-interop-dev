@@ -68,7 +68,8 @@ pub struct McpCommand {
     pub scheme: String,
     #[arg(long, env = "IRIS_USERNAME")]
     pub username: Option<String>,
-    #[arg(long, env = "IRIS_PASSWORD")]
+    /// `hide_env_values`: without it `mcp --help` prints `[env: IRIS_PASSWORD=<the password>]`.
+    #[arg(long, env = "IRIS_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
     #[arg(long, env = "IRIS_NAMESPACE", default_value = "USER")]
     pub namespace: String,
