@@ -308,10 +308,13 @@ fn extract_cls_members(
 /// xdata
 ///   keyword_xdata   [XData]
 ///   xdata_name      [DTL] -> identifier
-///   xdata_keyword   [XMLNamespace = "..."] -> string_literal
+///   xdata_keywords  [[ XMLNamespace = "...", ... ]]
+///     xdata_keyword [XMLNamespace = "..."] -> string_literal
 ///   external_method_body_content
 /// ```
-/// A block with no `[ ... ]` keywords has no `xdata_keyword` child at all, so `Type` is None
+/// (grammar 2.x; 1.x put each `xdata_keyword` directly under `xdata`, and read with 1.x's
+/// direct-child walk every 2.x block reported no namespace.) A block with no `[ ... ]` keywords
+/// has no `xdata_keywords` child at all, so `Type` is None
 /// rather than an empty string — absent and empty are different answers.
 fn extract_xdata_symbol(
     node: tree_sitter::Node,
@@ -323,7 +326,7 @@ fn extract_xdata_symbol(
     let mut name: Option<String> = None;
     let mut xml_namespace: Option<String> = None;
 
-    for child in node.children(&mut cursor) {
+    for child in member_children_and_keywords(node, &mut cursor) {
         match child.kind() {
             "xdata_name" => {
                 name = child
@@ -430,11 +433,15 @@ fn extract_method_symbol(
 /// | node kind      | name node         | type comes from                        |
 /// |----------------|-------------------|----------------------------------------|
 /// | relationship   | relationship_name | `return_type` (`As Demo.Item`)         |
-/// | index          | index_name        | the `column_name`s after `On`          |
+/// | index          | index_name        | the `index_property_value`s after `On` |
 /// | foreignkey     | foreignkey_name   | `class_name` (the referenced class)    |
-/// | clientmethod   | method_name       | `method_keyword_external_language`     |
+/// | clientmethod   | method_name       | the `method_keyword` holding Language  |
 /// | query          | query_name        | `return_type` (`As %SQLQuery`)         |
 /// | trigger        | trigger_name      | the `trigger_keyword`s (Event / Time)  |
+///
+/// The kinds in this table are grammar 2.x's. 1.x spelled the index columns `column_name` and the
+/// Language keyword `method_keyword_external_language`, and put every keyword directly under the
+/// member; 2.x wraps them in a `<member>_keywords` node, which [`texts_of_kind`] opens.
 /// | projection     | projection_name   | `return_type`                          |
 /// | storage        | storage_name      | nothing — Storage has no type          |
 ///
@@ -462,10 +469,35 @@ fn strip_as(text: &str) -> String {
         .to_string()
 }
 
-/// Concatenate the text of every child of `node` whose kind is `want`, comma-separated.
+/// The direct children of a member node, with each `[ ... ]` keyword list (`xdata_keywords`,
+/// `method_keywords`, `trigger_keywords`, `index_keywords`, ...) replaced by the keywords it holds.
+///
+/// Grammar 2.x wraps a member's keywords in a `<member>_keywords` node, where 1.x put each keyword
+/// directly under the member, measured on both. Only that wrapper is opened, one level: a member's
+/// body (`statement`s, `external_method`) is never searched, so a keyword-shaped node inside a body
+/// cannot be mistaken for the member's own.
+fn member_children_and_keywords<'t>(
+    node: tree_sitter::Node<'t>,
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+) -> Vec<tree_sitter::Node<'t>> {
+    let mut out = Vec::new();
+    for child in node.children(cursor) {
+        if child.kind().ends_with("_keywords") {
+            let mut kc = child.walk();
+            out.extend(child.children(&mut kc));
+        } else {
+            out.push(child);
+        }
+    }
+    out
+}
+
+/// The text of every child of `node` whose kind is `want` (keyword lists opened, see
+/// [`member_children_and_keywords`]), in source order.
 fn texts_of_kind(node: tree_sitter::Node, source: &[u8], want: &str) -> Vec<String> {
     let mut cursor = node.walk();
-    node.children(&mut cursor)
+    member_children_and_keywords(node, &mut cursor)
+        .into_iter()
         .filter(|c| c.kind() == want)
         .map(|c| node_text(c, source).trim().to_string())
         .filter(|t| !t.is_empty())
@@ -484,7 +516,7 @@ fn extra_member_type(node: tree_sitter::Node, source: &[u8], kind: &str) -> Opti
         "foreignkey" => first("class_name"),
         // What is indexed. Several columns are possible, so all of them, in source order.
         "index" => {
-            let cols = texts_of_kind(node, source, "column_name");
+            let cols = texts_of_kind(node, source, "index_property_value");
             (!cols.is_empty()).then(|| cols.join(","))
         }
         // Event and Time are what distinguish one trigger from another; the name rarely says.
@@ -493,7 +525,23 @@ fn extra_member_type(node: tree_sitter::Node, source: &[u8], kind: &str) -> Opti
             (!kws.is_empty()).then(|| kws.join(", "))
         }
         // A ClientMethod's Language is the whole point — it is why the body is not ObjectScript.
-        "clientmethod" => first("method_keyword_external_language"),
+        // 2.x: a `method_keyword` whose child is the `external_language_keyword`, so the
+        // reported text is `Language = javascript`, as 1.x's dedicated node kind gave it.
+        "clientmethod" => {
+            let mut cursor = node.walk();
+            member_children_and_keywords(node, &mut cursor)
+                .into_iter()
+                .filter(|c| c.kind() == "method_keyword")
+                .find(|c| {
+                    let mut kc = c.walk();
+                    let found = c
+                        .children(&mut kc)
+                        .any(|k| k.kind() == "external_language_keyword");
+                    found
+                })
+                .map(|c| node_text(c, source).trim().to_string())
+                .filter(|t| !t.is_empty())
+        }
         // Storage genuinely has no type. None, not an empty string.
         _ => None,
     }
@@ -1661,8 +1709,8 @@ Storage Default
     /// A MUTATION SURVIVED the first version of this test: reporting only
     /// `cols.into_iter().next()` — the FIRST column — passed, because the fixture's only index
     /// covered ONE column. A single-element case cannot test a join. `PairIdx` exists solely to make
-    /// that mutation fail, and the grammar was checked to confirm it really emits one `column_name`
-    /// child per column for the parenthesised form.
+    /// that mutation fail, and the grammar was checked to confirm it really emits one
+    /// `index_property_value` child per column for the parenthesised form (`column_name` in 1.x).
     #[test]
     fn an_index_reports_the_columns_it_covers() {
         assert_eq!(
