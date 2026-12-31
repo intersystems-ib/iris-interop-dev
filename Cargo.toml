@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["full"] }
 # with no system certificates would. Both: either one validates.
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "rustls-tls-native-roots", "cookies"], default-features = false }
 # Docker discovery
-bollard = "0.21"
+bollard = "0.22"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
